@@ -1112,6 +1112,10 @@ mod tests {
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
+        assert!(
+            RequestIo::is_control_error(&error),
+            "absolute deadline should remain identifiable after an early socket timeout"
+        );
         sender.join().expect("slow sender should finish");
     }
 
