@@ -16,6 +16,7 @@ pub(super) use super::response::Response;
 #[cfg(test)]
 pub(super) use super::response::StatusCode;
 use super::response::{CompletedTransfer, ConnectionDisposition, TransferFailure, invalid_data};
+use crate::cache::storage::{PublicationAbortReason, PublicationControl};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -26,23 +27,6 @@ pub(crate) struct RequestIo {
     io_timeout: Duration,
     cancelled: Arc<AtomicBool>,
 }
-
-#[derive(Debug)]
-enum RequestControlError {
-    Cancelled,
-    DeadlineExpired,
-}
-
-impl std::fmt::Display for RequestControlError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => formatter.write_str("request was cancelled"),
-            Self::DeadlineExpired => formatter.write_str("request deadline expired"),
-        }
-    }
-}
-
-impl std::error::Error for RequestControlError {}
 
 impl RequestIo {
     pub(crate) fn new(
@@ -87,28 +71,39 @@ impl RequestIo {
 
     pub(crate) fn ensure_active(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                RequestControlError::Cancelled,
-            ));
+            return Err(PublicationAbortReason::Cancelled.into_io_error());
         }
         if Instant::now() >= self.deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                RequestControlError::DeadlineExpired,
-            ));
+            return Err(PublicationAbortReason::DeadlineExpired.into_io_error());
         }
         Ok(())
+    }
+
+    pub(crate) fn publication_control(&self) -> PublicationControl {
+        PublicationControl::bounded(self.deadline, Arc::clone(&self.cancelled))
     }
 
     pub(crate) fn is_control_error(error: &io::Error) -> bool {
         error
             .get_ref()
-            .is_some_and(|source| source.is::<RequestControlError>())
+            .is_some_and(|source| source.is::<PublicationAbortReason>())
     }
 
-    fn read_error(&self, error: io::Error) -> io::Error {
-        self.ensure_active().err().unwrap_or(error)
+    fn read_error(&self, error: io::Error, read_started: Instant) -> Result<io::Error, ()> {
+        if let Err(control_error) = self.ensure_active() {
+            return Ok(control_error);
+        }
+        let request_timeout_was_shorter =
+            self.deadline.saturating_duration_since(read_started) <= self.io_timeout;
+        if request_timeout_was_shorter
+            && matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            )
+        {
+            return Err(());
+        }
+        Ok(error)
     }
 
     fn configure_timeout(&self, stream: &TcpStream, read: bool) -> io::Result<()> {
@@ -117,7 +112,7 @@ impl RequestIo {
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                RequestControlError::DeadlineExpired,
+                PublicationAbortReason::DeadlineExpired,
             ));
         }
         let timeout = self.io_timeout.min(remaining);
@@ -371,6 +366,7 @@ impl BufferedHead {
             let unread = buffer
                 .get_mut(received..)
                 .expect("received bytes fit the header buffer");
+            let read_started = Instant::now();
             if let Some(io) = &io
                 && let Err(error) = io.configure_read(&stream)
             {
@@ -392,7 +388,10 @@ impl BufferedHead {
                 Ok(read) => read,
                 Err(error) => {
                     let error = match &io {
-                        Some(control) => control.read_error(error),
+                        Some(control) => match control.read_error(error, read_started) {
+                            Ok(error) => error,
+                            Err(()) => continue,
+                        },
                         None => error,
                     };
                     return Err((stream, error));
@@ -801,20 +800,27 @@ impl Read for BodyReader<'_> {
             return Ok(count);
         }
         let output_length = output.len().min(self.remaining);
-        if let Some(io) = self.io
-            && let Err(error) = io.configure_read(self.stream)
-        {
-            *self.state = BodyState::Failed;
-            return Err(error);
-        }
-        let count = match self.stream.read(&mut output[..output_length]) {
-            Ok(count) => count,
-            Err(error) => {
+        let count = loop {
+            let read_started = Instant::now();
+            if let Some(io) = self.io
+                && let Err(error) = io.configure_read(self.stream)
+            {
                 *self.state = BodyState::Failed;
-                return Err(match self.io {
-                    Some(control) => control.read_error(error),
-                    None => error,
-                });
+                return Err(error);
+            }
+            match self.stream.read(&mut output[..output_length]) {
+                Ok(count) => break count,
+                Err(error) => {
+                    let error = match self.io {
+                        Some(control) => match control.read_error(error, read_started) {
+                            Ok(error) => error,
+                            Err(()) => continue,
+                        },
+                        None => error,
+                    };
+                    *self.state = BodyState::Failed;
+                    return Err(error);
+                }
             }
         };
         if count == 0 {
@@ -839,13 +845,48 @@ mod tests {
         fs,
         io::{self, Read, Write},
         net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         thread,
+        time::{Duration, Instant},
     };
 
     use super::{
         BufferedHead, FORCE_PORTABLE_FILE_COPY, HeaderBoundary, MAX_HEADER_BYTES, Method,
-        ParsedHead, Request, Response, StatusCode, find_header_delimiter,
+        ParsedHead, Request, RequestIo, Response, StatusCode, find_header_delimiter,
     };
+
+    #[test]
+    fn early_socket_timeout_retries_only_when_the_request_deadline_was_clamped() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let request_limited = RequestIo::new(
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            Arc::clone(&cancelled),
+        )
+        .unwrap();
+        assert!(
+            request_limited
+                .read_error(io::Error::from(io::ErrorKind::WouldBlock), Instant::now(),)
+                .is_err()
+        );
+
+        let io_limited = RequestIo::new(
+            Duration::from_millis(100),
+            Duration::from_secs(2),
+            cancelled,
+        )
+        .unwrap();
+        assert!(matches!(
+            io_limited.read_error(
+                io::Error::from(io::ErrorKind::WouldBlock),
+                Instant::now(),
+            ),
+            Ok(error) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+    }
 
     #[test]
     fn continue_is_sent_once_for_a_partially_prefetched_body() {
@@ -1075,27 +1116,14 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_that_closes_a_body_read_is_returned_as_an_error() {
-        use std::{
-            sync::{
-                Arc,
-                atomic::{AtomicBool, Ordering},
-            },
-            time::Duration,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let address = listener.local_addr().expect("listener address");
+    fn cancelled_body_read_is_returned_as_an_error() {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let sender_cancelled = Arc::clone(&cancelled);
-        let sender = thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(address).expect("connect test listener");
-            stream
-                .write_all(b"PUT /nar/example.nar HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
-                .expect("write request headers");
-            thread::sleep(Duration::from_millis(20));
-            sender_cancelled.store(true, Ordering::Release);
-        });
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
+            .expect("connect test client");
+        client
+            .write_all(b"PUT /nar/example.nar HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
+            .expect("write request headers");
         let (stream, _) = listener.accept().expect("accept test request");
         let request_io = super::RequestIo::new(
             Duration::from_secs(1),
@@ -1104,6 +1132,7 @@ mod tests {
         )
         .expect("request timeout is representable");
         let mut request = Request::read_with_io(stream, request_io).expect("read request headers");
+        cancelled.store(true, Ordering::Release);
         let error = request
             .as_reader()
             .expect("body is available")
@@ -1111,7 +1140,6 @@ mod tests {
             .expect_err("cancelled body read must not look like a clean EOF");
 
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        sender.join().expect("sender should finish");
     }
 
     #[test]
@@ -1124,24 +1152,18 @@ mod tests {
             time::Duration,
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
-            .expect("connect test client");
-        client
-            .write_all(b"PUT /nix-cache-info HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata")
-            .expect("write complete request");
-        let (stream, _) = listener.accept().expect("accept test request");
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut request = Request::read_with_io(
-            stream,
-            super::RequestIo::new(
-                Duration::from_secs(1),
-                Duration::from_secs(1),
-                Arc::clone(&cancelled),
-            )
-            .expect("request timeout is representable"),
+        let request_io = super::RequestIo::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Arc::clone(&cancelled),
         )
-        .expect("read request");
+        .expect("request timeout is representable");
+        let (request, sender) = request_with_prefetched_bytes_and_io(
+            b"PUT /nix-cache-info HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata",
+            Some(request_io),
+        );
+        let mut request = request.expect("read request");
         assert_eq!(request.body_prefix.len(), 4, "body should be prefetched");
         cancelled.store(true, Ordering::Release);
 
@@ -1149,6 +1171,8 @@ mod tests {
             .acknowledge_body()
             .expect_err("cancelled request must not be acknowledged");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        drop(request);
+        sender.join().expect("sender should finish");
     }
 
     #[test]
@@ -1372,6 +1396,13 @@ mod tests {
     fn request_with_prefetched_bytes(
         bytes: &'static [u8],
     ) -> (io::Result<Request>, thread::JoinHandle<Vec<u8>>) {
+        request_with_prefetched_bytes_and_io(bytes, None)
+    }
+
+    fn request_with_prefetched_bytes_and_io(
+        bytes: &'static [u8],
+        io: Option<RequestIo>,
+    ) -> (io::Result<Request>, thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let address = listener.local_addr().expect("listener address");
         let sender = thread::spawn(move || {
@@ -1393,7 +1424,7 @@ mod tests {
         let end = find_header_delimiter(bytes).expect("request header delimiter") + 4;
         let buffered = BufferedHead {
             stream,
-            io: None,
+            io,
             buffer,
             received: bytes.len(),
             boundary: HeaderBoundary::detected(end, bytes.len()),

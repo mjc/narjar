@@ -286,6 +286,7 @@ fn classify_io_error(error: io::Error) -> io::Result<InventoryClass> {
 fn storage_error_to_io(error: crate::cache::storage::StorageError) -> io::Error {
     match error {
         crate::cache::storage::StorageError::Io(error) => error,
+        crate::cache::storage::StorageError::Aborted(reason) => reason.into_io_error(),
         crate::cache::storage::StorageError::MissingNar => io::Error::from(io::ErrorKind::NotFound),
         error => io::Error::new(io::ErrorKind::InvalidData, error.to_string()),
     }
@@ -298,6 +299,7 @@ fn classify_storage_failure(error: &crate::cache::storage::StorageError) -> Opti
             Some(InventoryClass::HashOrSizeMismatch)
         }
         crate::cache::storage::StorageError::Io(error) => classify_io_failure(error),
+        crate::cache::storage::StorageError::Aborted(_) => None,
         crate::cache::storage::StorageError::Conflict
         | crate::cache::storage::StorageError::CollectionBusy
         | crate::cache::storage::StorageError::CollectionChanged

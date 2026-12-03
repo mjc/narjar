@@ -600,24 +600,29 @@ impl Storage {
         let decision = self
             .resolve_derivative_work(slot)?
             .reuse_verified_retained_candidate(self, slot, retained_candidate)?;
-        let output = match decision {
+        let (output, derivative_committed) = match decision {
             DerivativeWork::Reuse(output) => {
                 self.activity.record_egress_reuse();
-                output.into_inner()
+                (output.into_inner(), false)
             }
-            DerivativeWork::Generate(contract) => self.materialize_compressed_nar_checked(
-                raw,
-                slot,
-                policy,
-                contract,
-                before_publish,
-            )?,
+            DerivativeWork::Generate(contract) => (
+                self.materialize_compressed_nar_checked(
+                    raw,
+                    slot,
+                    policy,
+                    contract,
+                    before_publish,
+                )?,
+                true,
+            ),
         };
-        before_publish()?;
-        self.publish_egress_receipt_checked(
-            EgressReceipt::for_slot(slot, output.hash(), output.size()),
-            before_publish,
-        )?;
+        let receipt = EgressReceipt::for_slot(slot, output.hash(), output.size());
+        if derivative_committed {
+            self.publish_egress_receipt_checked(receipt, &mut || Ok(()))?;
+        } else {
+            before_publish()?;
+            self.publish_egress_receipt_checked(receipt, before_publish)?;
+        }
         Ok(NarRepresentation::Compressed(CompressedNarIdentity::new(
             output,
             raw.identity(),
@@ -970,7 +975,7 @@ fn read_through_chunk_error(error: super::chunk_store::ChunkStoreError) -> Stora
             StorageError::NarMismatch
         }
         ChunkStoreError::Manifest(super::chunked::ManifestError::Io(error)) => {
-            StorageError::Io(error)
+            StorageError::from(error)
         }
         ChunkStoreError::Manifest(_) => StorageError::NarMismatch,
         ChunkStoreError::Io(error)
@@ -979,6 +984,7 @@ fn read_through_chunk_error(error: super::chunk_store::ChunkStoreError) -> Stora
         {
             StorageError::NarMismatch
         }
+        ChunkStoreError::Io(error) => StorageError::from(error),
         error => super::operations::storage_error_for_chunk_store(error),
     }
 }

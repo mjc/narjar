@@ -2672,6 +2672,9 @@ fn http11_connection_serves_two_sequential_requests() {
 fn http11_connection_is_closed_after_bounded_keep_alive_requests() {
     let server = RunningServer::start("http11-bounded-keep-alive");
     let stream = TcpStream::connect(&server.address).expect("connect to narjar");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("bound wait for the server to close the connection");
     let mut writer = stream.try_clone().expect("clone client stream");
     let mut stream = BufReader::new(stream);
 

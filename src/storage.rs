@@ -90,7 +90,10 @@ pub use initialization::{
     CACHE_POLICY_DIRECTORIES, CACHE_POLICY_FILES, CACHE_RECOVERY_MARKERS, CacheCreation,
     CachePolicies, storage_directories, storage_root_entries,
 };
-pub use publication::{NarUploadPolicy, PublishOutcome, StagingReservation, StorageError};
+pub use publication::{
+    NarUploadPolicy, PublicationAbortReason, PublicationControl, PublishOutcome,
+    StagingReservation, StorageError,
+};
 pub use recovery::RecoveryStatus;
 pub use state::Storage;
 pub(crate) use state::StorageActivitySnapshot;

@@ -1551,6 +1551,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         let active = ActiveConnections::default();
         let connection = active.register(&server).unwrap();
         let reader = thread::spawn(move || {
@@ -1558,11 +1561,11 @@ mod tests {
             server.read(&mut byte)
         });
 
-        active.cancel_all();
-
         let started = Instant::now();
+        active.cancel_all();
+        let result = reader.join().unwrap();
         assert!(
-            matches!(reader.join().unwrap(), Err(_) | Ok(0)),
+            !matches!(result, Err(ref error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
             "shutdown must interrupt the blocked socket read"
         );
         assert!(started.elapsed() < Duration::from_secs(1));

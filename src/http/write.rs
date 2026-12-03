@@ -13,8 +13,8 @@ use crate::cache::{
     narinfo::{MAX_NARINFO_BYTES, TrustedPublicKeys},
     object::{NarFileName, WireEncoding},
     storage::{
-        CapacityErrorKind, NarUploadPolicy, PublishOutcome, StagingReservation, Storage,
-        StorageError, StoreHash, capacity_error_kind,
+        CapacityErrorKind, NarUploadPolicy, PublicationControl, PublishOutcome, StagingReservation,
+        Storage, StorageError, StoreHash, capacity_error_kind,
     },
 };
 
@@ -333,6 +333,7 @@ fn record_capacity_error(metrics: &Metrics, error: &StorageError) {
 fn should_record_publication_result(result: &Result<PublishOutcome, StorageError>) -> bool {
     match result {
         Ok(_) => true,
+        Err(StorageError::Aborted(_)) => false,
         Err(StorageError::Io(error)) => !RequestIo::is_control_error(error),
         Err(_) => true,
     }
@@ -375,9 +376,12 @@ fn respond_cache_info_put(
     }
 
     let request_io = upload.request.request_io();
-    let mut before_publish = || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active());
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
     let started = Instant::now();
-    let result = storage.publish_cache_info_checked(bytes.as_slice(), &mut before_publish);
+    let result = storage.publish_cache_info_controlled(bytes.as_slice(), &control);
     let request_active = upload.ensure_active().is_ok();
     if should_record_publication_result(&result) {
         metrics.publication(started.elapsed());
@@ -425,6 +429,10 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
     let length = upload.length();
     let _upload = metrics.upload(length as u64);
     let request_io = upload.request.request_io();
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
     let started = Instant::now();
     let mut reader = match upload.reader(metrics) {
         Ok(reader) => reader,
@@ -434,13 +442,13 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
             return None;
         }
     };
-    let result = storage.publish_nar_with_staging_checked(
+    let result = storage.publish_nar_with_staging_controlled(
         name,
         &mut reader,
         length as u64,
         policy,
         staging,
-        || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active()),
+        &control,
     );
     let upload_body_complete = reader.body_complete();
     let incomplete_upload_status = if upload_body_complete {
@@ -567,19 +575,18 @@ fn respond_narinfo_put(
     };
     let started = Instant::now();
     let request_io = upload.request.request_io();
-    let mut before_publish = || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active());
-    let result = match storage.bind_narinfo_checked(
-        validated,
-        egress_compression,
-        policy,
-        &mut before_publish,
-    ) {
-        Ok(bound) => {
-            let bound = bound.attributed_to(writer);
-            bound.publish_checked(&mut before_publish)
-        }
-        Err(error) => Err(error),
-    };
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
+    let result =
+        match storage.bind_narinfo_controlled(validated, egress_compression, policy, &control) {
+            Ok(bound) => {
+                let bound = bound.attributed_to(writer);
+                bound.publish_controlled(&control)
+            }
+            Err(error) => Err(error),
+        };
     let request_active = upload.ensure_active().is_ok();
     if should_record_publication_result(&result) {
         metrics.publication(started.elapsed());
@@ -669,6 +676,9 @@ mod tests {
         assert!(!should_record_publication_result(&Err(StorageError::Io(
             cancelled_error
         ))));
+        assert!(!should_record_publication_result(&Err(
+            StorageError::Aborted(crate::cache::storage::PublicationAbortReason::Cancelled)
+        )));
         assert!(should_record_publication_result(&Err(StorageError::Io(
             io::Error::from(io::ErrorKind::TimedOut),
         ))));

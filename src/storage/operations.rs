@@ -52,8 +52,8 @@ use super::{
     location::{StorePath, TemporaryPath},
     publication::{
         DestinationPublication, NEXT_TEMP, NarUploadPolicy, OwnedPublication, PublicationActivity,
-        PublicationDestination, PublishBoundary, PublishOutcome, PublishTarget, StagedPublication,
-        StagingReservation, StorageError, TemporaryDirectory, TemporaryFile,
+        PublicationControl, PublicationDestination, PublishBoundary, PublishOutcome, PublishTarget,
+        StagedPublication, StagingReservation, StorageError, TemporaryDirectory, TemporaryFile,
     },
     reconcile::{self, ReconcileEntry, ReconcileReport},
     recovery::{PublicationState, PublicationTransaction, RecoveryStatus},
@@ -79,7 +79,7 @@ pub(super) fn storage_error_for_chunk_store(error: ChunkStoreError) -> StorageEr
             io::ErrorKind::InvalidInput,
             "chunked NAR range is outside the object",
         )),
-        ChunkStoreError::Io(error) => StorageError::Io(error),
+        ChunkStoreError::Io(error) => StorageError::from(error),
         ChunkStoreError::Manifest(error) => {
             StorageError::Io(io::Error::new(io::ErrorKind::InvalidData, error))
         }
@@ -383,11 +383,11 @@ impl BoundNarInfo<'_> {
         self.publish_with_source(None)
     }
 
-    pub(crate) fn publish_checked(
+    pub(crate) fn publish_controlled(
         self,
-        before_publish: &mut impl FnMut() -> io::Result<()>,
+        control: &PublicationControl,
     ) -> Result<PublishOutcome, StorageError> {
-        self.publish_with_source_checked(None, before_publish)
+        self.publish_with_source_checked(None, &mut || control.check_io())
     }
 
     pub(crate) fn publish_read_through(
@@ -650,6 +650,14 @@ impl Storage {
         self.publish_checked(PublishTarget::CacheInfo, source, before_publish)
     }
 
+    pub fn publish_cache_info_controlled(
+        &self,
+        source: impl Read,
+        control: &PublicationControl,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_cache_info_checked(source, &mut || control.check_io())
+    }
+
     pub fn cache_info(&self) -> Result<Vec<u8>, StorageError> {
         let root = self.root_directory()?;
         let file = open_regular_at(&root, OsStr::new("nix-cache-info"))?;
@@ -723,6 +731,25 @@ impl Storage {
                 before_publish,
             ),
         }
+    }
+
+    pub fn publish_nar_with_staging_controlled(
+        &self,
+        name: NarFileName,
+        source: impl Read,
+        expected_length: u64,
+        policy: NarUploadPolicy,
+        staging: StagingReservation,
+        control: &PublicationControl,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_nar_with_staging_checked(
+            name,
+            source,
+            expected_length,
+            policy,
+            staging,
+            || control.check_io(),
+        )
     }
 
     pub(super) fn publish_chunked_nar_with_staging<Source: Read>(
@@ -803,11 +830,22 @@ impl Storage {
         policy: NarUploadPolicy,
         before_publish: &mut impl FnMut() -> io::Result<()>,
     ) -> Result<BoundNarInfo<'_>, StorageError> {
+        before_publish()?;
         let stored = self.open_verified_canonical_nar(narinfo.payload())?;
         let output = self.select_egress(&stored, output_encoding, policy, before_publish)?;
         narinfo
             .bind_to_stored_nar(stored, output)
             .map_err(|_| StorageError::NarMismatch)
+    }
+
+    pub(crate) fn bind_narinfo_controlled(
+        &self,
+        narinfo: ValidatedNarInfo,
+        output_encoding: WireEncoding,
+        policy: NarUploadPolicy,
+        control: &PublicationControl,
+    ) -> Result<BoundNarInfo<'_>, StorageError> {
+        self.bind_narinfo_checked(narinfo, output_encoding, policy, &mut || control.check_io())
     }
 
     /// Match signed NarHash and NarSize to the stored raw NAR, regardless of upload compression.
