@@ -1563,7 +1563,7 @@ impl Storage {
             Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Ok(DestinationPublicationAttempt::Existing)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 
