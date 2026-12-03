@@ -1081,7 +1081,7 @@ mod tests {
         )
         .expect("mkfifo fixture should succeed");
 
-        // rustix 1.1.5 has no mkfifo and excludes mkfifoat on Apple targets.
+        // rustix exposes no Apple mkfifo API for this rejection test.
         #[cfg(target_vendor = "apple")]
         {
             let name = std::ffi::CString::new(path.as_os_str().as_bytes())
