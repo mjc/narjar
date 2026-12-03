@@ -203,10 +203,10 @@ impl<R> Response<R> {
             ConnectionDisposition::KeepAlive => "Connection: keep-alive\r\n\r\n",
             ConnectionDisposition::Close => "Connection: close\r\n\r\n",
         });
-        if let Some(io) = io {
-            io.configure_write(stream)?;
+        match io {
+            Some(io) => io.write_all(stream, headers.as_bytes()),
+            None => stream.write_all(headers.as_bytes()),
         }
-        stream.write_all(headers.as_bytes())
     }
 
     pub(super) fn write_to(

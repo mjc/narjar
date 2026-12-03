@@ -494,13 +494,25 @@ impl TryFrom<ServeArgs> for ServeConfig {
     type Error = String;
 
     fn try_from(args: ServeArgs) -> Result<Self, Self::Error> {
-        if Instant::now()
-            .checked_add(Duration::from_secs(args.request_timeout_seconds.get()))
-            .is_none()
-        {
-            return Err(
-                "--request-timeout-seconds exceeds the platform's supported duration".to_owned(),
-            );
+        for (option, seconds) in [
+            (
+                "--request-timeout-seconds",
+                args.request_timeout_seconds.get(),
+            ),
+            ("--io-timeout-seconds", args.io_timeout_seconds.get()),
+            (
+                "--shutdown-grace-seconds",
+                args.shutdown_grace_seconds.get(),
+            ),
+        ] {
+            if Instant::now()
+                .checked_add(Duration::from_secs(seconds))
+                .is_none()
+            {
+                return Err(format!(
+                    "{option} exceeds the platform's supported duration"
+                ));
+            }
         }
         let source = args.prepare_source().map_err(|error| error.to_string())?;
         if args.peer_share_store.is_none()
@@ -842,10 +854,16 @@ mod tests {
 
     #[test]
     fn request_timeout_must_fit_the_platform_instant_range() {
-        let error = parse_serve_config(&["--request-timeout-seconds", "18446744073709551615"])
-            .expect_err("unrepresentable request timeout must fail during configuration");
-        assert!(error.contains("request-timeout-seconds"));
-        assert!(error.contains("supported duration"));
+        for option in [
+            "--request-timeout-seconds",
+            "--io-timeout-seconds",
+            "--shutdown-grace-seconds",
+        ] {
+            let error = parse_serve_config(&[option, "18446744073709551615"])
+                .expect_err("unrepresentable timeout must fail during configuration");
+            assert!(error.contains(option), "{error}");
+            assert!(error.contains("supported duration"), "{error}");
+        }
     }
 
     #[test]

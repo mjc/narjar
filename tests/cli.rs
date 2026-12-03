@@ -2690,6 +2690,17 @@ fn http11_connection_is_closed_after_bounded_keep_alive_requests() {
             response.starts_with(b"HTTP/1.1 200 OK\r\n"),
             "request {request_number}: {response:?}"
         );
+        let expected_connection = if request_number == 99 {
+            "Connection: close\r\n"
+        } else {
+            "Connection: keep-alive\r\n"
+        };
+        assert!(
+            response
+                .windows(expected_connection.len())
+                .any(|window| window == expected_connection.as_bytes()),
+            "request {request_number} must advertise its connection disposition: {response:?}"
+        );
     }
 
     let mut trailing = [0; 1];

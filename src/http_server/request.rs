@@ -54,6 +54,20 @@ impl RequestIo {
         self.configure_timeout(stream, false)
     }
 
+    pub(crate) fn write_all(&self, stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+        let mut written = 0;
+        while written < bytes.len() {
+            self.configure_write(stream)?;
+            match stream.write(&bytes[written..]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn ensure_active(&self) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -325,7 +339,11 @@ impl BufferedHead {
             }
             scanned_until = received;
             if received == buffer.len() {
-                return Err((stream, invalid_data("request headers exceed 16 KiB")));
+                let error = io
+                    .as_ref()
+                    .and_then(|io| io.ensure_active().err())
+                    .unwrap_or_else(|| invalid_data("request headers exceed 16 KiB"));
+                return Err((stream, error));
             }
             let unread = buffer
                 .get_mut(received..)
@@ -368,6 +386,9 @@ impl BufferedHead {
     }
 
     fn into_request(self) -> Result<Request, (TcpStream, io::Error)> {
+        if let Some(error) = self.io.as_ref().and_then(|io| io.ensure_active().err()) {
+            return Err((self.stream, error));
+        }
         let parsed = match ParsedHead::parse(&self) {
             Ok(parsed) => parsed,
             Err(error) => return Err((self.stream, error)),
@@ -560,6 +581,10 @@ impl Request {
         self.io.as_ref().map_or(Ok(()), RequestIo::ensure_active)
     }
 
+    pub(crate) fn request_io(&self) -> Option<RequestIo> {
+        self.io.clone()
+    }
+
     /// Acknowledge an admitted upload before its client transmits the body.
     pub fn acknowledge_body(&mut self) -> io::Result<()> {
         self.ensure_active()?;
@@ -571,9 +596,10 @@ impl Request {
                     .is_some_and(|length| length > self.body_prefix.len())
                 {
                     if let Some(io) = &self.io {
-                        io.configure_write(&self.stream)?;
+                        io.write_all(&mut self.stream, b"HTTP/1.1 100 Continue\r\n\r\n")?;
+                    } else {
+                        self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                     }
-                    self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 }
                 Ok(())
             }
@@ -1054,6 +1080,42 @@ mod tests {
         let error = request
             .acknowledge_body()
             .expect_err("cancelled request must not be acknowledged");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn cancellation_after_header_read_precedes_malformed_request_classification() {
+        use std::{
+            net::TcpListener,
+            sync::{Arc, atomic::AtomicBool},
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let _client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect client");
+        let (stream, _) = listener.accept().expect("accept connection");
+        let mut buffer = [0; super::MAX_HEADER_BYTES];
+        let bytes = b"malformed\r\n\r\n";
+        buffer[..bytes.len()].copy_from_slice(bytes);
+        let io = super::RequestIo::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Arc::new(AtomicBool::new(true)),
+        )
+        .expect("request timeout is representable");
+        let buffered = super::BufferedHead {
+            stream,
+            io: Some(io),
+            buffer,
+            received: bytes.len(),
+            boundary: super::HeaderBoundary::detected(bytes.len(), bytes.len()),
+        };
+
+        let error = match buffered.into_request() {
+            Err((_, error)) => error,
+            Ok(_) => panic!("cancellation should take precedence over parse classification"),
+        };
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 

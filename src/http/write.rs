@@ -346,6 +346,10 @@ fn respond_cache_info_put(
     let bytes = match upload.read_body(cache_info.len(), metrics) {
         Ok(bytes) => bytes,
         Err(status) => {
+            if upload.ensure_active().is_err() {
+                guard.record_aborted_response();
+                return None;
+            }
             metrics.validation_failure(ValidationClass::Body);
             return upload.respond(guard, status);
         }
@@ -399,6 +403,7 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
     } = context;
     let length = upload.length();
     let _upload = metrics.upload(length as u64);
+    let request_io = upload.request.request_io();
     let started = Instant::now();
     let mut reader = match upload.reader(metrics) {
         Ok(reader) => reader,
@@ -408,16 +413,28 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
             return None;
         }
     };
-    let result =
-        storage.publish_nar_with_staging(name, &mut reader, length as u64, policy, staging);
-    let incomplete_upload_status = if reader.body_complete() {
+    let result = storage.publish_nar_with_staging_checked(
+        name,
+        &mut reader,
+        length as u64,
+        policy,
+        staging,
+        || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active()),
+    );
+    let upload_body_complete = reader.body_complete();
+    let incomplete_upload_status = if upload_body_complete {
         None
     } else {
-        metrics.validation_failure(ValidationClass::Nar);
         response_after_incomplete_upload(&result, &mut reader)
     };
-    let upload_body_complete = reader.body_complete();
     drop(reader);
+    if upload.ensure_active().is_err() {
+        guard.record_aborted_response();
+        return None;
+    }
+    if !upload_body_complete {
+        metrics.validation_failure(ValidationClass::Nar);
+    }
     metrics.publication(started.elapsed());
     metrics.record_publication_result(&result);
     if !upload_body_complete {
@@ -507,6 +524,10 @@ fn respond_narinfo_put(
     let bytes = match upload.read_body(MAX_NARINFO_BYTES as usize, metrics) {
         Ok(bytes) => bytes,
         Err(status) => {
+            if upload.ensure_active().is_err() {
+                guard.record_aborted_response();
+                return None;
+            }
             metrics.validation_failure(ValidationClass::Body);
             return upload.respond(guard, status);
         }
@@ -523,10 +544,17 @@ fn respond_narinfo_put(
         return None;
     }
     let started = Instant::now();
-    let result = storage
-        .bind_narinfo(validated, egress_compression, policy)
-        .map(|bound| bound.attributed_to(writer))
-        .and_then(|bound| bound.publish());
+    let result = match storage.bind_narinfo(validated, egress_compression, policy) {
+        Ok(bound) => {
+            let bound = bound.attributed_to(writer);
+            if upload.ensure_active().is_err() {
+                guard.record_aborted_response();
+                return None;
+            }
+            bound.publish()
+        }
+        Err(error) => Err(error),
+    };
     metrics.publication(started.elapsed());
     metrics.record_publication_result(&result);
     if let Err(error) = &result {

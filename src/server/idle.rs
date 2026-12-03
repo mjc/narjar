@@ -31,6 +31,12 @@ struct WaitingConnection {
 impl WaitingConnection {
     fn new(accepted: AcceptedRequest, timeout: Duration) -> io::Result<Self> {
         accepted.stream.set_nonblocking(true)?;
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "idle timeout exceeds the platform's supported duration",
+            )
+        })?;
         Ok(Self {
             accepted: AcceptedRequest {
                 stream: TcpStream::from_std(accepted.stream),
@@ -38,7 +44,7 @@ impl WaitingConnection {
                 _connection: accepted._connection,
                 requests_served: accepted.requests_served,
             },
-            deadline: Instant::now() + timeout,
+            deadline,
         })
     }
 

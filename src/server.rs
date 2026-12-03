@@ -298,11 +298,16 @@ fn run_request_worker(receiver: Receiver<AcceptedRequest>, context: RequestWorke
             requests_served,
         } = accepted;
         let mut admission = Some(_admission);
-        if let Some(stream) =
-            process_next_request(stream, &mut admission, Arc::clone(&_connection), &context)
-        {
+        let close_after_response = requests_served.saturating_add(1) >= MAX_REQUESTS_PER_CONNECTION;
+        if let Some(stream) = process_next_request(
+            stream,
+            &mut admission,
+            Arc::clone(&_connection),
+            close_after_response,
+            &context,
+        ) {
             let requests_served = requests_served.saturating_add(1);
-            if requests_served < MAX_REQUESTS_PER_CONNECTION {
+            if !close_after_response {
                 context.idle.park(AcceptedRequest {
                     stream,
                     _admission: admission.expect("read response retains its connection admission"),
@@ -318,6 +323,7 @@ fn process_next_request(
     stream: TcpStream,
     admission: &mut Option<Admission>,
     connection: Arc<ActiveConnection>,
+    close_after_response: bool,
     context: &RequestWorkerContext,
 ) -> Option<TcpStream> {
     if context.stopping.load(Ordering::Acquire) {
@@ -339,7 +345,10 @@ fn process_next_request(
     let failure_io = request_io.clone();
     match Request::read_with_io(stream, request_io) {
         Ok(_) if context.stopping.load(Ordering::Acquire) => None,
-        Ok(request) => {
+        Ok(mut request) => {
+            if close_after_response {
+                request.close_after_response();
+            }
             if let Some(tracker) = &context.tracker
                 && crate::peerix_tracker::is_mount(request.url())
             {
@@ -364,6 +373,7 @@ fn process_next_request(
             }
         }
         Err((mut stream, error)) => {
+            let error = failure_io.ensure_active().err().unwrap_or(error);
             report_request_read_failure(&mut stream, error, &context.metrics, &failure_io);
             None
         }
@@ -915,7 +925,14 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         refresh.handle.thread().unpark();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(config.shutdown_grace_seconds.get());
+    let Some(deadline) =
+        Instant::now().checked_add(Duration::from_secs(config.shutdown_grace_seconds.get()))
+    else {
+        active_connections.cancel_all();
+        return Err(Error::runtime(
+            "shutdown grace period exceeds the platform's supported duration",
+        ));
+    };
     if let Some(control) = control
         && let Err(error) = control.finish(deadline)
     {
@@ -1689,6 +1706,10 @@ mod tests {
         assert!(matches!(
             request_read_failure_outcome(io::ErrorKind::TimedOut),
             ConnectionOutcome::TimedOut
+        ));
+        assert!(matches!(
+            request_read_failure_outcome(io::ErrorKind::ConnectionAborted),
+            ConnectionOutcome::Disconnected
         ));
         assert!(matches!(
             request_read_failure_outcome(io::ErrorKind::InvalidData),

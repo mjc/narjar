@@ -212,15 +212,18 @@ impl Storage {
                     .receive_read_through(source, expected)?
                     .commit(),
                 super::state::PayloadStorage::Chunked(store) => self
-                    .publish_chunked_nar_with_staging(ChunkedNarUpload {
-                        store,
-                        name,
-                        source,
-                        expected_length,
-                        policy,
-                        reservation,
-                        identity_requirement: DecodedNarIdentityRequirement::Signed(expected),
-                    }),
+                    .publish_chunked_nar_with_staging(
+                        ChunkedNarUpload {
+                            store,
+                            name,
+                            source,
+                            expected_length,
+                            policy,
+                            reservation,
+                            identity_requirement: DecodedNarIdentityRequirement::Signed(expected),
+                        },
+                        || Ok(()),
+                    ),
             },
             ReadThroughStaging::Retained {
                 expected,

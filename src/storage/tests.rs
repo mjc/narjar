@@ -412,6 +412,44 @@ fn upload_raw_nar(storage: &Storage, raw: &[u8], policy: super::NarUploadPolicy)
     identity
 }
 
+#[test]
+fn request_expiration_before_nar_commit_leaves_no_published_payload() {
+    let (directory, storage) = flat_storage_fixture();
+    let raw = b"request body completes before its deadline expires";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let name = NarFileName::raw(identity.hash());
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+
+    let result = storage.publish_nar_with_staging_checked(
+        name,
+        Cursor::new(raw),
+        raw.len() as u64,
+        super::NarUploadPolicy::new(raw.len() as u64, 0),
+        reservation,
+        || {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline expired",
+            ))
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        !directory
+            .path()
+            .join(format!("nar/{}.nar", identity.hash()))
+            .exists(),
+        "expired upload must not expose the final NAR"
+    );
+}
+
 fn directory_entry_count(path: impl AsRef<Path>) -> usize {
     fs::read_dir(path).expect("read fixture directory").count()
 }

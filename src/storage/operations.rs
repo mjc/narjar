@@ -622,6 +622,7 @@ impl Storage {
         self.publish_nar_with_staging(name, source, expected_length, policy, staging)
     }
 
+    #[cfg(test)]
     pub fn publish_nar_with_staging(
         &self,
         name: NarFileName,
@@ -630,15 +631,35 @@ impl Storage {
         policy: NarUploadPolicy,
         staging: StagingReservation,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_nar_with_staging_checked(
+            name,
+            source,
+            expected_length,
+            policy,
+            staging,
+            || Ok(()),
+        )
+    }
+
+    pub fn publish_nar_with_staging_checked(
+        &self,
+        name: NarFileName,
+        source: impl Read,
+        expected_length: u64,
+        policy: NarUploadPolicy,
+        staging: StagingReservation,
+        mut before_publish: impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
         policy.ensure_encoded_size_within_limit(expected_length)?;
         match &self.payloads {
             PayloadStorage::Flat => {
                 let receiving = self.begin_upload(name, expected_length, policy, staging)?;
                 let complete = receiving.receive(source)?;
+                before_publish()?;
                 complete.commit()
             }
-            PayloadStorage::Chunked(store) => {
-                self.publish_chunked_nar_with_staging(ChunkedNarUpload {
+            PayloadStorage::Chunked(store) => self.publish_chunked_nar_with_staging(
+                ChunkedNarUpload {
                     store,
                     name,
                     source,
@@ -646,14 +667,16 @@ impl Storage {
                     policy,
                     reservation: staging,
                     identity_requirement: DecodedNarIdentityRequirement::NotProvidedByTheCaller,
-                })
-            }
+                },
+                before_publish,
+            ),
         }
     }
 
     pub(super) fn publish_chunked_nar_with_staging<Source: Read>(
         &self,
         upload: ChunkedNarUpload<'_, Source>,
+        mut before_publish: impl FnMut() -> io::Result<()>,
     ) -> Result<PublishOutcome, StorageError> {
         let ChunkedNarUpload {
             store,
@@ -681,6 +704,7 @@ impl Storage {
             &mut destination,
         )?;
         identity_requirement.verify(received.identity())?;
+        before_publish()?;
         let completed = destination
             .finish(received.identity())
             .map_err(storage_error_for_chunk_store)?;
