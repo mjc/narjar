@@ -508,7 +508,11 @@ impl Staged<'_, Validated<ReceivedUpload<'_>>> {
         before_publish: &mut impl FnMut() -> io::Result<()>,
     ) -> Result<PublishOutcome, StorageError> {
         self.commit_with_receipt_checkpoint(|boundary| {
-            if boundary == super::publication::PublishBoundary::BeforeFinalLink {
+            if matches!(
+                boundary,
+                super::publication::PublishBoundary::BeforeFinalLink
+                    | super::publication::PublishBoundary::BeforeIngestionReceiptPublication
+            ) {
                 before_publish()?;
             }
             Ok(())
@@ -545,9 +549,11 @@ impl Staged<'_, Validated<ReceivedUpload<'_>>> {
             transaction,
             &mut checkpoint,
         )?;
-        storage
-            .activity
-            .record_upload_publication(outcome, identity.size().get());
+        if outcome == PublishOutcome::Created {
+            storage
+                .activity
+                .record_upload_publication(outcome, identity.size().get());
+        }
         checkpoint(super::publication::PublishBoundary::AfterNarPublication)?;
         if let Some(retained) = retained {
             let output = retained.commit()?;
@@ -555,9 +561,17 @@ impl Staged<'_, Validated<ReceivedUpload<'_>>> {
         }
         match received {
             ReceivedNar::Raw(_) => {}
-            ReceivedNar::Compressed(receipt) => {
+            ReceivedNar::Compressed(receipt) if outcome == PublishOutcome::Created => {
                 storage.publish_ingestion_receipt(receipt)?;
             }
+            ReceivedNar::Compressed(receipt) => {
+                storage.publish_ingestion_receipt_with_checkpoint(receipt, &mut checkpoint)?;
+            }
+        }
+        if outcome == PublishOutcome::Identical {
+            storage
+                .activity
+                .record_upload_publication(outcome, identity.size().get());
         }
         // Keep the disk reservation until both payload and receipt are durable.
         activity.protect(ProtectedObject::CanonicalNar(identity.hash()))?;

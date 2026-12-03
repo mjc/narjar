@@ -272,6 +272,7 @@ pub(super) enum PublishBoundary {
     BeforeParentSync,
     AfterParentSync,
     AfterNarPublication,
+    BeforeIngestionReceiptPublication,
 }
 
 #[cfg(test)]

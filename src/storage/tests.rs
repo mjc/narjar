@@ -556,6 +556,68 @@ fn request_expiration_after_chunk_finalization_prevents_manifest_visibility() {
     );
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn request_expiration_before_identical_chunked_ingestion_receipt_prevents_visibility() {
+    use std::cell::Cell;
+
+    let (directory, storage) = storage_fixture(StorageBackend::Chunked.try_into().unwrap());
+    let raw = b"an existing chunk manifest must not gain a receipt after expiry";
+    let raw_hash = NarHash::from_digest(Sha256::digest(raw).into());
+    storage
+        .publish_nar(
+            NarFileName::raw(raw_hash),
+            Cursor::new(raw),
+            raw.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+        )
+        .expect("publish the canonical chunk manifest");
+
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let checks = Cell::new(0);
+    let result = storage.publish_nar_with_staging_checked(
+        NarFileName::new(encoded, encoding),
+        Cursor::new(&compressed),
+        compressed.len() as u64,
+        super::NarUploadPolicy::new(1024, 0),
+        reservation,
+        || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired before the identical upload receipt link",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        directory
+            .path()
+            .join(super::MANIFEST_DIRECTORY)
+            .join(format!("{raw_hash}.manifest"))
+            .exists(),
+        "the preexisting canonical manifest remains available"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        0,
+        "the expired request must not publish a compressed identity receipt"
+    );
+}
+
 fn directory_entry_count(path: impl AsRef<Path>) -> usize {
     fs::read_dir(path).expect("read fixture directory").count()
 }
@@ -2260,6 +2322,118 @@ fn a_restart_after_raw_commit_retries_receipt_publication() {
             "the retry must publish exactly one durable receipt"
         );
     }
+}
+
+#[test]
+fn request_expiration_before_ingestion_receipt_publication_keeps_receipt_hidden() {
+    use std::cell::Cell;
+
+    let directory = TestDir::new();
+    let raw = b"canonical NAR is durable before its compressed receipt";
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let storage = initialize_storage(directory.path()).expect("initialize storage");
+    let raw_hash = NarHash::from_digest(Sha256::digest(raw).into());
+    storage
+        .publish_nar(
+            NarFileName::raw(raw_hash),
+            Cursor::new(raw),
+            raw.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+        )
+        .expect("publish the canonical NAR before the compressed upload");
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let complete = storage
+        .begin_upload(
+            NarFileName::new(encoded, encoding),
+            compressed.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+            reservation,
+        )
+        .expect("begin compressed upload")
+        .receive(Cursor::new(&compressed))
+        .expect("receive compressed upload");
+    let checks = Cell::new(0);
+    let result = complete.commit_checked(&mut || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 3 {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request expired before ingestion receipt publication",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert_eq!(
+        fs::read(storage.layout().nar_path(raw_hash)).unwrap(),
+        raw,
+        "the canonical NAR remains durable after request expiry"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        0,
+        "the expired request must not publish its ingestion receipt"
+    );
+}
+
+#[test]
+fn created_nar_publishes_its_ingestion_receipt_after_the_final_link() {
+    use std::cell::Cell;
+
+    let directory = TestDir::new();
+    let raw = b"finish the durable payload and its compressed receipt together";
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let storage = initialize_storage(directory.path()).expect("initialize storage");
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let complete = storage
+        .begin_upload(
+            NarFileName::new(encoded, encoding),
+            compressed.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+            reservation,
+        )
+        .expect("begin compressed upload")
+        .receive(Cursor::new(&compressed))
+        .expect("receive compressed upload");
+    let checks = Cell::new(0);
+    let outcome = complete
+        .commit_checked(&mut || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 1 {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired after the canonical NAR was created",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("finish the receipt paired with a newly published NAR");
+
+    assert_eq!(outcome, PublishOutcome::Created);
+    assert_eq!(
+        checks.get(),
+        1,
+        "the new payload needs one final-link check"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        1,
+        "the new payload must keep its receipt"
+    );
 }
 
 #[test]

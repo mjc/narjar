@@ -791,9 +791,19 @@ impl Storage {
         let outcome = completed.outcome();
         self.activity
             .record_upload_validated_logical_bytes(identity.size().get());
-        self.activity
-            .record_upload_publication(outcome, identity.size().get());
-        self.publish_ingestion_receipt_for_received_nar(received)?;
+        if outcome == PublishOutcome::Created {
+            self.activity
+                .record_upload_publication(outcome, identity.size().get());
+        }
+        self.publish_ingestion_receipt_for_received_nar_checked(
+            received,
+            outcome,
+            &mut before_publish,
+        )?;
+        if outcome == PublishOutcome::Identical {
+            self.activity
+                .record_upload_publication(outcome, identity.size().get());
+        }
         activity.protect(ProtectedObject::CanonicalNar(identity.hash()))?;
         completed.release_reservation();
         Ok(outcome)
@@ -1785,10 +1795,25 @@ impl Storage {
         &self,
         receipt: IngestionReceipt,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_ingestion_receipt_with_checkpoint(receipt, &mut |_| Ok(()))
+    }
+
+    pub(super) fn publish_ingestion_receipt_with_checkpoint(
+        &self,
+        receipt: IngestionReceipt,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
+    ) -> Result<PublishOutcome, StorageError> {
         let bytes = receipt.bytes();
-        self.publish(
+        checkpoint(PublishBoundary::BeforeIngestionReceiptPublication)?;
+        self.publish_with(
             PublishTarget::IngestionReceipt(&receipt),
             Cursor::new(bytes),
+            |boundary| {
+                if boundary == PublishBoundary::BeforeFinalLink {
+                    checkpoint(PublishBoundary::BeforeIngestionReceiptPublication)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -1800,6 +1825,36 @@ impl Storage {
             ReceivedNar::Raw(_) => Ok(()),
             ReceivedNar::Compressed(receipt) => self.publish_ingestion_receipt(receipt).map(|_| ()),
         }
+    }
+
+    pub(super) fn publish_ingestion_receipt_for_received_nar_checked(
+        &self,
+        received: ReceivedNar,
+        outcome: PublishOutcome,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<(), StorageError> {
+        match received {
+            ReceivedNar::Raw(_) => Ok(()),
+            ReceivedNar::Compressed(receipt) if outcome == PublishOutcome::Created => {
+                self.publish_ingestion_receipt(receipt).map(|_| ())
+            }
+            ReceivedNar::Compressed(receipt) => self
+                .publish_ingestion_receipt_checked(receipt, before_publish)
+                .map(|_| ()),
+        }
+    }
+
+    pub(super) fn publish_ingestion_receipt_checked(
+        &self,
+        receipt: IngestionReceipt,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        before_publish()?;
+        self.publish_checked(
+            PublishTarget::IngestionReceipt(&receipt),
+            Cursor::new(receipt.bytes()),
+            before_publish,
+        )
     }
 
     pub(super) fn read_ingestion_receipt(
