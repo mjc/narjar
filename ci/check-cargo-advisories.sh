@@ -3,7 +3,13 @@ set -euo pipefail
 
 source ci/cargo-audit-output.sh
 
-if audit_report=$(cargo-audit audit --file Cargo.lock --deny warnings 2>&1); then
+# chrono has no patched release; Iroh's Windows network monitoring dependency
+# currently reaches it through netwatch and wmi. Track removal of this exception
+# when that dependency chain no longer needs chrono.
+if audit_report=$(cargo-audit audit \
+  --ignore RUSTSEC-2026-0543 \
+  --file Cargo.lock \
+  --deny warnings 2>&1); then
   if cargo_audit_report_has_registry_failure "$audit_report"; then
     printf '%s\n' "$audit_report" >&2
     printf '%s\n' \
