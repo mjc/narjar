@@ -357,6 +357,12 @@ prevent an external writer from exhausting the filesystem.
 reads and writes, not a total transfer deadline. The default is 30 seconds.
 A large transfer may take longer while continuing to make progress.
 
+`--request-timeout-seconds` limits the total time for one request, including
+time spent making progress. It starts when a worker begins parsing the request
+and defaults to one hour. The limit covers body reads and response writes.
+Keep-alive connections are closed after 100 completed requests so one client
+cannot retain an in-flight slot indefinitely by continually reusing it.
+
 Capacity failures return 507 for space, quota, or inode exhaustion, and 503
 for read-only storage. Unexpected I/O and synchronization failures return 500.
 A failure after response headers are sent closes the connection instead of
@@ -364,7 +370,8 @@ changing its status.
 
 SIGINT and SIGTERM stop accepting work and wait up to `--shutdown-grace-seconds`
 (default 30) for active GC, requests, and publications to finish. A second signal
-exits immediately.
+exits immediately. If the grace period expires, the server closes active request
+sockets before exiting.
 The NixOS module's default stop timeout is the grace period plus 10 seconds.
 Systemd waits for the daemon's readiness notification before starting dependent
 units, including online GC. Startup recovery has a one-hour service timeout.

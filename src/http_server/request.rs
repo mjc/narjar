@@ -3,6 +3,11 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -10,12 +15,82 @@ pub(crate) use super::response::FORCE_PORTABLE_FILE_COPY;
 pub(super) use super::response::Response;
 #[cfg(test)]
 pub(super) use super::response::StatusCode;
-use super::response::{
-    CompletedTransfer, ConnectionDisposition, TransferFailure, copy_file_to_stream, invalid_data,
-};
+use super::response::{CompletedTransfer, ConnectionDisposition, TransferFailure, invalid_data};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
+
+#[derive(Clone)]
+pub(crate) struct RequestIo {
+    deadline: Instant,
+    io_timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RequestIo {
+    pub(crate) fn new(
+        io_timeout: Duration,
+        request_timeout: Duration,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let deadline = Instant::now().checked_add(request_timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "request timeout exceeds the platform's supported duration",
+            )
+        })?;
+        Ok(Self {
+            deadline,
+            io_timeout,
+            cancelled,
+        })
+    }
+
+    pub(crate) fn configure_read(&self, stream: &TcpStream) -> io::Result<()> {
+        self.configure_timeout(stream, true)
+    }
+
+    pub(crate) fn configure_write(&self, stream: &TcpStream) -> io::Result<()> {
+        self.configure_timeout(stream, false)
+    }
+
+    pub(crate) fn ensure_active(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "request was cancelled",
+            ));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline expired",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_error(&self, error: io::Error) -> io::Error {
+        self.ensure_active().err().unwrap_or(error)
+    }
+
+    fn configure_timeout(&self, stream: &TcpStream, read: bool) -> io::Result<()> {
+        self.ensure_active()?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline expired",
+            ));
+        }
+        let timeout = self.io_timeout.min(remaining);
+        if read {
+            stream.set_read_timeout(Some(timeout))
+        } else {
+            stream.set_write_timeout(Some(timeout))
+        }
+    }
+}
 
 #[inline]
 fn find_header_delimiter(scanned: &[u8]) -> Option<usize> {
@@ -182,6 +257,7 @@ impl HeaderBoundary {
 
 struct BufferedHead {
     stream: TcpStream,
+    io: Option<RequestIo>,
     buffer: [u8; MAX_HEADER_BYTES],
     received: usize,
     boundary: HeaderBoundary,
@@ -199,6 +275,7 @@ struct ParsedHead {
 
 pub struct Request {
     stream: TcpStream,
+    io: Option<RequestIo>,
     buffer: [u8; MAX_HEADER_BYTES],
     body_prefix: Range<usize>,
     http_method: String,
@@ -226,7 +303,7 @@ enum RequestBodyDisposition {
 }
 
 impl BufferedHead {
-    fn read(mut stream: TcpStream) -> Result<Self, (TcpStream, io::Error)> {
+    fn read(mut stream: TcpStream, io: Option<RequestIo>) -> Result<Self, (TcpStream, io::Error)> {
         let mut buffer = [0; MAX_HEADER_BYTES];
         let mut received = 0;
         let mut scanned_until: usize = 0;
@@ -240,6 +317,7 @@ impl BufferedHead {
                 let boundary = HeaderBoundary::detected(search_start + offset + 4, received);
                 return Ok(Self {
                     stream,
+                    io,
                     buffer,
                     received,
                     boundary,
@@ -252,13 +330,32 @@ impl BufferedHead {
             let unread = buffer
                 .get_mut(received..)
                 .expect("received bytes fit the header buffer");
+            if let Some(io) = &io {
+                if let Err(error) = io.configure_read(&stream) {
+                    return Err((stream, error));
+                }
+            }
             let read = match stream.read(unread) {
                 Ok(0) if received == 0 => {
+                    if let Some(error) = io.as_ref().and_then(|io| io.ensure_active().err()) {
+                        return Err((stream, error));
+                    }
                     return Err((stream, io::Error::from(io::ErrorKind::UnexpectedEof)));
                 }
-                Ok(0) => return Err((stream, invalid_data("request ended early"))),
+                Ok(0) => {
+                    if let Some(error) = io.as_ref().and_then(|io| io.ensure_active().err()) {
+                        return Err((stream, error));
+                    }
+                    return Err((stream, invalid_data("request ended early")));
+                }
                 Ok(read) => read,
-                Err(error) => return Err((stream, error)),
+                Err(error) => {
+                    let error = match &io {
+                        Some(control) => control.read_error(error),
+                        None => error,
+                    };
+                    return Err((stream, error));
+                }
             };
             received += read;
         }
@@ -277,6 +374,7 @@ impl BufferedHead {
         };
         Ok(Request {
             stream: self.stream,
+            io: self.io,
             buffer: self.buffer,
             body_prefix: self.boundary.body_prefix(),
             http_method: parsed.http_method,
@@ -411,8 +509,16 @@ fn request_connection_disposition(
 }
 
 impl Request {
+    #[cfg(test)]
     pub fn read(stream: TcpStream) -> Result<Self, (TcpStream, io::Error)> {
-        BufferedHead::read(stream)?.into_request()
+        BufferedHead::read(stream, None)?.into_request()
+    }
+
+    pub(crate) fn read_with_io(
+        stream: TcpStream,
+        io: RequestIo,
+    ) -> Result<Self, (TcpStream, io::Error)> {
+        BufferedHead::read(stream, Some(io))?.into_request()
     }
 
     pub fn method(&self) -> Method {
@@ -450,8 +556,13 @@ impl Request {
         self.expectation
     }
 
+    pub(crate) fn ensure_active(&self) -> io::Result<()> {
+        self.io.as_ref().map_or(Ok(()), RequestIo::ensure_active)
+    }
+
     /// Acknowledge an admitted upload before its client transmits the body.
     pub fn acknowledge_body(&mut self) -> io::Result<()> {
+        self.ensure_active()?;
         match std::mem::replace(&mut self.expectation, RequestExpectation::None) {
             RequestExpectation::None => Ok(()),
             RequestExpectation::Continue => {
@@ -459,6 +570,9 @@ impl Request {
                     .body_length
                     .is_some_and(|length| length > self.body_prefix.len())
                 {
+                    if let Some(io) = &self.io {
+                        io.configure_write(&self.stream)?;
+                    }
                     self.stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
                 }
                 Ok(())
@@ -481,6 +595,7 @@ impl Request {
         }
         Ok(BodyReader {
             stream: &mut self.stream,
+            io: self.io.as_ref(),
             prefix: self
                 .buffer
                 .get(self.body_prefix.clone())
@@ -507,7 +622,12 @@ impl Request {
         let head = self.method == Method::Head;
         let connection = self.response_connection_disposition();
         let mut stream = self.stream;
-        let body_bytes = response.write_to(&mut stream, head, connection)?;
+        if let Some(io) = &self.io {
+            io.configure_write(&stream)
+                .map_err(TransferFailure::before_body)?;
+        }
+        let body_bytes =
+            response.write_to_with_io(&mut stream, head, connection, self.io.as_ref())?;
         Ok(CompletedTransfer {
             connection: match connection {
                 ConnectionDisposition::KeepAlive => Some(stream),
@@ -527,13 +647,23 @@ impl Request {
         let head = self.method == Method::Head;
         let connection = self.response_connection_disposition();
         let mut stream = self.stream;
+        if let Some(io) = &self.io {
+            io.configure_write(&stream)
+                .map_err(TransferFailure::before_body)?;
+        }
         response
-            .write_headers(&mut stream, connection)
+            .write_headers_with_io(&mut stream, connection, self.io.as_ref())
             .map_err(TransferFailure::before_body)?;
         let body_bytes = if head {
             0
         } else {
-            copy_file_to_stream(&mut file, &mut stream, offset, length)?
+            super::response::copy_file_to_stream_with_io(
+                &mut file,
+                &mut stream,
+                offset,
+                length,
+                self.io.as_ref(),
+            )?
         };
         Ok(CompletedTransfer {
             connection: match connection {
@@ -580,6 +710,7 @@ pub enum BodyReaderError {
 
 pub struct BodyReader<'a> {
     stream: &'a mut TcpStream,
+    io: Option<&'a RequestIo>,
     prefix: &'a [u8],
     prefix_offset: usize,
     remaining: usize,
@@ -596,7 +727,16 @@ impl Drop for BodyReader<'_> {
 
 impl Read for BodyReader<'_> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || output.is_empty() {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if let Some(io) = self.io {
+            if let Err(error) = io.ensure_active() {
+                *self.state = BodyState::Failed;
+                return Err(error);
+            }
+        }
+        if self.remaining == 0 {
             return Ok(0);
         }
         let available = self.prefix.len().saturating_sub(self.prefix_offset);
@@ -612,11 +752,20 @@ impl Read for BodyReader<'_> {
             return Ok(count);
         }
         let output_length = output.len().min(self.remaining);
+        if let Some(io) = self.io {
+            if let Err(error) = io.configure_read(self.stream) {
+                *self.state = BodyState::Failed;
+                return Err(error);
+            }
+        }
         let count = match self.stream.read(&mut output[..output_length]) {
             Ok(count) => count,
             Err(error) => {
                 *self.state = BodyState::Failed;
-                return Err(error);
+                return Err(match self.io {
+                    Some(control) => control.read_error(error),
+                    None => error,
+                });
             }
         };
         if count == 0 {
@@ -830,6 +979,152 @@ mod tests {
     }
 
     #[test]
+    fn an_absolute_deadline_stops_a_body_that_keeps_making_progress() {
+        use std::{
+            sync::{Arc, atomic::AtomicBool},
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("listener address");
+        let sender = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("connect test listener");
+            stream
+                .write_all(b"PUT /nar/example.nar HTTP/1.1\r\nContent-Length: 8\r\n\r\n")
+                .expect("write request headers");
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(60));
+                if stream.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+        let (stream, _) = listener.accept().expect("accept test request");
+        let request_io = super::RequestIo::new(
+            Duration::from_secs(1),
+            Duration::from_millis(220),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("request timeout is representable");
+        let mut request = Request::read_with_io(stream, request_io).expect("read request headers");
+        let error = request
+            .as_reader()
+            .expect("body is available")
+            .read_to_end(&mut Vec::new())
+            .expect_err("slow-drip body must exceed its absolute request deadline");
+
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        sender.join().expect("slow sender should finish");
+    }
+
+    #[test]
+    fn a_cancelled_prefetched_body_is_rejected_before_reading() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
+            .expect("connect test client");
+        client
+            .write_all(b"PUT /nix-cache-info HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata")
+            .expect("write complete request");
+        let (stream, _) = listener.accept().expect("accept test request");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut request = Request::read_with_io(
+            stream,
+            super::RequestIo::new(
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                Arc::clone(&cancelled),
+            )
+            .expect("request timeout is representable"),
+        )
+        .expect("read request");
+        assert_eq!(request.body_prefix.len(), 4, "body should be prefetched");
+        cancelled.store(true, Ordering::Release);
+
+        let error = request
+            .acknowledge_body()
+            .expect_err("cancelled request must not be acknowledged");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    }
+
+    #[test]
+    fn an_expired_prefetched_body_is_not_acknowledged() {
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
+            .expect("connect test client");
+        client
+            .write_all(b"PUT /nix-cache-info HTTP/1.1\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\ndata")
+            .expect("write complete request");
+        let (stream, _) = listener.accept().expect("accept test request");
+        let mut request = Request::read_with_io(
+            stream,
+            super::RequestIo::new(
+                Duration::from_secs(1),
+                Duration::from_millis(20),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .expect("request timeout is representable"),
+        )
+        .expect("read request");
+        std::thread::sleep(Duration::from_millis(40));
+
+        let error = request
+            .acknowledge_body()
+            .expect_err("expired request must not be acknowledged");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn an_absolute_deadline_bounds_response_writes() {
+        use std::{
+            io::repeat,
+            sync::{Arc, atomic::AtomicBool},
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap())
+            .expect("connect test client");
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nConnection: close\r\n\r\n")
+            .expect("write request");
+        let (stream, _) = listener.accept().expect("accept test request");
+        let io = super::RequestIo::new(
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("request timeout is representable");
+        let request = Request::read_with_io(stream, io).expect("read request");
+        let started = std::time::Instant::now();
+        let failure = request
+            .respond(Response::new(
+                StatusCode::OK,
+                repeat(0).take(64 * 1024 * 1024),
+                64 * 1024 * 1024,
+            ))
+            .expect_err("a non-reading client must not hold a response past its deadline");
+
+        assert!(matches!(
+            failure.error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn parser_requires_the_scanner_header_boundary() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let address = listener.local_addr().expect("listener address");
@@ -842,6 +1137,7 @@ mod tests {
         buffer[..bytes.len()].copy_from_slice(bytes);
         let buffered = BufferedHead {
             stream,
+            io: None,
             buffer,
             received: bytes.len(),
             boundary: HeaderBoundary::detected(bytes.len() - 1, bytes.len()),
@@ -967,6 +1263,7 @@ mod tests {
         let end = find_header_delimiter(bytes).expect("request header delimiter") + 4;
         let buffered = BufferedHead {
             stream,
+            io: None,
             buffer,
             received: bytes.len(),
             boundary: HeaderBoundary::detected(end, bytes.len()),

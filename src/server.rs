@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 
 use crate::cache::{
     auth::Authorizer,
-    http_server::{Method, Request, StatusCode, write_status},
+    http_server::{Method, Request, StatusCode, write_status, write_status_with_io},
     narinfo::TrustedPublicKeys,
     object::WireEncoding,
     storage::{
@@ -32,6 +32,8 @@ use crate::{
 
 mod idle;
 use crate::host::{self, notify_service_ready};
+
+const MAX_REQUESTS_PER_CONNECTION: usize = 100;
 
 struct Admissions {
     limit: usize,
@@ -78,11 +80,56 @@ impl Drop for Admission {
 struct AcceptedRequest<S = TcpStream> {
     stream: S,
     _admission: Admission,
+    _connection: Arc<ActiveConnection>,
+    requests_served: usize,
+}
+
+struct ActiveConnection {
+    shutdown_stream: TcpStream,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct ActiveConnections(Mutex<Vec<std::sync::Weak<ActiveConnection>>>);
+
+impl ActiveConnections {
+    fn register(&self, stream: &TcpStream) -> io::Result<Arc<ActiveConnection>> {
+        let connection = Arc::new(ActiveConnection {
+            shutdown_stream: stream.try_clone()?,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let mut connections = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.retain(|connection| connection.strong_count() != 0);
+        connections.push(Arc::downgrade(&connection));
+        Ok(connection)
+    }
+
+    fn cancel_all(&self) {
+        let mut connections = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.retain(|connection| {
+            if let Some(connection) = connection.upgrade() {
+                connection.cancelled.store(true, Ordering::Release);
+                let _ = connection
+                    .shutdown_stream
+                    .shutdown(std::net::Shutdown::Both);
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 struct QueuedPublication {
     request: PublicationRequest,
     _admission: Admission,
+    _connection: Arc<ActiveConnection>,
     _staging: StagingReservation,
     queued_at: Instant,
 }
@@ -154,6 +201,8 @@ struct RequestWorkerContext {
     stopping: Arc<AtomicBool>,
     min_free_bytes: u64,
     max_encoded_nar_bytes: u64,
+    io_timeout: Duration,
+    request_timeout: Duration,
     idle: Arc<idle::IdleConnections>,
     tracker: Option<Arc<crate::peerix_tracker::Tracker>>,
 }
@@ -202,6 +251,7 @@ fn respond_to_queued_publication(
     let QueuedPublication {
         mut request,
         _admission,
+        _connection,
         _staging,
         queued_at,
     } = publication;
@@ -241,13 +291,25 @@ fn run_request_worker(receiver: Receiver<AcceptedRequest>, context: RequestWorke
     receiver.iter().for_each(|accepted| {
         let _activity = context.metrics.worker(WorkerKind::Request);
         context.metrics.connection_dequeued();
-        let AcceptedRequest { stream, _admission } = accepted;
+        let AcceptedRequest {
+            stream,
+            _admission,
+            _connection,
+            requests_served,
+        } = accepted;
         let mut admission = Some(_admission);
-        if let Some(stream) = process_next_request(stream, &mut admission, &context) {
-            context.idle.park(AcceptedRequest {
-                stream,
-                _admission: admission.expect("read response retains its connection admission"),
-            });
+        if let Some(stream) =
+            process_next_request(stream, &mut admission, Arc::clone(&_connection), &context)
+        {
+            let requests_served = requests_served.saturating_add(1);
+            if requests_served < MAX_REQUESTS_PER_CONNECTION {
+                context.idle.park(AcceptedRequest {
+                    stream,
+                    _admission: admission.expect("read response retains its connection admission"),
+                    _connection,
+                    requests_served,
+                });
+            }
         }
     });
 }
@@ -255,12 +317,27 @@ fn run_request_worker(receiver: Receiver<AcceptedRequest>, context: RequestWorke
 fn process_next_request(
     stream: TcpStream,
     admission: &mut Option<Admission>,
+    connection: Arc<ActiveConnection>,
     context: &RequestWorkerContext,
 ) -> Option<TcpStream> {
     if context.stopping.load(Ordering::Acquire) {
         return None;
     }
-    match Request::read(stream) {
+    let request_io = match crate::cache::http_server::RequestIo::new(
+        context.io_timeout,
+        context.request_timeout,
+        Arc::clone(&connection.cancelled),
+    ) {
+        Ok(request_io) => request_io,
+        Err(_) => {
+            context
+                .metrics
+                .record_connection_outcome(ConnectionOutcome::TimedOut);
+            return None;
+        }
+    };
+    let failure_io = request_io.clone();
+    match Request::read_with_io(stream, request_io) {
         Ok(_) if context.stopping.load(Ordering::Acquire) => None,
         Ok(request) => {
             if let Some(tracker) = &context.tracker
@@ -270,7 +347,7 @@ fn process_next_request(
             }
             match request.method() {
                 Method::Put if let ReadSource::FlatCache = &*context.source => {
-                    queue_publication(request, admission, context);
+                    queue_publication(request, admission, connection, context);
                     None
                 }
                 Method::Get | Method::Head | Method::Other | Method::Put => respond(
@@ -287,7 +364,7 @@ fn process_next_request(
             }
         }
         Err((mut stream, error)) => {
-            report_request_read_failure(&mut stream, error, &context.metrics);
+            report_request_read_failure(&mut stream, error, &context.metrics, &failure_io);
             None
         }
     }
@@ -296,6 +373,7 @@ fn process_next_request(
 fn queue_publication(
     request: Request,
     admission: &mut Option<Admission>,
+    connection: Arc<ActiveConnection>,
     context: &RequestWorkerContext,
 ) {
     let Some(request) = prepare_publication(
@@ -322,18 +400,24 @@ fn queue_publication(
         _admission: admission
             .take()
             .expect("connection admission remains until publication is queued"),
+        _connection: connection,
         _staging: staging,
         queued_at: Instant::now(),
     };
     context.publications.enqueue(publication);
 }
 
-fn report_request_read_failure(stream: &mut TcpStream, error: io::Error, metrics: &Metrics) {
+fn report_request_read_failure(
+    stream: &mut TcpStream,
+    error: io::Error,
+    metrics: &Metrics,
+    request_io: &crate::cache::http_server::RequestIo,
+) {
     let outcome = request_read_failure_outcome(error.kind());
     metrics.record_connection_outcome(outcome);
     match outcome {
         ConnectionOutcome::MalformedRequest | ConnectionOutcome::TimedOut => {
-            let _ = write_status(stream, StatusCode::BAD_REQUEST);
+            let _ = write_status_with_io(stream, StatusCode::BAD_REQUEST, Some(request_io));
         }
         ConnectionOutcome::Admitted
         | ConnectionOutcome::AdmissionRejected
@@ -344,20 +428,16 @@ fn report_request_read_failure(stream: &mut TcpStream, error: io::Error, metrics
 
 fn try_dispatch(
     sender: &Sender<AcceptedRequest>,
-    admissions: &Arc<Admissions>,
     metrics: &Metrics,
+    admission: Admission,
     stream: TcpStream,
+    connection: Arc<ActiveConnection>,
 ) -> Option<TcpStream> {
-    let admission = match admissions.try_acquire() {
-        Some(admission) => admission,
-        None => {
-            metrics.record_connection_outcome(ConnectionOutcome::AdmissionRejected);
-            return Some(stream);
-        }
-    };
     let accepted = AcceptedRequest {
         stream,
         _admission: admission,
+        _connection: connection,
+        requests_served: 0,
     };
 
     metrics.connection_queued();
@@ -540,6 +620,7 @@ struct AcceptLoopContext {
     metrics: Arc<Metrics>,
     stopping: Arc<AtomicBool>,
     publications: Arc<PublicationQueue>,
+    active_connections: Arc<ActiveConnections>,
     io_timeout: Duration,
 }
 
@@ -562,11 +643,34 @@ fn run_accept_loop_with(
                     configure_accepted_socket(&stream, context.io_timeout).map_err(|error| {
                         Error::runtime(format!("cannot configure socket timeouts: {error}"))
                     })?;
+                    let admission = match context.admissions.try_acquire() {
+                        Some(admission) => admission,
+                        None => {
+                            context
+                                .metrics
+                                .record_connection_outcome(ConnectionOutcome::AdmissionRejected);
+                            let mut stream = stream;
+                            let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
+                            return Ok(());
+                        }
+                    };
+                    let connection = match context.active_connections.register(&stream) {
+                        Ok(connection) => connection,
+                        Err(_) => {
+                            context
+                                .metrics
+                                .record_connection_outcome(ConnectionOutcome::Disconnected);
+                            drop(admission);
+                            drop(stream);
+                            return Ok(());
+                        }
+                    };
                     if let Some(mut stream) = try_dispatch(
                         &context.sender,
-                        &context.admissions,
                         &context.metrics,
+                        admission,
                         stream,
+                        connection,
                     ) {
                         let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
                     }
@@ -686,7 +790,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     };
 
     println!(
-        "listening http://{} workers={} max_in_flight={} max_nar_bytes={} max_encoded_nar_bytes={} max_decoder_memory_bytes={} max_concurrent_decoders={} min_free_bytes={} shutdown_grace_seconds={} io_timeout_seconds={}",
+        "listening http://{} workers={} max_in_flight={} max_nar_bytes={} max_encoded_nar_bytes={} max_decoder_memory_bytes={} max_concurrent_decoders={} min_free_bytes={} shutdown_grace_seconds={} io_timeout_seconds={} request_timeout_seconds={}",
         listener
             .local_addr()
             .map_err(|error| Error::runtime(format!("cannot inspect listener: {error}")))?,
@@ -698,7 +802,8 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         publication_workers,
         config.min_free_bytes,
         config.shutdown_grace_seconds,
-        config.io_timeout_seconds
+        config.io_timeout_seconds,
+        config.request_timeout_seconds
     );
     io::stdout()
         .flush()
@@ -722,6 +827,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         },
     );
     let admissions = Arc::new(Admissions::new(max_in_flight, Arc::clone(&metrics)));
+    let active_connections = Arc::new(ActiveConnections::default());
     let (sender, receiver) = bounded::<AcceptedRequest>(max_in_flight);
     let (publication_sender, publication_receiver) = bounded::<QueuedPublication>(max_in_flight);
     let publications = Arc::new(PublicationQueue::new(
@@ -758,6 +864,8 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         stopping: Arc::clone(&stopping),
         min_free_bytes,
         max_encoded_nar_bytes,
+        io_timeout: Duration::from_secs(config.io_timeout_seconds.get()),
+        request_timeout: Duration::from_secs(config.request_timeout_seconds.get()),
         idle,
         tracker: peerix_refresh
             .as_ref()
@@ -775,7 +883,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     notify_service_ready(std::env::var_os("NOTIFY_SOCKET").as_deref())
         .map_err(|error| Error::runtime(format!("cannot report service readiness: {error}")))?;
 
-    run_accept_loop(
+    let accept_result = run_accept_loop(
         listener,
         AcceptLoopContext {
             sender,
@@ -783,9 +891,14 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             metrics: Arc::clone(&metrics),
             stopping: Arc::clone(&stopping),
             publications,
+            active_connections: Arc::clone(&active_connections),
             io_timeout: Duration::from_secs(config.io_timeout_seconds.get()),
         },
-    )?;
+    );
+    if accept_result.is_err() {
+        active_connections.cancel_all();
+    }
+    accept_result?;
     drop(advertisement);
     idle_handle
         .join()
@@ -803,12 +916,17 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     }
 
     let deadline = Instant::now() + Duration::from_secs(config.shutdown_grace_seconds.get());
-    control
-        .map(|control| control.finish(deadline))
-        .transpose()
-        .map_err(|error| Error::runtime(format!("maintenance shutdown failed: {error}")))?;
+    if let Some(control) = control
+        && let Err(error) = control.finish(deadline)
+    {
+        active_connections.cancel_all();
+        return Err(Error::runtime(format!(
+            "maintenance shutdown failed: {error}"
+        )));
+    }
     while handles.iter().any(|handle| !handle.is_finished()) {
         if Instant::now() >= deadline {
+            active_connections.cancel_all();
             return Err(Error::runtime("shutdown grace period expired"));
         }
         thread::sleep(Duration::from_millis(10));
@@ -823,6 +941,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         .any(|handle| !handle.is_finished())
     {
         if Instant::now() >= deadline {
+            active_connections.cancel_all();
             return Err(Error::runtime("shutdown grace period expired"));
         }
         thread::sleep(Duration::from_millis(10));
@@ -843,6 +962,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     if let Some(refresh) = &peer_share {
         while !refresh.handle.is_finished() {
             if Instant::now() >= deadline {
+                active_connections.cancel_all();
                 return Err(Error::runtime("shutdown grace period expired"));
             }
             thread::sleep(Duration::from_millis(10));
@@ -861,6 +981,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     if let Some(refresh) = &peerix_refresh {
         while !refresh.handle.is_finished() {
             if Instant::now() >= deadline {
+                active_connections.cancel_all();
                 return Err(Error::runtime("shutdown grace period expired"));
             }
             thread::sleep(Duration::from_millis(10));
@@ -1006,17 +1127,19 @@ fn spawn_population_sampler(
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{self, Write},
+        io::{self, Read, Write},
         net::{TcpListener, TcpStream},
         panic::{AssertUnwindSafe, catch_unwind},
-        sync::Arc,
+        sync::{Arc, atomic::AtomicBool},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use crate::cache::{http_server::Request, metrics::Metrics};
 
-    use super::{Admissions, configure_accepted_socket, request_read_failure_outcome};
+    use super::{
+        ActiveConnections, Admissions, configure_accepted_socket, request_read_failure_outcome,
+    };
     use crate::cache::metrics::ConnectionOutcome;
 
     #[cfg(unix)]
@@ -1389,6 +1512,7 @@ mod tests {
             metrics: Arc::clone(&metrics),
             stopping: Arc::clone(&stopping),
             publications: Arc::new(super::PublicationQueue::new(publication_sender, metrics)),
+            active_connections: Arc::new(super::ActiveConnections::default()),
             io_timeout: Duration::from_secs(1),
         };
         let mut pending = [Err(error), Ok(stream)].into_iter();
@@ -1403,6 +1527,29 @@ mod tests {
             .try_recv()
             .expect("the next connection reaches a worker");
         assert!(accepted.stream.nodelay().unwrap());
+    }
+
+    #[test]
+    fn shutdown_closes_active_sockets_to_cancel_blocked_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let active = ActiveConnections::default();
+        let connection = active.register(&server).unwrap();
+        let reader = thread::spawn(move || {
+            let mut byte = [0; 1];
+            server.read(&mut byte)
+        });
+
+        active.cancel_all();
+
+        let started = Instant::now();
+        assert!(
+            matches!(reader.join().unwrap(), Err(_) | Ok(0)),
+            "shutdown must interrupt the blocked socket read"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(connection);
     }
 
     #[test]
@@ -1454,6 +1601,8 @@ mod tests {
             stopping: Arc::clone(&stopping),
             min_free_bytes: 0,
             max_encoded_nar_bytes: 1024,
+            io_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(30),
             idle,
             tracker: None,
         };
@@ -1488,9 +1637,13 @@ mod tests {
                 b"PUT /nar/0000000000000000000000000000000000000000000000000000.nar HTTP/1.1\r\nContent-Length: 4\r\nAuthorization: Basic OnRlc3Q=\r\nExpect: 100-continue\r\n\r\n",
             ).unwrap();
             let (stream, _) = listener.accept().unwrap();
+            let connection = Arc::new(super::ActiveConnection {
+                shutdown_stream: stream.try_clone().unwrap(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            });
             let request = Request::read(stream).unwrap();
             let mut admission = admissions.try_acquire();
-            super::queue_publication(request, &mut admission, &context);
+            super::queue_publication(request, &mut admission, connection, &context);
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
             assert!(

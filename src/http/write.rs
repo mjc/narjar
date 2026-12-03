@@ -239,6 +239,10 @@ fn require_upload_size_within_limit(length: u64, limit: u64) -> Result<u64, Stat
 }
 
 impl UploadRequest {
+    fn ensure_active(&self) -> io::Result<()> {
+        self.request.ensure_active()
+    }
+
     fn accept(request: Request, metrics: &Metrics) -> Option<Self> {
         match Self::validate_headers_and_length(&request) {
             Ok(length) => Some(Self { request, length }),
@@ -349,6 +353,11 @@ fn respond_cache_info_put(
     if bytes != cache_info {
         metrics.validation_failure(ValidationClass::Body);
         return upload.respond(guard, StatusCode::CONFLICT);
+    }
+
+    if upload.ensure_active().is_err() {
+        guard.record_aborted_response();
+        return None;
     }
 
     let started = Instant::now();
@@ -509,6 +518,10 @@ fn respond_narinfo_put(
             return upload.respond(guard, StatusCode::UNPROCESSABLE_ENTITY);
         }
     };
+    if upload.ensure_active().is_err() {
+        guard.record_aborted_response();
+        return None;
+    }
     let started = Instant::now();
     let result = storage
         .bind_narinfo(validated, egress_compression, policy)
