@@ -364,10 +364,19 @@ fn respond_cache_info_put(
         return None;
     }
 
+    let request_io = upload.request.request_io();
+    let mut before_publish = || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active());
     let started = Instant::now();
-    let result = storage.publish_cache_info(bytes.as_slice());
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
+    let result = storage.publish_cache_info_checked(bytes.as_slice(), &mut before_publish);
+    let request_active = upload.ensure_active().is_ok();
+    if request_active || result.is_ok() {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if !request_active {
+        guard.record_aborted_response();
+        return None;
+    }
     if let Err(error) = &result {
         record_capacity_error(metrics, error);
     }
@@ -428,15 +437,18 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
         response_after_incomplete_upload(&result, &mut reader)
     };
     drop(reader);
-    if upload.ensure_active().is_err() {
+    let request_active = upload.ensure_active().is_ok();
+    if request_active || result.is_ok() {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if !request_active {
         guard.record_aborted_response();
         return None;
     }
     if !upload_body_complete {
         metrics.validation_failure(ValidationClass::Nar);
     }
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
     if !upload_body_complete {
         if let Some(status) = incomplete_upload_status {
             drop(upload.respond(guard, status));
@@ -539,24 +551,30 @@ fn respond_narinfo_put(
             return upload.respond(guard, StatusCode::UNPROCESSABLE_ENTITY);
         }
     };
-    if upload.ensure_active().is_err() {
-        guard.record_aborted_response();
-        return None;
-    }
     let started = Instant::now();
-    let result = match storage.bind_narinfo(validated, egress_compression, policy) {
+    let request_io = upload.request.request_io();
+    let mut before_publish = || request_io.as_ref().map_or(Ok(()), |io| io.ensure_active());
+    let result = match storage.bind_narinfo_checked(
+        validated,
+        egress_compression,
+        policy,
+        &mut before_publish,
+    ) {
         Ok(bound) => {
             let bound = bound.attributed_to(writer);
-            if upload.ensure_active().is_err() {
-                guard.record_aborted_response();
-                return None;
-            }
-            bound.publish()
+            bound.publish_checked(&mut before_publish)
         }
         Err(error) => Err(error),
     };
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
+    let request_active = upload.ensure_active().is_ok();
+    if request_active || result.is_ok() {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if !request_active {
+        guard.record_aborted_response();
+        return None;
+    }
     if let Err(error) = &result {
         record_capacity_error(metrics, error);
     }

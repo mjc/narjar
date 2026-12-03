@@ -282,14 +282,22 @@ fn encode_canonical_raw_nar_into_capacity_checked_staging_file(
 }
 
 impl Derivative<'_, Validated<EncodedIdentity>> {
-    fn commit(self) -> Result<EncodedIdentity, StorageError> {
+    fn commit_checked(
+        self,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<EncodedIdentity, StorageError> {
         let output = self.state.into_inner();
         let storage = self.temporary.storage();
         let temporary = self.temporary.into_file();
         let target = PublishTarget::RepairEgressNar(output);
         let destination = target.destination();
         destination.validate_path()?;
-        storage.commit_temporary(destination, &temporary, self.transaction, |_| Ok(()))?;
+        storage.commit_temporary(destination, &temporary, self.transaction, |boundary| {
+            if boundary == super::publication::PublishBoundary::BeforeFinalLink {
+                before_publish()?;
+            }
+            Ok(())
+        })?;
         Ok(output)
     }
 }
@@ -438,12 +446,16 @@ impl Storage {
         raw: &VerifiedCanonicalNar<'_>,
         encoding: WireEncoding,
         policy: NarUploadPolicy,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
     ) -> Result<NarRepresentation, StorageError> {
         match encoding {
             WireEncoding::Raw => Ok(NarRepresentation::Raw(raw.identity())),
-            WireEncoding::Compressed(codec) => {
-                self.select_compressed(raw, EgressSlot::new(raw.identity(), codec), policy)
-            }
+            WireEncoding::Compressed(codec) => self.select_compressed_checked(
+                raw,
+                EgressSlot::new(raw.identity(), codec),
+                policy,
+                before_publish,
+            ),
         }
     }
 
@@ -488,13 +500,30 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     fn select_compressed(
         &self,
         raw: &VerifiedCanonicalNar<'_>,
         slot: EgressSlot,
         policy: NarUploadPolicy,
     ) -> Result<NarRepresentation, StorageError> {
-        self.select_compressed_with_retained_candidate(raw, slot, policy, None)
+        self.select_compressed_checked(raw, slot, policy, &mut || Ok(()))
+    }
+
+    fn select_compressed_checked(
+        &self,
+        raw: &VerifiedCanonicalNar<'_>,
+        slot: EgressSlot,
+        policy: NarUploadPolicy,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<NarRepresentation, StorageError> {
+        self.select_compressed_with_retained_candidate_checked(
+            raw,
+            slot,
+            policy,
+            None,
+            before_publish,
+        )
     }
 
     fn select_compressed_with_retained_candidate(
@@ -503,6 +532,23 @@ impl Storage {
         slot: EgressSlot,
         policy: NarUploadPolicy,
         retained_candidate: Option<EncodedIdentity>,
+    ) -> Result<NarRepresentation, StorageError> {
+        self.select_compressed_with_retained_candidate_checked(
+            raw,
+            slot,
+            policy,
+            retained_candidate,
+            &mut || Ok(()),
+        )
+    }
+
+    fn select_compressed_with_retained_candidate_checked(
+        &self,
+        raw: &VerifiedCanonicalNar<'_>,
+        slot: EgressSlot,
+        policy: NarUploadPolicy,
+        retained_candidate: Option<EncodedIdentity>,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
     ) -> Result<NarRepresentation, StorageError> {
         let lock = self.destination_lock(slot.lock_key());
         let waiting_since = Instant::now();
@@ -516,6 +562,7 @@ impl Storage {
                 guard
             }
         };
+        before_publish()?;
         let decision = self
             .resolve_derivative_work(slot)?
             .reuse_verified_retained_candidate(self, slot, retained_candidate)?;
@@ -524,11 +571,19 @@ impl Storage {
                 self.activity.record_egress_reuse();
                 output.into_inner()
             }
-            DerivativeWork::Generate(contract) => {
-                self.materialize_compressed_nar(raw, slot, policy, contract)?
-            }
+            DerivativeWork::Generate(contract) => self.materialize_compressed_nar_checked(
+                raw,
+                slot,
+                policy,
+                contract,
+                before_publish,
+            )?,
         };
-        self.publish_egress_receipt(EgressReceipt::for_slot(slot, output.hash(), output.size()))?;
+        before_publish()?;
+        self.publish_egress_receipt_checked(
+            EgressReceipt::for_slot(slot, output.hash(), output.size()),
+            before_publish,
+        )?;
         Ok(NarRepresentation::Compressed(CompressedNarIdentity::new(
             output,
             raw.identity(),
@@ -551,6 +606,7 @@ impl Storage {
         }
     }
 
+    #[cfg(test)]
     fn materialize_compressed_nar(
         &self,
         raw: &VerifiedCanonicalNar<'_>,
@@ -558,12 +614,23 @@ impl Storage {
         policy: NarUploadPolicy,
         contract: GenerationContract,
     ) -> Result<EncodedIdentity, StorageError> {
+        self.materialize_compressed_nar_checked(raw, slot, policy, contract, &mut || Ok(()))
+    }
+
+    fn materialize_compressed_nar_checked(
+        &self,
+        raw: &VerifiedCanonicalNar<'_>,
+        slot: EgressSlot,
+        policy: NarUploadPolicy,
+        contract: GenerationContract,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<EncodedIdentity, StorageError> {
         self.activity.record_egress_generation_started();
         let result = (|| {
             StagedDerivative::begin(self)?
                 .start_streaming()?
                 .encode_canonical_raw_nar(raw, slot, policy, contract)?
-                .commit()
+                .commit_checked(before_publish)
         })();
         match result {
             Ok(output) => {
@@ -670,6 +737,18 @@ impl Storage {
         self.publish(
             PublishTarget::EgressReceipt(&receipt),
             Cursor::new(receipt.bytes()),
+        )
+    }
+
+    fn publish_egress_receipt_checked(
+        &self,
+        receipt: EgressReceipt,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_checked(
+            PublishTarget::EgressReceipt(&receipt),
+            Cursor::new(receipt.bytes()),
+            before_publish,
         )
     }
 
@@ -880,7 +959,75 @@ mod durability_tests {
         },
     };
     use sha2::{Digest, Sha256};
-    use std::{fs, io::Cursor};
+    use std::{cell::Cell, fs, io::Cursor};
+
+    #[test]
+    fn expired_request_does_not_publish_a_compressed_derivative() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Directory::open(directory.path()).unwrap();
+        let storage = CacheCreation::prepare(&root, SupportedStorageBackend::FLAT)
+            .unwrap()
+            .create_or_complete()
+            .unwrap();
+        let raw_bytes = b"canonical raw NAR for request-scoped egress";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(raw_bytes).into()),
+            NarSize::new(raw_bytes.len() as u64),
+        );
+        storage
+            .publish(
+                PublishTarget::Nar(NarFileName::raw(identity.hash())),
+                Cursor::new(raw_bytes),
+            )
+            .unwrap();
+        let raw = storage
+            .open_verified_canonical_nar(NarRepresentation::Raw(identity))
+            .unwrap();
+        let checks = Cell::new(0);
+
+        let result = storage.select_compressed_checked(
+            &raw,
+            EgressSlot::new(identity, CompressionCodec::Zstd),
+            NarUploadPolicy::new(u64::MAX, 0),
+            &mut || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request expired before derivative publication",
+                    ))
+                }
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        let published_nars = fs::read_dir(directory.path().join("nar"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "nar")
+            })
+            .count();
+        assert_eq!(
+            published_nars, 1,
+            "only the preexisting raw NAR should be visible"
+        );
+        assert_eq!(
+            fs::read_dir(directory.path().join(EGRESS_RECEIPT_DIRECTORY))
+                .unwrap()
+                .count(),
+            0,
+            "an expired request must not publish an egress receipt"
+        );
+    }
 
     #[test]
     fn derivative_reuse_completes_a_failed_repair_barrier_even_with_an_earlier_raw_handle() {

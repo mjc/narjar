@@ -503,6 +503,18 @@ impl Staged<'_, Validated<ReceivedUpload<'_>>> {
         })
     }
 
+    pub(super) fn commit_checked(
+        self,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.commit_with_receipt_checkpoint(|boundary| {
+            if boundary == super::publication::PublishBoundary::BeforeFinalLink {
+                before_publish()?;
+            }
+            Ok(())
+        })
+    }
+
     fn commit_with_receipt_checkpoint(
         self,
         mut checkpoint: impl FnMut(super::publication::PublishBoundary) -> Result<(), StorageError>,

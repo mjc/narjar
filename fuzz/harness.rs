@@ -87,7 +87,7 @@ pub fn cache_info(input: &[u8]) {
     let directory = tempfile::tempdir().expect("temporary storage directory");
     let root = Directory::open(directory.path()).expect("open storage directory");
     let storage = initialize_cache(&root);
-    let _ = storage.publish_cache_info(Cursor::new(input));
+    let _ = storage.publish_cache_info_checked(Cursor::new(input), &mut || Ok(()));
     std::fs::write(directory.path().join("nix-cache-info"), input)
         .expect("write cache-info fixture");
     let _ = storage.cache_info();

@@ -450,6 +450,112 @@ fn request_expiration_before_nar_commit_leaves_no_published_payload() {
     );
 }
 
+#[test]
+fn request_cancellation_while_waiting_for_nar_publication_lock_prevents_visibility() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_directory, storage) = flat_storage_fixture();
+    let storage = Arc::new(storage);
+    let raw = b"a request can expire while its NAR waits for the destination lock";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let name = NarFileName::raw(identity.hash());
+    let destination = PublishTarget::Nar(name).destination();
+    let publication_lock = storage.destination_lock(storage.destination_key(&destination));
+    let publication_guard = publication_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let callback_ran = Arc::new(AtomicBool::new(false));
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let publisher = {
+        let storage = Arc::clone(&storage);
+        let cancelled = Arc::clone(&cancelled);
+        let callback_ran = Arc::clone(&callback_ran);
+        std::thread::spawn(move || {
+            storage.publish_nar_with_staging_checked(
+                name,
+                Cursor::new(raw),
+                raw.len() as u64,
+                super::NarUploadPolicy::new(raw.len() as u64, 0),
+                reservation,
+                || {
+                    let was_cancelled = cancelled.load(Ordering::Acquire);
+                    if !callback_ran.swap(true, Ordering::AcqRel) {
+                        checked_tx.send(()).expect("signal the first request check");
+                    }
+                    if was_cancelled {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "request cancelled while waiting to publish",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        })
+    };
+    checked_rx
+        .recv()
+        .expect("wait for the pre-lock request check");
+    cancelled.store(true, Ordering::Release);
+    drop(publication_guard);
+
+    assert!(matches!(
+        publisher.join().expect("join the publisher"),
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted
+    ));
+    assert!(!storage.layout().nar_path(identity.hash()).exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn request_expiration_after_chunk_finalization_prevents_manifest_visibility() {
+    use std::cell::Cell;
+
+    let (directory, storage) = storage_fixture(StorageBackend::Chunked.try_into().unwrap());
+    let raw = b"the chunk manifest must remain hidden after the request expires";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+    let checks = Cell::new(0);
+    let result = storage.publish_nar_with_staging_checked(
+        NarFileName::raw(identity.hash()),
+        Cursor::new(raw),
+        raw.len() as u64,
+        super::NarUploadPolicy::new(raw.len() as u64, 0),
+        reservation,
+        || {
+            checks.set(checks.get() + 1);
+            match checks.get() {
+                1 => Ok(()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired during chunk finalization",
+                )),
+            }
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        !directory
+            .path()
+            .join(super::MANIFEST_DIRECTORY)
+            .join(format!("{}.manifest", identity.hash()))
+            .exists(),
+        "a timed-out upload must not expose its chunk manifest"
+    );
+}
+
 fn directory_entry_count(path: impl AsRef<Path>) -> usize {
     fs::read_dir(path).expect("read fixture directory").count()
 }
