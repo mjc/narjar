@@ -592,6 +592,20 @@ pub fn create_private_directory(path: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
+pub fn create_private_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    let name = ChildName::new(name)?;
+    let directory = create_child(
+        parent,
+        &name,
+        Kind::Directory,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC,
+        FILE_CREATE,
+        FilePrivacy::Private,
+    )?;
+    parent.sync_all()?;
+    Ok(directory)
+}
+
 struct NameBuffer(Vec<usize>);
 
 impl NameBuffer {

@@ -333,6 +333,7 @@ impl CacheLayout {
             collection: Default::default(),
             delivery_validation: DeliveryValidationCache::default(),
             publication_locks: Mutex::new(HashMap::new()),
+            publication_records: Mutex::new(()),
             fetch_failure_log: Mutex::new(()),
             narinfo_publication_locks: Mutex::new(HashMap::new()),
             staging_budget: Arc::new(Mutex::new(Default::default())),

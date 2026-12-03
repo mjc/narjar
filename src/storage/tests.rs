@@ -4711,6 +4711,57 @@ fn a_committed_narinfo_keeps_a_private_publication_record_for_seven_days() {
 }
 
 #[test]
+fn concurrent_publication_records_create_private_indexes_and_serialize_updates() {
+    use std::{ffi::OsStr, sync::Barrier};
+
+    use super::{open_directory_at, publication_record};
+    use crate::cache::filesystem::validate_private_directory;
+
+    let (_directory, storage) = flat_storage_fixture();
+    let stores = (1..=8)
+        .map(|value| StoreHash::parse(&format!("{value:032x}")).unwrap())
+        .collect::<Vec<_>>();
+    let gate = Arc::new(Barrier::new(stores.len()));
+
+    std::thread::scope(|scope| {
+        let storage = &storage;
+        let writers = stores
+            .iter()
+            .copied()
+            .map(|store| {
+                let gate = Arc::clone(&gate);
+                scope.spawn(move || {
+                    gate.wait();
+                    storage.remember_publication(
+                        &store,
+                        &format!("/nix/store/{}-sample", store.as_str()),
+                        None,
+                        Some(NarFileName::raw(NarHash::parse(NAR_ID).unwrap())),
+                        SystemTime::now(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for writer in writers {
+            writer
+                .join()
+                .unwrap()
+                .expect("concurrent record publication");
+        }
+    });
+
+    let now = SystemTime::now();
+    for store in stores {
+        assert!(storage.publication_record(&store, now).unwrap().is_some());
+    }
+    let root = storage.root_directory().unwrap();
+    for name in [publication_record::DIRECTORY, publication_record::NAR_NAMES] {
+        let directory = open_directory_at(&root, OsStr::new(name)).unwrap();
+        validate_private_directory(&directory).unwrap();
+    }
+}
+
+#[test]
 fn recent_fetch_failures_keep_seven_days_and_a_bounded_private_log() {
     use std::time::UNIX_EPOCH;
 
