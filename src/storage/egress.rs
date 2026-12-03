@@ -237,6 +237,7 @@ impl<'storage> Derivative<'storage, Streaming> {
         slot: EgressSlot,
         policy: NarUploadPolicy,
         contract: GenerationContract,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
     ) -> Result<ReadyDerivative<'storage>, StorageError> {
         let Self {
             mut temporary,
@@ -244,24 +245,37 @@ impl<'storage> Derivative<'storage, Streaming> {
             state: _,
         } = self;
         let storage = temporary.storage();
-        let mut reservation = storage.reserve_staging(0, policy.min_free_bytes())?;
-        #[cfg(test)]
-        storage.egress_generations.fetch_add(1, Ordering::Relaxed);
-        let output = encode_canonical_raw_nar_into_capacity_checked_staging_file(
-            raw,
-            slot.codec(),
-            temporary.file_mut(),
-            &mut reservation,
-            policy.min_free_bytes(),
-        )?;
-        contract.verify_generated_output(output)?;
-        temporary.file_mut().sync_all()?;
-        transaction.transition(PublicationState::Validated)?;
-        Ok(Derivative {
-            temporary,
-            transaction,
-            state: Validated::new(output),
-        })
+        let result = (|| {
+            let mut reservation = storage.reserve_staging(0, policy.min_free_bytes())?;
+            #[cfg(test)]
+            storage.egress_generations.fetch_add(1, Ordering::Relaxed);
+            let output = encode_canonical_raw_nar_into_capacity_checked_staging_file(
+                raw,
+                slot.codec(),
+                temporary.file_mut(),
+                &mut reservation,
+                policy.min_free_bytes(),
+                before_publish,
+            )?;
+            contract.verify_generated_output(output)?;
+            before_publish()?;
+            temporary.file_mut().sync_all()?;
+            transaction.transition(PublicationState::Validated)?;
+            Ok::<_, StorageError>(output)
+        })();
+        match result {
+            Ok(output) => Ok(Derivative {
+                temporary,
+                transaction,
+                state: Validated::new(output),
+            }),
+            Err(error) => {
+                if temporary.cleanup().is_ok() {
+                    transaction.cancel();
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -271,14 +285,34 @@ fn encode_canonical_raw_nar_into_capacity_checked_staging_file(
     temporary: &mut File,
     reservation: &mut super::publication::StagingReservation,
     min_free_bytes: u64,
+    before_publish: &mut impl FnMut() -> io::Result<()>,
 ) -> Result<EncodedIdentity, StorageError> {
     let mut destination = CapacityCheckedStagingWriter::new(temporary, reservation, min_free_bytes);
-    let mut source = raw.reader()?;
+    let mut source = CheckedReader {
+        source: raw.reader()?,
+        before_read: before_publish,
+    };
     let output = encode_and_measure_nar(codec, &mut destination, |output| {
         io::copy(&mut source, output).map(|_| ())
     })?;
     destination.flush()?;
     Ok(output)
+}
+
+struct CheckedReader<'check, Source, Check> {
+    source: Source,
+    before_read: &'check mut Check,
+}
+
+impl<Source, Check> Read for CheckedReader<'_, Source, Check>
+where
+    Source: Read,
+    Check: FnMut() -> io::Result<()>,
+{
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.before_read)()?;
+        self.source.read(buffer)
+    }
 }
 
 impl Derivative<'_, Validated<EncodedIdentity>> {
@@ -629,7 +663,7 @@ impl Storage {
         let result = (|| {
             StagedDerivative::begin(self)?
                 .start_streaming()?
-                .encode_canonical_raw_nar(raw, slot, policy, contract)?
+                .encode_canonical_raw_nar(raw, slot, policy, contract, before_publish)?
                 .commit_checked(before_publish)
         })();
         match result {
@@ -1021,6 +1055,71 @@ mod durability_tests {
                 .count(),
             0,
             "an expired request must not publish an egress receipt"
+        );
+    }
+
+    #[test]
+    fn request_expiring_during_derivative_encoding_cleans_staging_and_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Directory::open(directory.path()).unwrap();
+        let storage = CacheCreation::prepare(&root, SupportedStorageBackend::FLAT)
+            .unwrap()
+            .create_or_complete()
+            .unwrap();
+        let raw_bytes = vec![b'x'; 256 * 1024];
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&raw_bytes).into()),
+            NarSize::new(raw_bytes.len() as u64),
+        );
+        storage
+            .publish(
+                PublishTarget::Nar(NarFileName::raw(identity.hash())),
+                Cursor::new(&raw_bytes),
+            )
+            .unwrap();
+        let raw = storage
+            .open_verified_canonical_nar(NarRepresentation::Raw(identity))
+            .unwrap();
+        let checks = Cell::new(0);
+
+        let result = storage.select_compressed_checked(
+            &raw,
+            EgressSlot::new(identity, CompressionCodec::Zstd),
+            NarUploadPolicy::new(u64::MAX, 0),
+            &mut || {
+                checks.set(checks.get() + 1);
+                if checks.get() < 4 {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "request expired during derivative encoding",
+                    ))
+                }
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        let published_derivatives = fs::read_dir(directory.path().join("nar"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().to_string_lossy().ends_with(".nar.zst"))
+            .count();
+        assert_eq!(published_derivatives, 0);
+        assert_eq!(storage.temporary_objects(), 0);
+        assert_eq!(
+            fs::read_dir(directory.path().join(".narjar-transactions"))
+                .unwrap()
+                .count(),
+            0,
+            "an aborted derivative must cancel its publication transaction"
+        );
+        assert!(
+            checks.get() >= 4,
+            "the request check must run during encoding"
         );
     }
 
