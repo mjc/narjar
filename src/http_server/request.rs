@@ -47,12 +47,12 @@ impl RequestIo {
         })
     }
 
-    pub(crate) fn configure_read(&self, stream: &TcpStream) -> io::Result<()> {
+    pub(crate) fn configure_read(&self, stream: &TcpStream) -> io::Result<bool> {
         self.configure_timeout(stream, true)
     }
 
     pub(crate) fn configure_write(&self, stream: &TcpStream) -> io::Result<()> {
-        self.configure_timeout(stream, false)
+        self.configure_timeout(stream, false).map(|_| ())
     }
 
     pub(crate) fn write_all(&self, stream: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
@@ -89,13 +89,11 @@ impl RequestIo {
             .is_some_and(|source| source.is::<PublicationAbortReason>())
     }
 
-    fn read_error(&self, error: io::Error, read_started: Instant) -> Result<io::Error, ()> {
+    fn read_error(&self, error: io::Error, deadline_was_clamped: bool) -> Result<io::Error, ()> {
         if let Err(control_error) = self.ensure_active() {
             return Ok(control_error);
         }
-        let request_timeout_was_shorter =
-            self.deadline.saturating_duration_since(read_started) <= self.io_timeout;
-        if request_timeout_was_shorter
+        if deadline_was_clamped
             && matches!(
                 error.kind(),
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -106,7 +104,7 @@ impl RequestIo {
         Ok(error)
     }
 
-    fn configure_timeout(&self, stream: &TcpStream, read: bool) -> io::Result<()> {
+    fn configure_timeout(&self, stream: &TcpStream, read: bool) -> io::Result<bool> {
         self.ensure_active()?;
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -117,10 +115,11 @@ impl RequestIo {
         }
         let timeout = self.io_timeout.min(remaining);
         if read {
-            stream.set_read_timeout(Some(timeout))
+            stream.set_read_timeout(Some(timeout))?;
         } else {
-            stream.set_write_timeout(Some(timeout))
+            stream.set_write_timeout(Some(timeout))?;
         }
+        Ok(remaining <= self.io_timeout)
     }
 }
 
@@ -366,12 +365,13 @@ impl BufferedHead {
             let unread = buffer
                 .get_mut(received..)
                 .expect("received bytes fit the header buffer");
-            let read_started = Instant::now();
-            if let Some(io) = &io
-                && let Err(error) = io.configure_read(&stream)
-            {
-                return Err((stream, error));
-            }
+            let deadline_was_clamped = match io.as_ref() {
+                Some(control) => match control.configure_read(&stream) {
+                    Ok(clamped) => clamped,
+                    Err(error) => return Err((stream, error)),
+                },
+                None => false,
+            };
             let read = match stream.read(unread) {
                 Ok(0) if received == 0 => {
                     if let Some(error) = io.as_ref().and_then(|io| io.ensure_active().err()) {
@@ -388,7 +388,7 @@ impl BufferedHead {
                 Ok(read) => read,
                 Err(error) => {
                     let error = match &io {
-                        Some(control) => match control.read_error(error, read_started) {
+                        Some(control) => match control.read_error(error, deadline_was_clamped) {
                             Ok(error) => error,
                             Err(()) => continue,
                         },
@@ -801,18 +801,21 @@ impl Read for BodyReader<'_> {
         }
         let output_length = output.len().min(self.remaining);
         let count = loop {
-            let read_started = Instant::now();
-            if let Some(io) = self.io
-                && let Err(error) = io.configure_read(self.stream)
-            {
-                *self.state = BodyState::Failed;
-                return Err(error);
-            }
+            let deadline_was_clamped = match self.io {
+                Some(control) => match control.configure_read(self.stream) {
+                    Ok(clamped) => clamped,
+                    Err(error) => {
+                        *self.state = BodyState::Failed;
+                        return Err(error);
+                    }
+                },
+                None => false,
+            };
             match self.stream.read(&mut output[..output_length]) {
                 Ok(count) => break count,
                 Err(error) => {
                     let error = match self.io {
-                        Some(control) => match control.read_error(error, read_started) {
+                        Some(control) => match control.read_error(error, deadline_was_clamped) {
                             Ok(error) => error,
                             Err(()) => continue,
                         },
@@ -850,7 +853,7 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use super::{
@@ -867,25 +870,35 @@ mod tests {
             Arc::clone(&cancelled),
         )
         .unwrap();
-        assert!(
-            request_limited
-                .read_error(io::Error::from(io::ErrorKind::WouldBlock), Instant::now(),)
-                .is_err()
-        );
-
         let io_limited = RequestIo::new(
             Duration::from_millis(100),
             Duration::from_secs(2),
             cancelled,
         )
         .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let request_timeout_was_clamped = request_limited.configure_read(&stream).unwrap();
+        let io_timeout_was_clamped = io_limited.configure_read(&stream).unwrap();
+        assert!(request_timeout_was_clamped);
+        assert!(!io_timeout_was_clamped);
         assert!(matches!(
             io_limited.read_error(
                 io::Error::from(io::ErrorKind::WouldBlock),
-                Instant::now(),
+                io_timeout_was_clamped,
             ),
             Ok(error) if error.kind() == io::ErrorKind::WouldBlock
         ));
+        assert!(
+            request_limited
+                .read_error(
+                    io::Error::from(io::ErrorKind::WouldBlock),
+                    request_timeout_was_clamped,
+                )
+                .is_err()
+        );
+        drop(client);
     }
 
     #[test]
