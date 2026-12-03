@@ -348,10 +348,10 @@ impl BufferedHead {
             let unread = buffer
                 .get_mut(received..)
                 .expect("received bytes fit the header buffer");
-            if let Some(io) = &io {
-                if let Err(error) = io.configure_read(&stream) {
-                    return Err((stream, error));
-                }
+            if let Some(io) = &io
+                && let Err(error) = io.configure_read(&stream)
+            {
+                return Err((stream, error));
             }
             let read = match stream.read(unread) {
                 Ok(0) if received == 0 => {
@@ -756,11 +756,11 @@ impl Read for BodyReader<'_> {
         if output.is_empty() {
             return Ok(0);
         }
-        if let Some(io) = self.io {
-            if let Err(error) = io.ensure_active() {
-                *self.state = BodyState::Failed;
-                return Err(error);
-            }
+        if let Some(io) = self.io
+            && let Err(error) = io.ensure_active()
+        {
+            *self.state = BodyState::Failed;
+            return Err(error);
         }
         if self.remaining == 0 {
             return Ok(0);
@@ -778,11 +778,11 @@ impl Read for BodyReader<'_> {
             return Ok(count);
         }
         let output_length = output.len().min(self.remaining);
-        if let Some(io) = self.io {
-            if let Err(error) = io.configure_read(self.stream) {
-                *self.state = BodyState::Failed;
-                return Err(error);
-            }
+        if let Some(io) = self.io
+            && let Err(error) = io.configure_read(self.stream)
+        {
+            *self.state = BodyState::Failed;
+            return Err(error);
         }
         let count = match self.stream.read(&mut output[..output_length]) {
             Ok(count) => count,
