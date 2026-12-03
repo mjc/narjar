@@ -796,6 +796,11 @@ impl Read for BodyReader<'_> {
         };
         if count == 0 {
             *self.state = BodyState::Failed;
+            if let Some(io) = self.io
+                && let Err(error) = io.ensure_active()
+            {
+                return Err(error);
+            }
         }
         self.remaining -= count;
         if self.remaining == 0 {
@@ -1044,6 +1049,46 @@ mod tests {
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
         sender.join().expect("slow sender should finish");
+    }
+
+    #[test]
+    fn cancellation_that_closes_a_body_read_is_returned_as_an_error() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("listener address");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let sender_cancelled = Arc::clone(&cancelled);
+        let sender = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).expect("connect test listener");
+            stream
+                .write_all(b"PUT /nar/example.nar HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
+                .expect("write request headers");
+            thread::sleep(Duration::from_millis(20));
+            sender_cancelled.store(true, Ordering::Release);
+        });
+        let (stream, _) = listener.accept().expect("accept test request");
+        let request_io = super::RequestIo::new(
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Arc::clone(&cancelled),
+        )
+        .expect("request timeout is representable");
+        let mut request = Request::read_with_io(stream, request_io).expect("read request headers");
+        let error = request
+            .as_reader()
+            .expect("body is available")
+            .read_exact(&mut [0; 4])
+            .expect_err("cancelled body read must not look like a clean EOF");
+
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        sender.join().expect("sender should finish");
     }
 
     #[test]

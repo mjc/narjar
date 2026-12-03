@@ -13,7 +13,7 @@ use std::{
 
 use cache::{
     auth::{Authorizer, Permission},
-    http_server::Request,
+    http_server::{Request, RequestIo},
     narinfo::TrustedPublicKeys,
     storage::{
         CacheCreation, Directory, NarUploadPolicy, Storage, StoreHash, SupportedStorageBackend,
@@ -31,7 +31,12 @@ fn with_request(input: &[u8], inspect: impl FnOnce(Request)) {
         let _ = stream.write_all(&input);
     });
     if let Ok((stream, _)) = listener.accept()
-        && let Ok(request) = Request::read(stream)
+        && let Ok(io) = RequestIo::new(
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(60),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        && let Ok(request) = Request::read_with_io(stream, io)
     {
         inspect(request);
     }
@@ -105,12 +110,13 @@ pub fn compressed_upload(input: &[u8], codec: CompressionCodec) {
         let _ = storage
             .reserve_staging(input.len() as u64, 0)
             .and_then(|staging| {
-                storage.publish_nar_with_staging(
+                storage.publish_nar_with_staging_checked(
                     NarFileName::new(hash, WireEncoding::Compressed(codec)),
                     Cursor::new(input),
                     input.len() as u64,
                     policy,
                     staging,
+                    || Ok(()),
                 )
             });
     }
