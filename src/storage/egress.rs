@@ -1006,19 +1006,14 @@ mod durability_tests {
             result,
             Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
         ));
-        let published_nars = fs::read_dir(directory.path().join("nar"))
+        let published_derivatives = fs::read_dir(directory.path().join("nar"))
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "nar")
-            })
+            .filter(|entry| entry.path().to_string_lossy().ends_with(".nar.zst"))
             .count();
         assert_eq!(
-            published_nars, 1,
-            "only the preexisting raw NAR should be visible"
+            published_derivatives, 0,
+            "an expired request must not publish a compressed derivative"
         );
         assert_eq!(
             fs::read_dir(directory.path().join(EGRESS_RECEIPT_DIRECTORY))

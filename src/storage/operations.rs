@@ -1395,11 +1395,11 @@ impl Storage {
         checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
         progress: &mut PublicationProgress,
     ) -> Result<PublishOutcome, StorageError> {
-        checkpoint(PublishBoundary::BeforeFinalLink)?;
         let attempt = self.place_temporary_at_destination_or_resolve_existing(
             destination,
             destination_directory,
             temp,
+            checkpoint,
         )?;
         *progress = attempt.progress();
         let barrier = (|| {
@@ -1437,9 +1437,11 @@ impl Storage {
         destination: &PublicationDestination,
         destination_directory: &File,
         temp: &TemporaryFile,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match destination.publication {
             DestinationPublication::Replace | DestinationPublication::RenewAdvertisement(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1454,6 +1456,7 @@ impl Storage {
                 destination,
                 destination_directory,
                 temp,
+                checkpoint,
             ),
             DestinationPublication::Repair(output) => self
                 .repair_egress_derivative_while_destination_is_locked(
@@ -1461,6 +1464,7 @@ impl Storage {
                     destination_directory,
                     temp,
                     output,
+                    checkpoint,
                 ),
             DestinationPublication::RepairCanonical(identity) => self
                 .repair_canonical_nar_while_destination_is_locked(
@@ -1468,6 +1472,7 @@ impl Storage {
                     destination_directory,
                     temp,
                     identity,
+                    checkpoint,
                 ),
         }
     }
@@ -1478,12 +1483,14 @@ impl Storage {
         destination_directory: &File,
         temp: &TemporaryFile,
         identity: NarIdentity,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match open_regular_at(destination_directory, destination.path.name()) {
             Ok(file) if nar_file_matches(&file, NarRepresentation::Raw(identity))? => {
                 Ok(DestinationPublicationAttempt::Existing)
             }
             Ok(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1495,6 +1502,7 @@ impl Storage {
                 ))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1514,7 +1522,9 @@ impl Storage {
         destination: &PublicationDestination,
         destination_directory: &File,
         temp: &TemporaryFile,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
+        checkpoint(PublishBoundary::BeforeFinalLink)?;
         match link_or_compare_immutable(
             &temp.directory,
             &temp.name,
@@ -1535,12 +1545,14 @@ impl Storage {
         destination_directory: &File,
         temp: &TemporaryFile,
         output: EncodedIdentity,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match self.replace_corrupt_egress_derivative(
             temp,
             destination_directory,
             destination.path.name(),
             output,
+            checkpoint,
         ) {
             Ok(true) => Ok(DestinationPublicationAttempt::Repaired(
                 TemporaryLocation::Destination,
@@ -1548,7 +1560,7 @@ impl Storage {
             Ok(false) => Ok(DestinationPublicationAttempt::Created(
                 TemporaryLocation::Destination,
             )),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Ok(DestinationPublicationAttempt::Existing)
             }
             Err(error) => Err(error.into()),
@@ -1561,13 +1573,17 @@ impl Storage {
         destination_directory: &File,
         destination_name: &OsStr,
         output: EncodedIdentity,
-    ) -> io::Result<bool> {
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
+    ) -> Result<bool, StorageError> {
         match open_regular_at(destination_directory, destination_name) {
-            Ok(file) if encoded_file_matches(&file, output)? => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "egress derivative was published concurrently",
-            )),
+            Ok(file) if encoded_file_matches(&file, output)? => {
+                Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "egress derivative was published concurrently",
+                )))
+            }
             Ok(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1577,6 +1593,7 @@ impl Storage {
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1585,7 +1602,7 @@ impl Storage {
                 )?;
                 Ok(false)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 

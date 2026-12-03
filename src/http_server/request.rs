@@ -27,6 +27,23 @@ pub(crate) struct RequestIo {
     cancelled: Arc<AtomicBool>,
 }
 
+#[derive(Debug)]
+enum RequestControlError {
+    Cancelled,
+    DeadlineExpired,
+}
+
+impl std::fmt::Display for RequestControlError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("request was cancelled"),
+            Self::DeadlineExpired => formatter.write_str("request deadline expired"),
+        }
+    }
+}
+
+impl std::error::Error for RequestControlError {}
+
 impl RequestIo {
     pub(crate) fn new(
         io_timeout: Duration,
@@ -72,16 +89,22 @@ impl RequestIo {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
-                "request was cancelled",
+                RequestControlError::Cancelled,
             ));
         }
         if Instant::now() >= self.deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "request deadline expired",
+                RequestControlError::DeadlineExpired,
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn is_control_error(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|source| source.is::<RequestControlError>())
     }
 
     fn read_error(&self, error: io::Error) -> io::Error {
@@ -94,7 +117,7 @@ impl RequestIo {
         if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "request deadline expired",
+                RequestControlError::DeadlineExpired,
             ));
         }
         let timeout = self.io_timeout.min(remaining);
