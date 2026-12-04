@@ -1318,9 +1318,6 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
 
-            listener
-                .set_nonblocking(true)
-                .expect("make narinfo accept nonblocking");
             let mut stream = accept_native_push_request(&listener, "narinfo upload")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /"));
@@ -1383,9 +1380,6 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
 
-            listener
-                .set_nonblocking(true)
-                .expect("make retry probe nonblocking");
             let retry_deadline = Instant::now() + Duration::from_millis(300);
             while Instant::now() < retry_deadline {
                 match listener.accept() {
