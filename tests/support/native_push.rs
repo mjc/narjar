@@ -1061,6 +1061,8 @@ fn hex_sha256(digest: &[u8]) -> String {
 struct NativePushRunOptions<'a> {
     refresh: bool,
     timeout_seconds: Option<u64>,
+    response_timeout_seconds: Option<u64>,
+    response_timeout_environment: Option<u64>,
     signing: bool,
     insecure_http: bool,
     extra_args: &'a [&'a str],
@@ -1149,6 +1151,10 @@ fn run_native_push_fixture_with_options(
         args.push("--timeout-seconds".to_owned());
         args.push(timeout_seconds.to_string());
     }
+    if let Some(response_timeout_seconds) = options.response_timeout_seconds {
+        args.push("--response-timeout-seconds".to_owned());
+        args.push(response_timeout_seconds.to_string());
+    }
     if options.refresh {
         args.push("--refresh".to_owned());
     }
@@ -1172,14 +1178,20 @@ fn run_native_push_fixture_with_options(
             .map(|argument| (*argument).to_owned()),
     );
     args.push(fixture.store_path.clone());
-    command()
+    let mut command = command();
+    command
         .args(&args)
         .env("PATH", path)
         .env("NIX_TEST_INVOCATIONS", &fixture.invocation_log)
         .env("NIX_STORE_DIR", &fixture.store_dir)
-        .env("NIX_STATE_DIR", &fixture.state_dir)
-        .output()
-        .expect("narjar push should run")
+        .env("NIX_STATE_DIR", &fixture.state_dir);
+    if let Some(response_timeout_seconds) = options.response_timeout_environment {
+        command.env(
+            "NARJAR_PUSH_RESPONSE_TIMEOUT_SECONDS",
+            response_timeout_seconds.to_string(),
+        );
+    }
+    command.output().expect("narjar push should run")
 }
 
 #[test]
@@ -1245,6 +1257,123 @@ fn native_push_honors_configured_http_timeout() {
         String::from_utf8_lossy(&output.stderr).contains("narinfo lookup"),
         "failure should identify the failed lookup: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn native_push_uses_put_response_timeout_from_cli_and_environment() {
+    for response_timeout_environment in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind response timeout listener");
+        let address = listener
+            .local_addr()
+            .expect("inspect response timeout listener");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept destination lookup");
+            let request = read_http_request(&mut stream);
+            assert!(String::from_utf8_lossy(&request).starts_with("GET /"));
+            write!(
+                stream,
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write destination miss");
+
+            let (mut stream, _) = listener.accept().expect("accept NAR upload");
+            let request = read_http_request(&mut stream);
+            assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
+            thread::sleep(Duration::from_millis(1500));
+            write!(
+                stream,
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write delayed NAR response");
+
+            let (mut stream, _) = listener.accept().expect("accept narinfo upload");
+            let request = read_http_request(&mut stream);
+            assert!(String::from_utf8_lossy(&request).starts_with("PUT /"));
+            write!(
+                stream,
+                "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write narinfo response");
+        });
+
+        let fixture = native_push_fixture();
+        let output = run_native_push_fixture_with_options(
+            &fixture,
+            &format!("http://{address}"),
+            "none",
+            NativePushRunOptions {
+                timeout_seconds: Some(1),
+                response_timeout_seconds: (!response_timeout_environment).then_some(3),
+                response_timeout_environment: response_timeout_environment.then_some(3),
+                ..NativePushRunOptions::default()
+            },
+        );
+        server.join().expect("response timeout server should exit");
+        assert!(
+            output.status.success(),
+            "the dedicated response timeout should permit a delayed PUT response: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn native_push_does_not_retry_a_put_after_its_response_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind response timeout listener");
+    let address = listener
+        .local_addr()
+        .expect("inspect response timeout listener");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept destination lookup");
+        let request = read_http_request(&mut stream);
+        assert!(String::from_utf8_lossy(&request).starts_with("GET /"));
+        write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write destination miss");
+
+        let (mut stream, _) = listener.accept().expect("accept NAR upload");
+        let request = read_http_request(&mut stream);
+        assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
+        thread::sleep(Duration::from_millis(1500));
+        let _ = write!(
+            stream,
+            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+
+        listener
+            .set_nonblocking(true)
+            .expect("make retry probe nonblocking");
+        let retry_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < retry_deadline {
+            match listener.accept() {
+                Ok(_) => panic!("a timed out full-body PUT must not be retried"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("PUT retry probe failed: {error}"),
+            }
+        }
+    });
+
+    let fixture = native_push_fixture();
+    let output = run_native_push_fixture_with_options(
+        &fixture,
+        &format!("http://{address}"),
+        "none",
+        NativePushRunOptions {
+            timeout_seconds: Some(1),
+            response_timeout_seconds: Some(1),
+            ..NativePushRunOptions::default()
+        },
+    );
+    server.join().expect("response timeout server should exit");
+    assert!(
+        !output.status.success(),
+        "the response timeout should fail the push: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
 }
 

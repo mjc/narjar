@@ -6,7 +6,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use narjar::object::{NarRepresentation, WireEncoding};
@@ -170,6 +170,19 @@ impl NativeCopyOptions {
             &args.trusted_upstream_keys,
         )
         .map_err(Error::runtime)?;
+        for (name, seconds) in [
+            ("--timeout-seconds", args.timeout_seconds),
+            ("--response-timeout-seconds", args.response_timeout_seconds),
+        ] {
+            if Instant::now()
+                .checked_add(Duration::from_secs(seconds.get()))
+                .is_none()
+            {
+                return Err(Error::runtime(format!(
+                    "{name} is too large to represent as a deadline"
+                )));
+            }
+        }
         Ok(Self {
             target: args.to.clone(),
             netrc_file: args.netrc_file.clone(),
@@ -325,7 +338,6 @@ fn native_copy_paths(
 struct DestinationClient {
     base_url: HttpUrl,
     agent: Agent,
-    upload_agent: Agent,
     response_timeout: Duration,
     authorization: Option<String>,
 }
@@ -336,12 +348,9 @@ impl DestinationClient {
         let io_timeout = Duration::from_secs(options.timeout_seconds.get());
         let response_timeout = Duration::from_secs(options.response_timeout_seconds.get());
         let agent = crate::http_client::idle_agent(io_timeout);
-        let upload_agent =
-            crate::http_client::idle_agent_with_response_timeout(io_timeout, response_timeout);
         Ok(Self {
             base_url: options.target.clone(),
             agent,
-            upload_agent,
             response_timeout,
             authorization,
         })
@@ -357,7 +366,7 @@ impl DestinationClient {
         let nar_name = payload.file_name().to_string();
         let nar_url = self.base_url.endpoint(&["nar", &nar_name]);
         let nar_status = put(
-            &self.upload_agent,
+            &self.agent,
             &nar_url,
             payload.encoded_size().get(),
             "application/x-nix-nar",
@@ -369,7 +378,7 @@ impl DestinationClient {
 
         let narinfo = info.serialize(payload).map_err(|error| error.to_string())?;
         let narinfo_status = put(
-            &self.upload_agent,
+            &self.agent,
             &narinfo_url,
             narinfo.len() as u64,
             "text/x-nix-narinfo",
@@ -543,7 +552,8 @@ mod tests {
 
     use super::transfer::retry_after_delay;
     use super::{
-        Agent, DestinationClient, NarInfoMetadata, Push, TrustedUpstreams, dependency_waves,
+        Agent, DestinationClient, NarInfoMetadata, NativeCopyOptions, Push, TrustedUpstreams,
+        dependency_waves,
     };
     use crate::http_url::HttpUrl;
     use narjar::object::{NarHash, NarIdentity, NarRepresentation, NarSize};
@@ -677,10 +687,6 @@ mod tests {
                         .http_status_as_error(false)
                         .build()
                         .into(),
-                    upload_agent: crate::http_client::idle_agent_with_response_timeout(
-                        Duration::from_secs(5),
-                        Duration::from_secs(600),
-                    ),
                     response_timeout: Duration::from_secs(600),
                     authorization: None,
                 };
@@ -783,10 +789,6 @@ mod tests {
         let client = DestinationClient {
             base_url: http_url(format!("http://{address}")),
             agent,
-            upload_agent: crate::http_client::idle_agent_with_response_timeout(
-                Duration::from_secs(30),
-                Duration::from_secs(600),
-            ),
             response_timeout: Duration::from_secs(600),
             authorization: None,
         };
@@ -841,10 +843,6 @@ mod tests {
                 .http_status_as_error(false)
                 .build()
                 .into(),
-            upload_agent: crate::http_client::idle_agent_with_response_timeout(
-                Duration::from_secs(30),
-                Duration::from_secs(600),
-            ),
             response_timeout: Duration::from_secs(600),
             authorization: None,
         };
@@ -982,10 +980,6 @@ mod tests {
                     .timeout_global(Some(Duration::from_secs(5)))
                     .build()
                     .into(),
-                upload_agent: crate::http_client::idle_agent_with_response_timeout(
-                    Duration::from_secs(5),
-                    Duration::from_secs(600),
-                ),
                 response_timeout: Duration::from_secs(600),
                 authorization: Some("dGVzdDp0b2tlbg==".to_owned()),
             };
@@ -1062,10 +1056,6 @@ mod tests {
                 .timeout_global(Some(Duration::from_secs(5)))
                 .build()
                 .into(),
-            upload_agent: crate::http_client::idle_agent_with_response_timeout(
-                Duration::from_secs(5),
-                Duration::from_secs(600),
-            ),
             response_timeout: Duration::from_secs(600),
             authorization: None,
         };
@@ -1601,7 +1591,6 @@ mod tests {
         let push = Push::from_arg_matches(&matches).expect("push arguments should parse");
 
         assert_eq!(push.jobs.get(), 1);
-        assert_eq!(push.response_timeout_seconds.get(), 600);
     }
 
     #[test]
@@ -1645,16 +1634,42 @@ mod tests {
                 "--to",
                 "https://cache.example",
                 "--timeout-seconds",
-                "30",
+                "7",
                 "--response-timeout-seconds",
-                "600",
+                "90",
                 "/run/current-system",
             ])
             .expect("push response timeout should parse");
         let push = Push::from_arg_matches(&matches).expect("push arguments should parse");
 
-        assert_eq!(push.timeout_seconds.get(), 30);
-        assert_eq!(push.response_timeout_seconds.get(), 600);
+        assert_eq!(push.timeout_seconds.get(), 7);
+        assert_eq!(push.response_timeout_seconds.get(), 90);
+    }
+
+    #[test]
+    fn push_rejects_timeout_values_that_cannot_form_deadlines() {
+        for option in ["--timeout-seconds", "--response-timeout-seconds"] {
+            let matches = Push::augment_args(Command::new("push"))
+                .try_get_matches_from([
+                    "push",
+                    "--to",
+                    "https://cache.example",
+                    option,
+                    "18446744073709551615",
+                    "/run/current-system",
+                ])
+                .expect("the positive integer should pass argument parsing");
+            let push = Push::from_arg_matches(&matches)
+                .expect("the positive integer should pass argument parsing");
+            let Err(error) = NativeCopyOptions::from_args(&push) else {
+                panic!("an unrepresentable deadline should be rejected");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("too large to represent as a deadline")
+            );
+        }
     }
 
     #[test]

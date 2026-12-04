@@ -407,10 +407,7 @@ mod tests {
                 .unwrap();
         });
 
-        let agent = crate::http_client::idle_agent_with_response_timeout(
-            Duration::from_millis(100),
-            Duration::from_secs(1),
-        );
+        let agent = crate::http_client::idle_agent(Duration::from_millis(100));
         let started = Instant::now();
         let status = put(
             &agent,
@@ -463,12 +460,16 @@ mod tests {
             let _ = reader.get_mut().write_all(
                 b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
+            listener.set_nonblocking(true).unwrap();
+            match listener.accept() {
+                Ok(_) => panic!("an expired full-body PUT must not be retried"),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("retry probe failed: {error}"),
+            }
         });
 
-        let agent = crate::http_client::idle_agent_with_response_timeout(
-            Duration::from_secs(1),
-            Duration::from_millis(100),
-        );
+        let agent = crate::http_client::idle_agent(Duration::from_secs(1));
+        let opens = std::sync::atomic::AtomicUsize::new(0);
         let error = put(
             &agent,
             &format!("http://{address}/nar").parse().unwrap(),
@@ -476,11 +477,15 @@ mod tests {
             "application/x-nix-nar",
             None,
             Duration::from_millis(100),
-            || Ok(b"nar".as_slice()),
+            || {
+                opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(b"nar".as_slice())
+            },
         )
         .expect_err("a response beyond the configured response budget should fail");
 
         server.join().unwrap();
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(error.contains("receive response"), "{error}");
     }
 

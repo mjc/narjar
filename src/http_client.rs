@@ -13,60 +13,38 @@ use ureq::{
 };
 
 pub(crate) fn idle_agent(timeout: Duration) -> Agent {
-    idle_agent_with(timeout, true, None)
-}
-
-pub(crate) fn idle_agent_with_response_timeout(
-    timeout: Duration,
-    response_timeout: Duration,
-) -> Agent {
-    idle_agent_with(timeout, true, Some(response_timeout))
+    idle_agent_with(timeout, true)
 }
 
 /// Like [`idle_agent`], but a 404 or other HTTP status stays on the response.
 pub(crate) fn idle_agent_allowing_status(timeout: Duration) -> Agent {
-    idle_agent_with(timeout, false, None)
+    idle_agent_with(timeout, false)
 }
 
-fn idle_agent_with(
-    timeout: Duration,
-    http_status_as_error: bool,
-    response_timeout: Option<Duration>,
-) -> Agent {
+fn idle_agent_with(timeout: Duration, http_status_as_error: bool) -> Agent {
     Agent::with_parts(
-        agent_config(timeout, http_status_as_error, response_timeout),
-        DefaultConnector::default().chain(IdleConnector {
-            timeout,
-            response_timeout,
-        }),
+        agent_config(timeout, http_status_as_error),
+        DefaultConnector::default().chain(IdleConnector { timeout }),
         DefaultResolver::default(),
     )
 }
 
 #[cfg(test)]
 fn connection_config(timeout: Duration) -> Config {
-    agent_config(timeout, true, None)
+    agent_config(timeout, true)
 }
 
-fn agent_config(
-    timeout: Duration,
-    http_status_as_error: bool,
-    response_timeout: Option<Duration>,
-) -> Config {
-    let mut config = Agent::config_builder()
+fn agent_config(timeout: Duration, http_status_as_error: bool) -> Config {
+    Agent::config_builder()
         .timeout_resolve(Some(timeout))
         .timeout_connect(Some(timeout))
-        .http_status_as_error(http_status_as_error);
-    if let Some(response_timeout) = response_timeout {
-        config = config.timeout_recv_response(Some(response_timeout));
-    }
-    config.build()
+        .http_status_as_error(http_status_as_error)
+        .build()
 }
 
 #[derive(Debug)]
 struct IdleConnector {
     timeout: Duration,
-    response_timeout: Option<Duration>,
 }
 
 impl Connector<Box<dyn Transport>> for IdleConnector {
@@ -80,7 +58,6 @@ impl Connector<Box<dyn Transport>> for IdleConnector {
         Ok(chained.map(|inner| IdleTransport {
             inner,
             timeout: self.timeout,
-            response_timeout: self.response_timeout,
         }))
     }
 }
@@ -89,7 +66,6 @@ impl Connector<Box<dyn Transport>> for IdleConnector {
 struct IdleTransport {
     inner: Box<dyn Transport>,
     timeout: Duration,
-    response_timeout: Option<Duration>,
 }
 
 impl Transport for IdleTransport {
@@ -100,22 +76,13 @@ impl Transport for IdleTransport {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
         self.inner.transmit_output(
             amount,
-            idle_timeout(
-                timeout,
-                self.timeout,
-                Timeout::SendBody,
-                self.response_timeout,
-            ),
+            idle_timeout(timeout, self.timeout, Timeout::SendBody),
         )
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.inner.await_input(idle_timeout(
-            timeout,
-            self.timeout,
-            Timeout::RecvBody,
-            self.response_timeout,
-        ))
+        self.inner
+            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody))
     }
 
     fn is_open(&mut self) -> bool {
@@ -127,18 +94,9 @@ impl Transport for IdleTransport {
     }
 }
 
-fn idle_timeout(
-    supplied: NextTimeout,
-    idle: Duration,
-    reason: Timeout,
-    response_timeout: Option<Duration>,
-) -> NextTimeout {
+fn idle_timeout(supplied: NextTimeout, idle: Duration, reason: Timeout) -> NextTimeout {
     match supplied.after {
-        TransportDuration::Exact(_)
-            if response_timeout.is_some() && supplied.reason == Timeout::RecvResponse =>
-        {
-            supplied
-        }
+        TransportDuration::Exact(_) if supplied.reason == Timeout::RecvResponse => supplied,
         TransportDuration::Exact(after) if after <= idle => supplied,
         TransportDuration::Exact(_) | TransportDuration::NotHappening => NextTimeout {
             after: idle.into(),

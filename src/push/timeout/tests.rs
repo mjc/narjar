@@ -24,7 +24,7 @@ const NO_DEADLINE: NextTimeout = NextTimeout {
 };
 
 #[test]
-fn response_header_timeout_can_exceed_the_idle_io_timeout() {
+fn response_header_deadline_is_not_clamped_to_the_idle_io_timeout() {
     let response = NextTimeout {
         after: Duration::from_secs(600).into(),
         reason: Timeout::RecvResponse,
@@ -34,22 +34,9 @@ fn response_header_timeout_can_exceed_the_idle_io_timeout() {
         reason: Timeout::RecvBody,
     };
 
+    assert_eq!(idle_timeout(response, IDLE, Timeout::RecvBody), response);
     assert_eq!(
-        idle_timeout(
-            response,
-            IDLE,
-            Timeout::RecvBody,
-            Some(Duration::from_secs(600))
-        ),
-        response
-    );
-    assert_eq!(
-        idle_timeout(
-            body,
-            IDLE,
-            Timeout::RecvBody,
-            Some(Duration::from_secs(600))
-        ),
+        idle_timeout(body, IDLE, Timeout::RecvBody),
         NextTimeout {
             after: IDLE.into(),
             reason: Timeout::RecvBody,
@@ -144,7 +131,6 @@ fn every_io_gets_a_fresh_idle_budget_without_relaxing_stricter_deadlines() {
     let mut transport = IdleTransport {
         inner: Box::new(RecordedTransport::new(b"abcdef", calls.clone())),
         timeout: IDLE,
-        response_timeout: None,
     };
     let supplied = [
         NO_DEADLINE,
@@ -210,7 +196,6 @@ fn transport_keeps_tls_and_pool_liveness_flags() {
             let mut transport = IdleTransport {
                 inner: Box::new(inner),
                 timeout: IDLE,
-                response_timeout: None,
             };
             assert_eq!(transport.is_tls(), tls);
             assert_eq!(transport.is_open(), open);
@@ -225,7 +210,6 @@ fn stalled_writes_and_reads_propagate_timeout_errors() {
     let mut transport = IdleTransport {
         inner: Box::new(inner),
         timeout: IDLE,
-        response_timeout: None,
     };
     assert!(matches!(
         transport.transmit_output(0, NO_DEADLINE),
@@ -295,10 +279,7 @@ pub(crate) fn assert_redirect_retry_and_new_connections_keep_idle_timeouts(
             responses: responses.clone(),
             calls: calls.clone(),
         }
-        .chain(IdleConnector {
-            timeout: IDLE,
-            response_timeout: Some(Duration::from_secs(30)),
-        }),
+        .chain(IdleConnector { timeout: IDLE }),
         FixedResolver,
     );
     let status = put(&agent);
@@ -311,8 +292,7 @@ pub(crate) fn assert_redirect_retry_and_new_connections_keep_idle_timeouts(
         match call {
             IoCall::Send(_, timeout) => assert_eq!(timeout.after, IDLE.into()),
             IoCall::Receive(timeout) if timeout.reason == Timeout::RecvResponse => {
-                assert!(timeout.after <= Duration::from_secs(30).into());
-                assert!(timeout.after > Duration::from_secs(29).into());
+                assert_eq!(timeout.after, Duration::from_secs(30).into());
             }
             IoCall::Receive(timeout) => assert_eq!(timeout.after, IDLE.into()),
         }
