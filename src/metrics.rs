@@ -265,6 +265,8 @@ pub struct Metrics {
     response_transfer_failures: EnumMap<ResponseTransferFailureKind, AtomicU64>,
     publication_outcomes: EnumMap<RecordedPublication, AtomicU64>,
     online_gc_outcomes: EnumMap<OnlineGcOutcome, AtomicU64>,
+    peer_substituter_outcomes:
+        EnumMap<PeerSubstituterSource, EnumMap<PeerSubstituterOutcome, AtomicU64>>,
     completed_responses: AtomicU64,
     aborted_responses: AtomicU64,
     nar_get_lookups: EnumMap<CacheLookupOutcome, AtomicU64>,
@@ -325,6 +327,7 @@ impl Default for Metrics {
             response_transfer_failures: EnumMap::default(),
             publication_outcomes: EnumMap::default(),
             online_gc_outcomes: EnumMap::default(),
+            peer_substituter_outcomes: EnumMap::default(),
             completed_responses: AtomicU64::new(0),
             aborted_responses: AtomicU64::new(0),
             nar_get_lookups: EnumMap::default(),
@@ -395,6 +398,14 @@ impl Metrics {
         saturating_atomic_add(&self.online_gc_outcomes[outcome], 1);
     }
 
+    pub(crate) fn peer_substituter_lookup(
+        &self,
+        source: PeerSubstituterSource,
+        outcome: PeerSubstituterOutcome,
+    ) {
+        saturating_atomic_add(&self.peer_substituter_outcomes[source][outcome], 1);
+    }
+
     pub(crate) fn request(&self, method: RequestMethod, route: RequestRoute) -> RequestGuard<'_> {
         self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
         RequestGuard {
@@ -454,6 +465,19 @@ impl Metrics {
                 .online_gc_outcomes
                 .iter()
                 .map(|(outcome, count)| (outcome, count.load(Ordering::Relaxed)))
+                .collect(),
+            peer_substituter_outcomes: self
+                .peer_substituter_outcomes
+                .iter()
+                .map(|(source, source_outcomes)| {
+                    (
+                        source,
+                        source_outcomes
+                            .iter()
+                            .map(|(outcome, count)| (outcome, count.load(Ordering::Relaxed)))
+                            .collect(),
+                    )
+                })
                 .collect(),
             storage_activity: StorageActivitySnapshot::default(),
             process: ProcessStats {
@@ -1086,7 +1110,24 @@ pub(crate) fn render_prometheus(snapshot: &StatsSnapshot) -> String {
     append_filesystem_metrics(&mut output, &snapshot.filesystem);
     append_maintenance_metrics(&mut output, &snapshot.maintenance);
     append_online_gc_metrics(&mut output, &snapshot.online_gc_outcomes);
+    append_peer_substituter_metrics(&mut output, &snapshot.peer_substituter_outcomes);
     output
+}
+
+fn append_peer_substituter_metrics(
+    output: &mut String,
+    outcomes: &EnumMap<PeerSubstituterSource, EnumMap<PeerSubstituterOutcome, u64>>,
+) {
+    output.push_str("# HELP narjar_peer_substituter_lookups_total Peer substituter lookups by fixed provider source and outcome.\n# TYPE narjar_peer_substituter_lookups_total counter\n");
+    outcomes.iter().for_each(|(source, source_outcomes)| {
+        source_outcomes.iter().for_each(|(outcome, count)| {
+            output.push_str(&format!(
+                "narjar_peer_substituter_lookups_total{{source=\"{}\",outcome=\"{}\"}} {count}\n",
+                source.label(),
+                outcome.label()
+            ));
+        });
+    });
 }
 
 fn append_online_gc_metrics(output: &mut String, outcomes: &EnumMap<OnlineGcOutcome, u64>) {
@@ -2350,6 +2391,42 @@ pub(crate) enum CacheObject {
     NarInfo,
 }
 
+#[derive(Clone, Copy, Debug, Enum)]
+pub(crate) enum PeerSubstituterSource {
+    Local,
+    Mesh,
+    Mdns,
+    Peerix,
+}
+
+impl PeerSubstituterSource {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Mesh => "mesh",
+            Self::Mdns => "mdns",
+            Self::Peerix => "peerix",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Enum)]
+pub(crate) enum PeerSubstituterOutcome {
+    Hit,
+    Miss,
+    Failure,
+}
+
+impl PeerSubstituterOutcome {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+            Self::Failure => "failure",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StatsSnapshot {
     pub egress_compression: WireEncoding,
@@ -2358,6 +2435,8 @@ pub struct StatsSnapshot {
     pub response_transfer_failures: ResponseTransferFailureStats,
     pub publication_outcomes: PublicationOutcomeStats,
     pub online_gc_outcomes: EnumMap<OnlineGcOutcome, u64>,
+    pub(crate) peer_substituter_outcomes:
+        EnumMap<PeerSubstituterSource, EnumMap<PeerSubstituterOutcome, u64>>,
     pub(crate) storage_activity: StorageActivitySnapshot,
     pub process: ProcessStats,
     pub cache: CacheStats,
@@ -2934,9 +3013,9 @@ impl Drop for UploadGuard<'_> {
 mod tests {
     use super::{
         CacheLookupOutcome, CacheObject, ConnectionOutcome, FilesystemStats, Metrics,
-        NarRangeOutcome, PopulationScanFailure, RequestMethod, RequestRoute, SampleState,
-        StorageActivitySnapshot, ValidationClass, append_storage_activity_metrics,
-        render_prometheus,
+        NarRangeOutcome, PeerSubstituterOutcome, PeerSubstituterSource, PopulationScanFailure,
+        RequestMethod, RequestRoute, SampleState, StorageActivitySnapshot, ValidationClass,
+        append_storage_activity_metrics, render_prometheus,
     };
     use crate::cache::http_server::{StatusCode, TransferFailure};
     use crate::cache::maintenance::{Mode, Operation, Outcome, Recorder, RunValues};
@@ -2971,6 +3050,24 @@ mod tests {
             "compression": "off",
             "record_size_bytes": 1_048_576,
         })
+    }
+
+    #[test]
+    fn peer_substituter_metrics_use_only_fixed_source_and_outcome_labels() {
+        let metrics = Metrics::default();
+        metrics.peer_substituter_lookup(PeerSubstituterSource::Mdns, PeerSubstituterOutcome::Hit);
+        metrics.peer_substituter_lookup(PeerSubstituterSource::Local, PeerSubstituterOutcome::Miss);
+        let exposition = render_prometheus(&metrics.snapshot());
+        assert!(
+            exposition.contains(
+                "narjar_peer_substituter_lookups_total{source=\"mdns\",outcome=\"hit\"} 1"
+            )
+        );
+        assert!(exposition.contains(
+            "narjar_peer_substituter_lookups_total{source=\"local\",outcome=\"miss\"} 1"
+        ));
+        assert!(!exposition.contains("source=\"http"));
+        assert!(!exposition.contains("cache.example"));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::{
+    collections::BTreeSet,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -45,6 +46,8 @@ pub(crate) struct HostingArgs {
 
 #[derive(Debug)]
 pub(crate) struct HostingConfig(HostingState);
+
+pub(crate) type SelfMdnsNames = Arc<Mutex<BTreeSet<String>>>;
 
 #[derive(Debug)]
 enum HostingState {
@@ -100,6 +103,27 @@ impl HostingArgs {
 }
 
 impl HostingConfig {
+    pub(crate) fn public_origin(&self) -> Option<String> {
+        match &self.0 {
+            HostingState::Enabled { origin, .. } => Some(origin.as_str().to_owned()),
+            HostingState::Disabled => None,
+        }
+    }
+
+    pub(crate) fn initial_mdns_fullname(&self) -> Option<String> {
+        match &self.0 {
+            HostingState::Enabled {
+                advertisement: Some(service),
+                ..
+            } => Some(service.get_fullname().to_ascii_lowercase()),
+            HostingState::Disabled
+            | HostingState::Enabled {
+                advertisement: None,
+                ..
+            } => None,
+        }
+    }
+
     pub(crate) fn setup_document(
         &self,
         trusted: &TrustedPublicKeys,
@@ -125,13 +149,14 @@ impl HostingConfig {
     pub(crate) fn advertise(
         self,
         listener: SocketAddr,
+        self_names: SelfMdnsNames,
     ) -> Result<Option<RunningAdvertisement>, Error> {
         match self.0 {
             HostingState::Enabled {
                 advertisement: Some(service),
                 origin,
                 ..
-            } => RunningAdvertisement::start(*service, &origin, listener).map(Some),
+            } => RunningAdvertisement::start(*service, &origin, listener, self_names).map(Some),
             HostingState::Disabled
             | HostingState::Enabled {
                 advertisement: None,
@@ -194,6 +219,7 @@ fn make_advertisement(
 pub(crate) struct RunningAdvertisement {
     stopping: Arc<AtomicBool>,
     observer: Option<thread::JoinHandle<()>>,
+    _self_names: SelfMdnsNames,
 }
 
 impl RunningAdvertisement {
@@ -201,12 +227,14 @@ impl RunningAdvertisement {
         service: ServiceInfo,
         origin: &CacheOrigin,
         listener: SocketAddr,
+        self_names: SelfMdnsNames,
     ) -> Result<Self, Error> {
         Self::register_and_observe(
             service,
             origin,
             listener,
             ServiceDaemon::new().map_err(runtime)?,
+            self_names,
         )
     }
 
@@ -215,11 +243,13 @@ impl RunningAdvertisement {
         origin: &CacheOrigin,
         listener: SocketAddr,
         daemon: ServiceDaemon,
+        self_names: SelfMdnsNames,
     ) -> Result<Self, Error> {
         service.set_interfaces(vec![advertised_interface(listener)]);
         let fullname = service.get_fullname().to_owned();
+        let cleanup_fullname = fullname.clone();
         let daemon = scopeguard::guard(daemon, move |daemon| {
-            let withdrawn = withdraw_advertisement(&daemon, &fullname);
+            let withdrawn = withdraw_advertisement(&daemon, &cleanup_fullname);
             let stopped = shutdown_daemon(&daemon);
             if let Err(error) = withdrawn.and(stopped) {
                 eprintln!("narjar: cannot withdraw LAN advertisement: {error}");
@@ -236,16 +266,25 @@ impl RunningAdvertisement {
             |wait| events.recv_timeout(wait).map_err(runtime),
             Instant::now() + Duration::from_secs(5),
             fixed_hostname.as_deref(),
+            &self_names,
         )?;
+        self_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(fullname.to_ascii_lowercase());
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stopping);
+        let worker_names = Arc::clone(&self_names);
         let observer = thread::Builder::new()
             .name("narjar-advertisement".into())
             .spawn(move || {
                 let _owned_advertisement = daemon;
-                if let Err(error) =
-                    observe_advertisement(events, &worker_stop, fixed_hostname.as_deref())
-                {
+                if let Err(error) = observe_advertisement(
+                    events,
+                    &worker_stop,
+                    fixed_hostname.as_deref(),
+                    &worker_names,
+                ) {
                     eprintln!("narjar: LAN advertisement stopped: {error}");
                 }
             })
@@ -253,6 +292,7 @@ impl RunningAdvertisement {
         Ok(Self {
             stopping,
             observer: Some(observer),
+            _self_names: self_names,
         })
     }
 }
@@ -288,10 +328,18 @@ fn await_announcement(
     mut receive: impl FnMut(Duration) -> Result<DaemonEvent, Error>,
     deadline: Instant,
     fixed_hostname: Option<&str>,
+    self_names: &SelfMdnsNames,
 ) -> Result<(), Error> {
     std::iter::from_fn(|| remaining_announcement_wait(deadline, Instant::now()).map(&mut receive))
         .find_map(|event| {
-            match event.and_then(|event| classify_advertisement_event(event, fixed_hostname)) {
+            match event.and_then(|event| {
+                if let DaemonEvent::NameChange(change) = &event {
+                    let mut names = self_names.lock().unwrap_or_else(PoisonError::into_inner);
+                    names.insert(change.original.to_ascii_lowercase());
+                    names.insert(change.new_name.to_ascii_lowercase());
+                }
+                classify_advertisement_event(event, fixed_hostname)
+            }) {
                 Ok(AnnouncementProgress::Announced) => Some(Ok(())),
                 Ok(AnnouncementProgress::Waiting) => None,
                 Err(error) => Some(Err(error)),
@@ -314,12 +362,20 @@ fn observe_advertisement(
     events: Receiver<DaemonEvent>,
     stopping: &AtomicBool,
     fixed_hostname: Option<&str>,
+    self_names: &SelfMdnsNames,
 ) -> Result<(), Error> {
     std::iter::from_fn(|| {
         (!stopping.load(Ordering::Acquire)).then(|| events.recv_timeout(Duration::from_millis(100)))
     })
     .try_for_each(|event| match event {
-        Ok(event) => classify_advertisement_event(event, fixed_hostname).map(|_| ()),
+        Ok(event) => {
+            if let DaemonEvent::NameChange(change) = &event {
+                let mut names = self_names.lock().unwrap_or_else(PoisonError::into_inner);
+                names.insert(change.original.to_ascii_lowercase());
+                names.insert(change.new_name.to_ascii_lowercase());
+            }
+            classify_advertisement_event(event, fixed_hostname).map(|_| ())
+        }
         Err(RecvTimeoutError::Timeout) => Ok(()),
         Err(RecvTimeoutError::Disconnected) => {
             Err(Error::runtime("LAN advertisement daemon stopped"))
@@ -402,6 +458,7 @@ mod tests {
             &origin,
             "127.0.0.1:8080".parse().unwrap(),
             daemon(),
+            Arc::new(Mutex::new(BTreeSet::new())),
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -474,12 +531,14 @@ mod tests {
             |_| Ok(DaemonEvent::Announce("cache".into(), "127.0.0.1".into())),
             Instant::now() + Duration::from_secs(1),
             None,
+            &Arc::new(Mutex::new(BTreeSet::new())),
         );
         assert!(ready.is_ok());
         let error = await_announcement(
             |_| Err(Error::runtime("multicast join failed")),
             Instant::now() + Duration::from_secs(1),
             None,
+            &Arc::new(Mutex::new(BTreeSet::new())),
         )
         .unwrap_err();
         assert!(error.to_string().contains("multicast join failed"));
@@ -487,9 +546,41 @@ mod tests {
             await_announcement(
                 |_| panic!("expired startup must not read"),
                 Instant::now(),
-                None
+                None,
+                &Arc::new(Mutex::new(BTreeSet::new()))
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn startup_name_change_is_retained_for_peer_self_exclusion() {
+        let self_names = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut events = std::collections::VecDeque::from([
+            Ok(DaemonEvent::NameChange(mdns_sd::DnsNameChange {
+                original: "cache._http._tcp.local.".into(),
+                new_name: "cache-2._http._tcp.local.".into(),
+                rr_type: mdns_sd::RRType::PTR,
+                intf_name: "fixture".into(),
+            })),
+            Ok(DaemonEvent::Announce(
+                "cache-2._http._tcp.local.".into(),
+                "192.0.2.1".into(),
+            )),
+        ]);
+        await_announcement(
+            |_| events.pop_front().expect("startup event"),
+            Instant::now() + Duration::from_secs(1),
+            None,
+            &self_names,
+        )
+        .expect("renamed advertisement should announce");
+        assert_eq!(
+            *self_names.lock().expect("self names"),
+            BTreeSet::from([
+                "cache._http._tcp.local.".to_owned(),
+                "cache-2._http._tcp.local.".to_owned(),
+            ])
         );
     }
 

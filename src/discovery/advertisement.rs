@@ -8,7 +8,7 @@ use mdns_sd::{ResolvedService, ServiceEvent};
 
 use crate::http_url::HttpUrl;
 
-pub(super) const SERVICE_TYPES: [&str; 2] = ["_http._tcp.local.", "_https._tcp.local."];
+pub(crate) const SERVICE_TYPES: [&str; 2] = ["_http._tcp.local.", "_https._tcp.local."];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CacheOrigin(HttpUrl);
@@ -38,7 +38,7 @@ impl CacheOrigin {
         self.0.as_str().trim_end_matches('/')
     }
 
-    pub(super) fn is_network_host(&self) -> bool {
+    pub(crate) fn is_network_host(&self) -> bool {
         match self.0.host().parse::<IpAddr>() {
             Ok(address) => is_permitted_probe_destination(address),
             Err(_) => !(self.0.host() == "localhost" || self.0.host().ends_with(".localhost")),
@@ -58,20 +58,20 @@ fn is_legacy_numeric_host(host: &str) -> bool {
     })
 }
 
-pub(super) fn is_permitted_probe_destination(address: IpAddr) -> bool {
+pub(crate) fn is_permitted_probe_destination(address: IpAddr) -> bool {
     let address = address.to_canonical();
     !(address.is_loopback() || address.is_unspecified())
 }
 
-#[derive(Debug)]
-pub(super) struct AdvertisedCache {
-    pub(super) origin: CacheOrigin,
-    pub(super) setup: SetupPage,
-    pub(super) addresses: Vec<SocketAddr>,
+#[derive(Clone, Debug)]
+pub(crate) struct AdvertisedCache {
+    pub(crate) origin: CacheOrigin,
+    pub(crate) setup: SetupPage,
+    pub(crate) addresses: Vec<SocketAddr>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum SetupPage {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SetupPage {
     Available,
     NotAdvertised,
 }
@@ -137,20 +137,20 @@ fn scoped_socket_address(address: &mdns_sd::ScopedIp, port: u16) -> Option<Socke
     }
 }
 
-pub(super) struct Catalog {
+pub(crate) struct Catalog {
     instances: BTreeMap<String, AdvertisedCache>,
     limit: usize,
 }
 
 impl Catalog {
-    pub(super) fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Self {
             instances: BTreeMap::new(),
             limit,
         }
     }
 
-    pub(super) fn record(&mut self, event: ServiceEvent) {
+    pub(crate) fn record(&mut self, event: ServiceEvent) {
         match event {
             ServiceEvent::ServiceResolved(service) => self.replace_resolved_instance(&service),
             ServiceEvent::ServiceRemoved(_, instance) => {
@@ -162,6 +162,12 @@ impl Catalog {
             // The dependency marks ServiceEvent non-exhaustive.
             _ => {}
         }
+    }
+
+    pub(crate) fn instances(&self) -> impl Iterator<Item = (&str, &AdvertisedCache)> {
+        self.instances
+            .iter()
+            .map(|(fullname, cache)| (fullname.as_str(), cache))
     }
 
     fn replace_resolved_instance(&mut self, service: &ResolvedService) {

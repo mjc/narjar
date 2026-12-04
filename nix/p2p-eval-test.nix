@@ -67,7 +67,14 @@
       };
     };
   };
+  mdns = evaluate {
+    services.narjar = {
+      enable = true;
+      peerSubstituter.mdns = true;
+    };
+  };
   meshCommand = mesh.systemd.services.narjar.serviceConfig.ExecStart;
+  mdnsCommand = mdns.systemd.services.narjar.serviceConfig.ExecStart;
 in
   assert valid defaults;
   assert valid enabled;
@@ -88,7 +95,9 @@ in
   assert !(lib.hasInfix "--peerix-endpoint" defaultCommand);
   assert defaults.services.narjar.storeMesh.hosts == {};
   assert defaults.services.narjar.storeMesh.listen == null;
+  assert !defaults.services.narjar.peerSubstituter.mdns;
   assert !(lib.hasInfix "--store-mesh" defaultCommand);
+  assert !(lib.hasInfix "--peer-substituter-mdns" defaultCommand);
   assert valid tracker;
   assert lib.hasInfix "--peerix-tracker" trackerCommand;
   assert lib.hasInfix "--peerix-tracker-upstream https://sophronesis.dev/peerix" trackerCommand;
@@ -121,6 +130,11 @@ in
   assert lib.hasInfix "--store-mesh-listen 100.64.0.1:9722" meshCommand;
   assert !(lib.hasInfix "trusted=true" meshCommand);
   assert mesh.nix.settings.substituters == defaults.nix.settings.substituters;
+  assert valid mdns;
+  assert lib.hasInfix "--peer-substituter-mdns" mdnsCommand;
+  assert !(lib.hasInfix "--advertise" mdnsCommand);
+  assert builtins.elem "AF_NETLINK" mdns.systemd.services.narjar.serviceConfig.RestrictAddressFamilies;
+  assert mdns.nix.settings.substituters == defaults.nix.settings.substituters;
   assert !valid (evaluate {
     services.narjar = {
       enable = true;

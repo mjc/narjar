@@ -1,6 +1,6 @@
 use std::{
     io::{self, Write},
-    net::{TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -738,6 +738,9 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
 
     let listener = TcpListener::bind(config.listen)
         .map_err(|error| Error::runtime(format!("cannot listen on {}: {error}", config.listen)))?;
+    let listener_address = listener
+        .local_addr()
+        .map_err(|error| Error::runtime(format!("cannot inspect listener: {error}")))?;
     listener
         .set_nonblocking(true)
         .map_err(|error| Error::runtime(format!("cannot configure listener: {error}")))?;
@@ -772,12 +775,28 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .as_ref()
             .map(|refresh| Arc::clone(&refresh.index)),
     )?;
+    let self_mdns_names = Arc::new(Mutex::new(
+        config.hosting.initial_mdns_fullname().into_iter().collect(),
+    ));
+    #[cfg(unix)]
+    let local_peer_storage = match (authorizer.read_visibility(), source.as_ref()) {
+        (
+            crate::cache::auth::ReadVisibility::Public,
+            ReadSource::FlatCache | ReadSource::ReadThrough(_),
+        ) => Some(Arc::clone(&storage)),
+        (_, ReadSource::NativeStore(_)) => None,
+        (crate::cache::auth::ReadVisibility::Private, _) => None,
+    };
     #[cfg(unix)]
     let store_mesh = start_store_mesh(
         &config,
         peer_share
             .as_ref()
             .map(|refresh| Arc::clone(&refresh.index)),
+        listener_address,
+        self_mdns_names.clone(),
+        local_peer_storage,
+        Arc::clone(&metrics),
     )?;
     let peerix_refresh = start_peerix_refresh(&config, Arc::clone(&stopping))?;
     let control = match crate::control::ControlService::start(
@@ -801,9 +820,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
 
     println!(
         "listening http://{} workers={} max_in_flight={} max_nar_bytes={} max_encoded_nar_bytes={} max_decoder_memory_bytes={} max_concurrent_decoders={} min_free_bytes={} shutdown_grace_seconds={} io_timeout_seconds={} request_timeout_seconds={}",
-        listener
-            .local_addr()
-            .map_err(|error| Error::runtime(format!("cannot inspect listener: {error}")))?,
+        listener_address,
         config.workers,
         config.max_in_flight,
         config.max_nar_bytes,
@@ -884,11 +901,9 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     let handles = spawn_request_workers(config.workers.get(), receiver.clone(), request_context);
     drop(receiver);
 
-    let advertisement = config.hosting.advertise(
-        listener
-            .local_addr()
-            .map_err(|error| Error::runtime(error.to_string()))?,
-    )?;
+    let advertisement = config
+        .hosting
+        .advertise(listener_address, self_mdns_names)?;
 
     notify_service_ready(std::env::var_os("NOTIFY_SOCKET").as_deref())
         .map_err(|error| Error::runtime(format!("cannot report service readiness: {error}")))?;
@@ -1068,13 +1083,28 @@ fn start_peerix_endpoint(
 fn start_store_mesh(
     config: &ServeConfig,
     share: Option<Arc<crate::peer_share::ShareIndex>>,
+    listener: SocketAddr,
+    self_names: crate::discovery::hosting::SelfMdnsNames,
+    local_storage: Option<Arc<Storage>>,
+    metrics: Arc<crate::cache::metrics::Metrics>,
 ) -> Result<Option<crate::store_mesh::StoreMesh>, Error> {
     let Some(settings) = config.store_mesh.clone() else {
         return Ok(None);
     };
-    crate::store_mesh::StoreMesh::start(&settings, share)
-        .map(Some)
-        .map_err(Error::runtime)
+    crate::store_mesh::StoreMesh::start_with_mdns_identity(
+        &settings,
+        share,
+        crate::store_mesh::StoreMeshServices {
+            listener,
+            public_origin: config.hosting.public_origin(),
+            self_names,
+            local_storage,
+            metrics,
+            peer_providers: Vec::new(),
+        },
+    )
+    .map(Some)
+    .map_err(Error::runtime)
 }
 
 struct PeerixRefresh {
@@ -1216,7 +1246,15 @@ mod tests {
 
         let mesh_off = serve_config(&["serve", "--data-dir", data_dir]);
         assert!(mesh_off.store_mesh.is_none());
-        let started = super::start_store_mesh(&mesh_off, None).expect("mesh stays off");
+        let started = super::start_store_mesh(
+            &mesh_off,
+            None,
+            "127.0.0.1:8080".parse().unwrap(),
+            Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+            None,
+            Arc::new(crate::cache::metrics::Metrics::default()),
+        )
+        .expect("mesh stays off");
         assert!(started.is_none());
 
         let mesh_on = serve_config(&[
@@ -1230,6 +1268,11 @@ mod tests {
         ]);
         assert!(mesh_on.store_mesh.is_some());
         assert!(format!("{:?}", mesh_on.hosting).contains("advertisement: None"));
+
+        let mdns_on = serve_config(&["serve", "--data-dir", data_dir, "--peer-substituter-mdns"]);
+        assert!(mdns_on.store_mesh.as_ref().is_some_and(|mesh| {
+            mesh.mdns_enabled && mesh.hosts.is_empty() && mesh.listen.is_none()
+        }));
 
         fn serve_config(args: &[&str]) -> ServeConfig {
             let matches = ServeArgs::augment_args(Command::new("serve"))

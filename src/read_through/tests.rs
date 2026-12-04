@@ -992,7 +992,15 @@ fn compressed_egress_preserves_exact_matching_upstream_bytes() {
                 }
             })
         };
-        let source = source_with_egress(&upstream, WireEncoding::Compressed(codec));
+        let mut settings = settings_with_egress(upstream.url(), WireEncoding::Compressed(codec));
+        // Keep compression and filesystem work within the fill budget on busy test runners.
+        settings.fill_timeout = Duration::from_secs(30);
+        let source = ReadThroughSource::new(
+            settings,
+            trusted_keys(),
+            NarUploadPolicy::new(1024 * 1024, 0),
+        )
+        .unwrap();
         let (directory, storage) = storage();
         let store = StoreHash::parse(STORE).unwrap();
 

@@ -13,6 +13,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,9 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{Connection, SendStream, presets},
 };
+use narjar::object::{NarHash, NarIdentity};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 pub(crate) const NARINFO_ALPN: &[u8] = b"peerix/narinfo/1";
 pub(crate) const NAR_ALPN: &[u8] = b"peerix/nar/1";
@@ -29,7 +33,7 @@ const NOT_FOUND: &[u8] = b"NOTFOUND";
 const NARINFO_QUERY_LIMIT: usize = 64;
 const NAR_QUERY_LIMIT: usize = 1024;
 #[cfg_attr(not(test), allow(dead_code))]
-const NARINFO_RESPONSE_LIMIT: usize = 65_536;
+const NARINFO_RESPONSE_LIMIT: usize = crate::cache::narinfo::MAX_NARINFO_BYTES as usize;
 const NAR_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -45,7 +49,7 @@ struct Backoff {
 }
 
 pub(crate) struct PeerEndpoint {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -83,7 +87,7 @@ impl PeerEndpoint {
         self.endpoint.addr()
     }
 
-    pub(crate) fn fetch_narinfo(
+    pub(crate) async fn fetch_narinfo(
         &self,
         addr: &EndpointAddr,
         hash: &str,
@@ -91,12 +95,7 @@ impl PeerEndpoint {
         if self.is_backed_off(addr.id) {
             return Err(format!("peer {} is backed off", addr.id));
         }
-        match self.runtime.block_on(fetch_narinfo(
-            &self.endpoint,
-            addr,
-            hash,
-            self.stall_timeout,
-        )) {
+        match fetch_narinfo(&self.endpoint, addr, hash, self.stall_timeout).await {
             Ok(body) => {
                 self.clear_backoff(addr.id);
                 Ok(body)
@@ -110,7 +109,7 @@ impl PeerEndpoint {
 
     /// Ask peers until one returns a narinfo. A backed-off peer is skipped.
     /// `Ok(None)` means a peer answered and none of them have the path.
-    pub(crate) fn fetch_narinfo_from_peers(
+    pub(crate) async fn fetch_narinfo_from_peers(
         &self,
         peers: &[EndpointAddr],
         hash: &str,
@@ -126,7 +125,7 @@ impl PeerEndpoint {
                 skipped += 1;
                 continue;
             }
-            match self.fetch_narinfo(peer, hash) {
+            match self.fetch_narinfo(peer, hash).await {
                 Ok(Some(body)) => return Ok(Some((peer.id, body))),
                 Ok(None) => saw_miss = true,
                 Err(error) => last_error = Some(error),
@@ -144,22 +143,26 @@ impl PeerEndpoint {
         }))
     }
 
-    pub(crate) fn fetch_nar<W: Write + Send>(
+    pub(crate) async fn fetch_nar<W: AsyncWrite + Unpin>(
         &self,
         addr: &EndpointAddr,
         query: &str,
-        output: W,
+        expected: NarIdentity,
+        output: &mut W,
     ) -> Result<(), String> {
         if self.is_backed_off(addr.id) {
             return Err(format!("peer {} is backed off", addr.id));
         }
-        match self.runtime.block_on(fetch_nar(
+        match fetch_nar(
             &self.endpoint,
             addr,
             query,
+            expected,
             output,
             self.stall_timeout,
-        )) {
+        )
+        .await
+        {
             Ok(()) => {
                 self.clear_backoff(addr.id);
                 Ok(())
@@ -197,7 +200,7 @@ impl PeerEndpoint {
         let id = endpoint.id();
         eprintln!("narjar: peerix endpoint {id}");
         Ok(Self {
-            runtime,
+            runtime: Some(runtime),
             endpoint,
             shutdown: Some(shutdown),
             backoff: Mutex::new(BTreeMap::new()),
@@ -237,7 +240,30 @@ impl PeerEndpoint {
 impl Drop for PeerEndpoint {
     fn drop(&mut self) {
         self.shutdown.take();
-        self.runtime.block_on(self.endpoint.close());
+        if let Some(runtime) = self.runtime.take() {
+            let endpoint = self.endpoint.clone();
+            let runtime = Arc::new(Mutex::new(Some(runtime)));
+            let worker_runtime = Arc::clone(&runtime);
+            let shutdown_timeout = Duration::from_secs(2);
+            if thread::Builder::new()
+                .name("narjar-peerix-shutdown".into())
+                .spawn(move || {
+                    let runtime = worker_runtime.lock().unwrap().take().unwrap();
+                    runtime.block_on(async {
+                        let _ = tokio::time::timeout(shutdown_timeout, endpoint.close()).await;
+                    });
+                    runtime.shutdown_timeout(shutdown_timeout);
+                })
+                .is_err()
+            {
+                runtime
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .shutdown_background();
+            }
+        }
     }
 }
 
@@ -558,12 +584,13 @@ async fn fetch_narinfo(
             .await
             .map_err(|_| format!("peerix narinfo connection to {} stalled", addr.id))?
             .map_err(|error| format!("cannot connect to {} for narinfo: {error}", addr.id))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
+        .map_err(|_| format!("opening a narinfo stream to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
-    send.write_all(hash.trim().as_bytes())
+    tokio::time::timeout(stall_timeout, send.write_all(hash.trim().as_bytes()))
         .await
+        .map_err(|_| format!("writing a narinfo request to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
     let response = tokio::time::timeout(stall_timeout, recv.read_to_end(NARINFO_RESPONSE_LIMIT))
@@ -580,23 +607,25 @@ async fn fetch_narinfo(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-async fn fetch_nar<W: Write + Send>(
+async fn fetch_nar<W: AsyncWrite + Unpin>(
     endpoint: &Endpoint,
     addr: &EndpointAddr,
     query: &str,
-    mut output: W,
+    expected: NarIdentity,
+    output: &mut W,
     stall_timeout: Duration,
 ) -> Result<(), String> {
     let connection = tokio::time::timeout(stall_timeout, endpoint.connect(addr.clone(), NAR_ALPN))
         .await
         .map_err(|_| format!("peerix NAR connection to {} stalled", addr.id))?
         .map_err(|error| format!("cannot connect to {} for a NAR: {error}", addr.id))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
+        .map_err(|_| format!("opening a NAR stream to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
-    send.write_all(query.trim().as_bytes())
+    tokio::time::timeout(stall_timeout, send.write_all(query.trim().as_bytes()))
         .await
+        .map_err(|_| format!("writing a NAR request to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
     let mut length = [0_u8; 8];
@@ -605,7 +634,15 @@ async fn fetch_nar<W: Write + Send>(
         .map_err(|_| format!("peerix NAR length from {} stalled", addr.id))?
         .map_err(|error| format!("peer {} closed the NAR stream: {error}", addr.id))?;
     let mut remaining = u64::from_be_bytes(length);
+    if remaining != expected.size().get() {
+        return Err(format!(
+            "peer {} declared NAR size {remaining}, expected {}",
+            addr.id,
+            expected.size().get()
+        ));
+    }
     let mut buffer = vec![0_u8; NAR_CHUNK];
+    let mut hasher = Sha256::new();
     while remaining > 0 {
         let size = usize::try_from(remaining)
             .unwrap_or(buffer.len())
@@ -614,10 +651,23 @@ async fn fetch_nar<W: Write + Send>(
             .await
             .map_err(|_| format!("peerix NAR body from {} stalled", addr.id))?
             .map_err(|error| format!("peer {} ended the NAR early: {error}", addr.id))?;
-        output
-            .write_all(&buffer[..size])
+        hasher.update(&buffer[..size]);
+        tokio::time::timeout(stall_timeout, output.write_all(&buffer[..size]))
+            .await
+            .map_err(|_| format!("writing peerix NAR from {} stalled", addr.id))?
             .map_err(|error| format!("cannot write peerix NAR: {error}"))?;
         remaining -= size as u64;
+    }
+    let mut trailing = [0_u8; 1];
+    let trailing_count = tokio::time::timeout(stall_timeout, recv.read(&mut trailing))
+        .await
+        .map_err(|_| format!("peerix NAR completion from {} stalled", addr.id))?
+        .map_err(|error| format!("cannot finish peerix NAR from {}: {error}", addr.id))?;
+    if trailing_count.is_some_and(|count| count > 0) {
+        return Err(format!("peer {} sent bytes after its NAR", addr.id));
+    }
+    if NarHash::from_digest(hasher.finalize().into()) != expected.hash() {
+        return Err(format!("peer {} sent a NAR with the wrong hash", addr.id));
     }
     Ok(())
 }
@@ -716,6 +766,19 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_can_be_dropped_from_a_tokio_worker() {
+        let state = tempfile::tempdir().expect("state");
+        let endpoint =
+            PeerEndpoint::start_local(&settings(state.path(), Duration::from_secs(2)), None)
+                .expect("endpoint");
+        runtime().block_on(async move {
+            tokio::spawn(async move { drop(endpoint) })
+                .await
+                .expect("drop task must not panic");
+        });
+    }
+
+    #[test]
     fn an_invalid_secret_file_is_kept_and_refused() {
         let state = tempfile::tempdir().expect("state");
         let path = state.path().join(SECRET_FILE_NAME);
@@ -746,6 +809,14 @@ mod tests {
     #[test]
     fn a_replaced_store_file_is_not_a_successful_nar() {
         let (root, share, _) = offered_share(b"hello peer");
+        let mut original_nar = Vec::new();
+        share
+            .write_nar(&StoreHash::parse(HASH).expect("hash"), &mut original_nar)
+            .expect("original NAR");
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&original_nar).into()),
+            NarSize::new(original_nar.len() as u64),
+        );
         let state = tempfile::tempdir().expect("state");
         let server = PeerEndpoint::start_local(
             &settings(state.path(), Duration::from_secs(2)),
@@ -757,11 +828,126 @@ mod tests {
         let client =
             PeerEndpoint::start_local(&settings(client_state.path(), Duration::from_secs(2)), None)
                 .expect("client");
-        let mut nar = Vec::new();
-        let error = client
-            .fetch_nar(&server.addr(), HASH, &mut nar)
-            .expect_err("replaced store file");
-        assert!(nar.is_empty(), "{error}");
+        let mut nar = tokio::io::sink();
+        let error = runtime().block_on(async {
+            client
+                .fetch_nar(&server.addr(), HASH, expected, &mut nar)
+                .await
+                .expect_err("replaced store file")
+        });
+        assert!(
+            error.contains("closed the NAR stream") || error.contains("early"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn peerix_nar_adapter_rejects_invalid_framing_and_hashes() {
+        let runtime = runtime();
+        let body = b"verified nar payload";
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            NarSize::new(body.len() as u64),
+        );
+        let wrong_hash = NarIdentity::new(
+            NarHash::from_digest([0x5a; 32]),
+            NarSize::new(body.len() as u64),
+        );
+
+        let cases = vec![
+            (
+                body.len() as u64 + 1,
+                body.to_vec(),
+                expected,
+                "declared NAR size",
+            ),
+            (
+                body.len() as u64,
+                body[..body.len() - 1].to_vec(),
+                expected,
+                "ended the NAR early",
+            ),
+            (
+                body.len() as u64,
+                [body.as_slice(), b"x"].concat(),
+                expected,
+                "sent bytes after its NAR",
+            ),
+            (body.len() as u64, body.to_vec(), wrong_hash, "wrong hash"),
+        ];
+
+        for (declared_size, payload, requested_identity, expected_error) in cases {
+            let peer = runtime
+                .block_on(bind_endpoint(SecretKey::generate(), true))
+                .expect("malformed peer");
+            let peer_addr = peer.addr();
+            let framed_payload = payload;
+            let serving = peer.clone();
+            let serve = runtime.spawn(async move {
+                let incoming = serving.accept().await.expect("incoming");
+                let connection = incoming.await.expect("connection");
+                let (mut send, mut recv) = connection.accept_bi().await.expect("streams");
+                let _query = recv.read_to_end(NAR_QUERY_LIMIT).await.expect("query");
+                send.write_all(&declared_size.to_be_bytes())
+                    .await
+                    .expect("length");
+                send.write_all(&framed_payload).await.expect("payload");
+                send.finish().expect("finish");
+                connection.closed().await;
+            });
+            let client_state = tempfile::tempdir().expect("client state");
+            let client = PeerEndpoint::start_local(
+                &settings(client_state.path(), Duration::from_secs(2)),
+                None,
+            )
+            .expect("client");
+            let error = runtime.block_on(async {
+                client
+                    .fetch_nar(&peer_addr, HASH, requested_identity, &mut tokio::io::sink())
+                    .await
+                    .expect_err("invalid peer frame")
+            });
+            assert!(error.contains(expected_error), "{error}");
+            runtime.block_on(serve).expect("server task");
+        }
+    }
+
+    #[test]
+    fn peerix_narinfo_adapter_accepts_exact_limit_and_rejects_oversize() {
+        let runtime = runtime();
+        for length in [NARINFO_RESPONSE_LIMIT, NARINFO_RESPONSE_LIMIT + 1] {
+            let peer = runtime
+                .block_on(bind_endpoint(SecretKey::generate(), true))
+                .expect("narinfo peer");
+            let peer_addr = peer.addr();
+            let response = vec![b'x'; length];
+            let serving = peer.clone();
+            let serve = runtime.spawn(async move {
+                let incoming = serving.accept().await.expect("incoming");
+                let connection = incoming.await.expect("connection");
+                let (mut send, mut recv) = connection.accept_bi().await.expect("streams");
+                let _query = recv.read_to_end(NARINFO_QUERY_LIMIT).await.expect("query");
+                send.write_all(&response).await.expect("narinfo body");
+                send.finish().expect("finish");
+                connection.closed().await;
+            });
+            let client_state = tempfile::tempdir().expect("client state");
+            let client = PeerEndpoint::start_local(
+                &settings(client_state.path(), Duration::from_secs(2)),
+                None,
+            )
+            .expect("client");
+            let fetched = runtime.block_on(client.fetch_narinfo(&peer_addr, HASH));
+            if length == NARINFO_RESPONSE_LIMIT {
+                assert_eq!(
+                    fetched.expect("exact maximum response").unwrap().len(),
+                    length
+                );
+            } else {
+                assert!(fetched.is_err(), "oversize narinfo response was accepted");
+            }
+            runtime.block_on(serve).expect("server task");
+        }
     }
 
     #[test]
@@ -851,19 +1037,23 @@ mod tests {
         let client =
             PeerEndpoint::start_local(&settings(client_state.path(), Duration::from_secs(2)), None)
                 .expect("client");
-        let fetched = client
-            .fetch_narinfo(&peer_addr, HASH)
+        let fetched = runtime
+            .block_on(client.fetch_narinfo(&peer_addr, HASH))
             .expect("narinfo from raw peer");
         assert_eq!(fetched.as_deref(), Some(narinfo.as_slice()));
         assert!(
-            client
-                .fetch_narinfo(&peer_addr, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            runtime
+                .block_on(client.fetch_narinfo(&peer_addr, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",))
                 .expect("missing hash")
                 .is_none()
         );
         let mut nar = Vec::new();
-        client
-            .fetch_nar(&peer_addr, HASH, &mut nar)
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&body).into()),
+            NarSize::new(body.len() as u64),
+        );
+        runtime
+            .block_on(client.fetch_nar(&peer_addr, HASH, expected, &mut nar))
             .expect("nar from raw peer");
         assert_eq!(nar, body);
 
@@ -957,8 +1147,10 @@ mod tests {
         let client =
             PeerEndpoint::start_local(&settings(client_state.path(), stall), None).expect("client");
         let started = Instant::now();
-        let found = client
-            .fetch_narinfo_from_peers(&[hang_addr.clone(), good_addr.clone()], HASH)
+        let found = runtime
+            .block_on(
+                client.fetch_narinfo_from_peers(&[hang_addr.clone(), good_addr.clone()], HASH),
+            )
             .expect("lookup");
         assert_eq!(
             found.map(|(_peer, body)| body).as_deref(),
@@ -968,8 +1160,8 @@ mod tests {
         assert!(started.elapsed() >= stall);
 
         let started = Instant::now();
-        let again = client
-            .fetch_narinfo_from_peers(&[hang_addr, good_addr], HASH)
+        let again = runtime
+            .block_on(client.fetch_narinfo_from_peers(&[hang_addr, good_addr], HASH))
             .expect("second lookup");
         assert_eq!(
             again.map(|(_peer, body)| body).as_deref(),
