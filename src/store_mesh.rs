@@ -287,6 +287,7 @@ pub(crate) fn choose_addr(addrs: &[SocketAddr]) -> Result<SocketAddr, String> {
 ///
 /// The closure is the dial. An address outside the Tailscale ranges returns
 /// before the closure runs.
+#[cfg(test)]
 pub(crate) fn dial_resolved<T>(
     addrs: &[SocketAddr],
     connect: impl FnOnce(SocketAddr) -> Result<T, String>,
@@ -597,7 +598,15 @@ struct MdnsHttpResponse {
 
 enum MdnsFetchError {
     LocalCapacity,
+    Deadline,
     Peer,
+}
+
+fn mdns_ureq_error(error: UreqError) -> MdnsFetchError {
+    match error {
+        UreqError::Timeout(_) => MdnsFetchError::Deadline,
+        _ => MdnsFetchError::Peer,
+    }
 }
 
 fn parse_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, String> {
@@ -624,6 +633,9 @@ async fn fetch_mdns_bytes(
     blocking_fetches: &Arc<Semaphore>,
     listener: SocketAddr,
 ) -> Result<MdnsHttpResponse, MdnsFetchError> {
+    if timeout.is_zero() {
+        return Err(MdnsFetchError::Deadline);
+    }
     let blocking_permit = Arc::clone(blocking_fetches)
         .try_acquire_owned()
         .map_err(|_| MdnsFetchError::LocalCapacity)?;
@@ -645,8 +657,9 @@ async fn fetch_mdns_bytes(
             .get(url.as_str())
             .header("Accept-Encoding", "identity")
             .call()
-            .map_err(|error| error.to_string())?;
-        let content_length = parse_content_length(response.headers())?;
+            .map_err(mdns_ureq_error)?;
+        let content_length =
+            parse_content_length(response.headers()).map_err(|_| MdnsFetchError::Peer)?;
         let content_encoding = response
             .headers()
             .get("content-encoding")
@@ -654,7 +667,7 @@ async fn fetch_mdns_bytes(
         if content_encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
             || content_length.is_some_and(|length| length > limit as u64)
         {
-            return Err("mDNS cache response has unsupported encoding or size".to_owned());
+            return Err(MdnsFetchError::Peer);
         }
         let status = response.status().as_u16();
         let body = response
@@ -662,7 +675,7 @@ async fn fetch_mdns_bytes(
             .with_config()
             .limit(limit as u64)
             .read_to_vec()
-            .map_err(|error| error.to_string())?;
+            .map_err(mdns_ureq_error)?;
         Ok(MdnsHttpResponse {
             status,
             content_length,
@@ -671,7 +684,6 @@ async fn fetch_mdns_bytes(
     })
     .await
     .map_err(|_| MdnsFetchError::Peer)?
-    .map_err(|_| MdnsFetchError::Peer)
 }
 
 impl MdnsCatalog {
@@ -1277,6 +1289,14 @@ impl std::fmt::Display for MeshFetchError {
     }
 }
 
+fn mesh_dial_error(error: io::Error, name: &str) -> MeshFetchError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        MeshFetchError::Deadline
+    } else {
+        MeshFetchError::Peer(format!("cannot dial {name}: {error}"))
+    }
+}
+
 fn reserve_blocking_peer_io(
     capacity: &Arc<Semaphore>,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, MeshFetchError> {
@@ -1299,29 +1319,21 @@ async fn connect_host(
     if dial_deadline <= std::time::Instant::now() {
         return Err(MeshFetchError::Deadline);
     }
+    let address = choose_addr(&addrs).map_err(MeshFetchError::Peer)?;
     let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let name = host.name().to_owned();
     let dial_name = name.clone();
-    let dial_result = tokio::task::spawn_blocking(move || {
+    let std_stream = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        dial_resolved(&addrs, |addr| {
-            let dial_timeout = dial_deadline.saturating_duration_since(std::time::Instant::now());
-            if dial_timeout.is_zero() {
-                return Err(format!("mesh dial stalled for {dial_name}"));
-            }
-            std::net::TcpStream::connect_timeout(&addr, dial_timeout)
-                .map_err(|error| format!("cannot dial {dial_name}: {error}"))
-        })
+        let dial_timeout = dial_deadline.saturating_duration_since(std::time::Instant::now());
+        if dial_timeout.is_zero() {
+            return Err(MeshFetchError::Deadline);
+        }
+        std::net::TcpStream::connect_timeout(&address, dial_timeout)
+            .map_err(|error| mesh_dial_error(error, &dial_name))
     })
     .await
-    .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))?;
-    let std_stream = dial_result.map_err(|message| {
-        if dial_deadline <= std::time::Instant::now() {
-            MeshFetchError::Deadline
-        } else {
-            MeshFetchError::Peer(message)
-        }
-    })?;
+    .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))??;
     std_stream
         .set_nonblocking(true)
         .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
@@ -1498,33 +1510,49 @@ fn parse_nar_route(path: &str) -> Option<(StoreHash, NarIdentity)> {
 fn peer_attempt_deadline(
     total_deadline: tokio::time::Instant,
     attempts_remaining: usize,
-) -> tokio::time::Instant {
+    total_budget: Duration,
+) -> (tokio::time::Instant, bool) {
     let now = tokio::time::Instant::now();
     let remaining = total_deadline.saturating_duration_since(now);
     let divisor = u32::try_from(attempts_remaining.max(1)).unwrap_or(u32::MAX);
-    now.checked_add((remaining / divisor).max(MIN_PEER_ATTEMPT_WINDOW.min(remaining)))
+    let attempt_budget = (remaining / divisor).max(MIN_PEER_ATTEMPT_WINDOW.min(remaining));
+    let attempt_deadline = now
+        .checked_add(attempt_budget)
         .unwrap_or(total_deadline)
-        .min(total_deadline)
+        .min(total_deadline);
+    // A small amount of elapsed time before the first attempt must not turn a
+    // full-budget stall into a miss. Later attempts are shares when earlier
+    // work has consumed a meaningful part of the overall budget.
+    let elapsed = total_budget.saturating_sub(remaining);
+    let scheduling_tolerance = (total_budget / 10).min(Duration::from_millis(50));
+    let attempt_is_share =
+        attempts_remaining > 1 || (elapsed > scheduling_tolerance && attempt_budget < total_budget);
+    (attempt_deadline, attempt_is_share)
 }
 
-fn attempt_share_expired(
-    attempt_deadline: tokio::time::Instant,
-    total_deadline: tokio::time::Instant,
-) -> bool {
-    attempt_deadline < total_deadline
-}
-
-fn should_back_off_mesh_attempt(
-    error: &MeshFetchError,
-    attempt_deadline: tokio::time::Instant,
-    total_deadline: tokio::time::Instant,
-) -> bool {
+fn should_back_off_mesh_attempt(error: &MeshFetchError, attempt_is_share: bool) -> bool {
     match error {
         MeshFetchError::LocalCapacity => false,
-        MeshFetchError::Deadline if attempt_share_expired(attempt_deadline, total_deadline) => {
-            false
-        }
+        MeshFetchError::Deadline if attempt_is_share => false,
         MeshFetchError::Deadline | MeshFetchError::Peer(_) => true,
+    }
+}
+
+fn should_back_off_mdns_attempt(error: &MdnsFetchError, attempt_is_share: bool) -> bool {
+    match error {
+        MdnsFetchError::LocalCapacity => false,
+        MdnsFetchError::Deadline if attempt_is_share => false,
+        MdnsFetchError::Deadline | MdnsFetchError::Peer => true,
+    }
+}
+
+fn peer_provider_error_outcome(
+    attempt_is_share: bool,
+) -> crate::cache::metrics::PeerSubstituterOutcome {
+    if attempt_is_share {
+        crate::cache::metrics::PeerSubstituterOutcome::Miss
+    } else {
+        crate::cache::metrics::PeerSubstituterOutcome::Failure
     }
 }
 
@@ -2005,7 +2033,8 @@ async fn lookup_peer_narinfo(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        let (attempt_deadline, attempt_is_share) =
+            peer_attempt_deadline(deadline, attempts_remaining, state.stall);
         attempts_remaining = attempts_remaining.saturating_sub(1);
         let attempt = tokio::time::timeout_at(attempt_deadline, async {
             ensure_usable(state, host, attempt_deadline).await?;
@@ -2062,12 +2091,12 @@ async fn lookup_peer_narinfo(
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
-                if should_back_off_mesh_attempt(&error, attempt_deadline, deadline) {
+                if should_back_off_mesh_attempt(&error, attempt_is_share) {
                     mesh_failed = true;
                     back_off_mesh_peer(state, host, Instant::now());
                 }
             }
-            Err(_) if attempt_share_expired(attempt_deadline, deadline) => {}
+            Err(_) if attempt_is_share => {}
             Err(_) => {
                 mesh_failed = true;
                 back_off_mesh_peer(state, host, Instant::now());
@@ -2088,7 +2117,8 @@ async fn lookup_peer_narinfo(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        let (attempt_deadline, attempt_is_share) =
+            peer_attempt_deadline(deadline, attempts_remaining, state.stall);
         attempts_remaining = attempts_remaining.saturating_sub(1);
         mdns_attempted = true;
         let name = format!("{}.narinfo", hash.as_str());
@@ -2107,13 +2137,14 @@ async fn lookup_peer_narinfo(
         .await;
         let response = match attempt {
             Ok(Ok(response)) => response,
-            Ok(Err(MdnsFetchError::Peer)) => {
-                mdns_failed = true;
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            Ok(Err(error)) => {
+                if should_back_off_mdns_attempt(&error, attempt_is_share) {
+                    mdns_failed = true;
+                    state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                }
                 continue;
             }
-            Ok(Err(MdnsFetchError::LocalCapacity)) => continue,
-            Err(_) if attempt_share_expired(attempt_deadline, deadline) => continue,
+            Err(_) if attempt_is_share => continue,
             Err(_) => {
                 mdns_failed = true;
                 state.mdns_catalog.back_off(&cache.fullname, Instant::now());
@@ -2204,7 +2235,8 @@ async fn lookup_peer_narinfo(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        let (attempt_deadline, attempt_is_share) =
+            peer_attempt_deadline(deadline, attempts_remaining, state.stall);
         attempts_remaining = attempts_remaining.saturating_sub(1);
         let source = provider.source();
         let hit = match tokio::time::timeout_at(attempt_deadline, provider.lookup(hash)).await {
@@ -2216,11 +2248,17 @@ async fn lookup_peer_narinfo(
                 );
                 continue;
             }
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(_)) => {
                 state.metrics.peer_substituter_lookup(
                     source,
                     crate::cache::metrics::PeerSubstituterOutcome::Failure,
                 );
+                continue;
+            }
+            Err(_) => {
+                state
+                    .metrics
+                    .peer_substituter_lookup(source, peer_provider_error_outcome(attempt_is_share));
                 continue;
             }
         };
@@ -2233,6 +2271,10 @@ async fn lookup_peer_narinfo(
         };
         let identity = claims.identity();
         if expected_identity.is_some_and(|expected| expected != identity) {
+            state.metrics.peer_substituter_lookup(
+                source,
+                crate::cache::metrics::PeerSubstituterOutcome::Miss,
+            );
             continue;
         }
         if identity.size().get() == 0 {
@@ -3946,45 +3988,120 @@ mod tests {
     fn peer_attempt_deadline_reserves_time_for_remaining_providers() {
         let now = tokio::time::Instant::now();
         let deadline = now + Duration::from_secs(9);
-        let first = peer_attempt_deadline(deadline, 3);
+        let (first, first_is_share) = peer_attempt_deadline(deadline, 3, Duration::from_secs(9));
         assert!(first.duration_since(now) < Duration::from_secs(4));
-        assert_eq!(peer_attempt_deadline(deadline, 1), deadline);
-        assert!(attempt_share_expired(first, deadline));
-        assert!(!attempt_share_expired(deadline, deadline));
+        assert!(first_is_share);
+
+        let (full_budget, full_budget_is_share) =
+            peer_attempt_deadline(deadline, 1, Duration::from_secs(9));
+        assert_eq!(full_budget, deadline);
+        assert!(!full_budget_is_share);
+
+        // A final provider can be clamped to the overall deadline while
+        // receiving only the remainder of the original lookup budget.
+        let shortened_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let (shortened, shortened_is_share) =
+            peer_attempt_deadline(shortened_deadline, 1, Duration::from_secs(9));
+        assert_eq!(shortened, shortened_deadline);
+        assert!(shortened_is_share);
+
+        let short_budget = Duration::from_millis(200);
+        let short_deadline = tokio::time::Instant::now() + short_budget;
+        let (_, short_first_is_share) = peer_attempt_deadline(short_deadline, 2, short_budget);
+        assert!(short_first_is_share);
+        let partial_short_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let (_, partial_short_is_share) =
+            peer_attempt_deadline(partial_short_deadline, 1, short_budget);
+        assert!(partial_short_is_share);
 
         let crowded_deadline = now + Duration::from_secs(2);
-        let first_mesh_share = peer_attempt_deadline(crowded_deadline, 40);
+        let (first_mesh_share, first_mesh_is_share) =
+            peer_attempt_deadline(crowded_deadline, 40, Duration::from_secs(2));
         assert!(
             first_mesh_share.duration_since(now)
                 >= MIN_PEER_ATTEMPT_WINDOW - Duration::from_millis(10)
         );
         assert!(first_mesh_share < crowded_deadline);
+        assert!(first_mesh_is_share);
+    }
+
+    #[test]
+    fn peer_scheduling_deadlines_do_not_back_off_mesh_or_mdns_sources() {
+        let now = tokio::time::Instant::now();
+        let total_deadline = now + Duration::from_secs(2);
+        let (_attempt_deadline, attempt_is_share) =
+            peer_attempt_deadline(total_deadline, 2, Duration::from_secs(2));
+        assert!(!should_back_off_mesh_attempt(
+            &MeshFetchError::Deadline,
+            attempt_is_share,
+        ));
+        assert!(!should_back_off_mdns_attempt(
+            &MdnsFetchError::Deadline,
+            attempt_is_share,
+        ));
+        assert!(!should_back_off_mdns_attempt(
+            &MdnsFetchError::LocalCapacity,
+            attempt_is_share,
+        ));
+        assert!(should_back_off_mdns_attempt(
+            &MdnsFetchError::Deadline,
+            false,
+        ));
+        assert!(should_back_off_mdns_attempt(
+            &MdnsFetchError::Peer,
+            attempt_is_share,
+        ));
+        assert!(matches!(
+            peer_provider_error_outcome(true),
+            crate::cache::metrics::PeerSubstituterOutcome::Miss
+        ));
+        assert!(matches!(
+            peer_provider_error_outcome(false),
+            crate::cache::metrics::PeerSubstituterOutcome::Failure
+        ));
+        assert!(matches!(
+            mdns_ureq_error(UreqError::Timeout(ureq::Timeout::Global)),
+            MdnsFetchError::Deadline
+        ));
+        assert!(matches!(
+            mdns_ureq_error(UreqError::ConnectionFailed),
+            MdnsFetchError::Peer
+        ));
+    }
+
+    #[test]
+    fn mesh_dial_timeout_and_peer_refusal_keep_distinct_classification() {
+        assert!(matches!(
+            mesh_dial_error(io::Error::from(io::ErrorKind::TimedOut), "peer"),
+            MeshFetchError::Deadline
+        ));
+        assert!(matches!(
+            mesh_dial_error(io::Error::from(io::ErrorKind::ConnectionRefused), "peer"),
+            MeshFetchError::Peer(_)
+        ));
     }
 
     #[test]
     fn mesh_attempt_share_expiry_does_not_back_off_the_peer() {
         let now = tokio::time::Instant::now();
         let total_deadline = now + Duration::from_secs(2);
-        let attempt_deadline = peer_attempt_deadline(total_deadline, 2);
+        let (_, attempt_is_share) =
+            peer_attempt_deadline(total_deadline, 2, Duration::from_secs(2));
         assert!(!should_back_off_mesh_attempt(
             &MeshFetchError::Deadline,
-            attempt_deadline,
-            total_deadline,
+            attempt_is_share,
         ));
         assert!(should_back_off_mesh_attempt(
             &MeshFetchError::Deadline,
-            total_deadline,
-            total_deadline,
+            false,
         ));
         assert!(!should_back_off_mesh_attempt(
             &MeshFetchError::LocalCapacity,
-            attempt_deadline,
-            total_deadline,
+            attempt_is_share,
         ));
         assert!(should_back_off_mesh_attempt(
             &MeshFetchError::Peer("connection refused".to_owned()),
-            attempt_deadline,
-            total_deadline,
+            attempt_is_share,
         ));
     }
 
