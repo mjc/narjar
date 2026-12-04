@@ -1,13 +1,13 @@
 use std::time::{Duration, Instant};
 
 use ureq::{
-    Agent, Timeout,
+    Agent, ProxyProtocol, Timeout,
     config::Config,
     unversioned::{
         resolver::DefaultResolver,
         transport::{
-            Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
-            time::Duration as TransportDuration,
+            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout,
+            RustlsConnector, TcpConnector, Transport, time::Duration as TransportDuration,
         },
     },
 };
@@ -24,9 +24,17 @@ pub(crate) fn idle_agent_allowing_status(timeout: Duration) -> Agent {
 fn idle_agent_with(timeout: Duration, http_status_as_error: bool) -> Agent {
     Agent::with_parts(
         agent_config(timeout, http_status_as_error),
-        DefaultConnector::default().chain(IdleConnector { timeout }),
+        idle_connector(timeout),
         DefaultResolver::default(),
     )
+}
+
+fn idle_connector(timeout: Duration) -> impl Connector {
+    ().chain(UnsupportedSocksProxyGuard)
+        .chain(ConnectProxyConnector::default())
+        .chain(TcpConnector::default())
+        .chain(IdleConnector { timeout })
+        .chain(RustlsConnector::default())
 }
 
 #[cfg(test)]
@@ -43,17 +51,49 @@ fn agent_config(timeout: Duration, http_status_as_error: bool) -> Config {
 }
 
 #[derive(Debug)]
+struct UnsupportedSocksProxyGuard;
+
+impl<In: Transport> Connector<In> for UnsupportedSocksProxyGuard {
+    type Out = In;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails<'_>,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if chained.is_none()
+            && let Some(proxy) = details.config.proxy()
+        {
+            match proxy.protocol() {
+                ProxyProtocol::Socks4
+                | ProxyProtocol::Socks4A
+                | ProxyProtocol::Socks5
+                | ProxyProtocol::Socks5h
+                    if !proxy.is_from_env() =>
+                {
+                    panic!("Enable the ureq socks-proxy feature to use a configured SOCKS proxy")
+                }
+                ProxyProtocol::Http | ProxyProtocol::Https => {}
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+        Ok(chained)
+    }
+}
+
+#[derive(Debug)]
 struct IdleConnector {
     timeout: Duration,
 }
 
-impl Connector<Box<dyn Transport>> for IdleConnector {
-    type Out = IdleTransport;
+impl<In: Transport> Connector<In> for IdleConnector {
+    type Out = IdleTransport<In>;
 
     fn connect(
         &self,
         _: &ConnectionDetails<'_>,
-        chained: Option<Box<dyn Transport>>,
+        chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| IdleTransport {
             inner,
@@ -64,25 +104,27 @@ impl Connector<Box<dyn Transport>> for IdleConnector {
 }
 
 #[derive(Debug)]
-struct IdleTransport {
-    inner: Box<dyn Transport>,
+struct IdleTransport<In> {
+    inner: In,
     timeout: Duration,
     response_deadline: Option<Instant>,
 }
 
-impl Transport for IdleTransport {
+impl<In: Transport> Transport for IdleTransport<In> {
     fn buffers(&mut self) -> &mut dyn Buffers {
         self.inner.buffers()
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        if timeout.reason != Timeout::RecvResponse {
-            self.response_deadline = None;
-        }
-        self.inner.transmit_output(
+        let timeout = self.response_timeout(timeout)?;
+        let result = self.inner.transmit_output(
             amount,
             idle_timeout(timeout, self.timeout, Timeout::SendBody),
-        )
+        );
+        if result.is_ok() && self.response_deadline_expired(timeout.reason) {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
+        result
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
@@ -90,11 +132,7 @@ impl Transport for IdleTransport {
         let result = self
             .inner
             .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody));
-        if timeout.reason == Timeout::RecvResponse
-            && self
-                .response_deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if result.is_ok() && self.response_deadline_expired(timeout.reason) {
             return Err(ureq::Error::Timeout(Timeout::RecvResponse));
         }
         result
@@ -109,7 +147,14 @@ impl Transport for IdleTransport {
     }
 }
 
-impl IdleTransport {
+impl<In> IdleTransport<In> {
+    fn response_deadline_expired(&self, reason: Timeout) -> bool {
+        reason == Timeout::RecvResponse
+            && self
+                .response_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     fn response_timeout(&mut self, supplied: NextTimeout) -> Result<NextTimeout, ureq::Error> {
         if supplied.reason != Timeout::RecvResponse {
             self.response_deadline = None;

@@ -1260,6 +1260,35 @@ fn native_push_honors_configured_http_timeout() {
     );
 }
 
+fn accept_native_push_request(
+    listener: &TcpListener,
+    description: &str,
+) -> Result<TcpStream, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (stream, _) = loop {
+        match listener.accept() {
+            Ok(connection) => break connection,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for {description}"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("accept {description}: {error}")),
+        }
+    };
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| format!("set {description} socket blocking: {error}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| format!("set {description} socket read timeout: {error}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| format!("set {description} socket write timeout: {error}"))?;
+    Ok(stream)
+}
+
 #[test]
 fn native_push_uses_put_response_timeout_from_cli_and_environment() {
     for response_timeout_environment in [false, true] {
@@ -1267,8 +1296,11 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
         let address = listener
             .local_addr()
             .expect("inspect response timeout listener");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept destination lookup");
+        listener
+            .set_nonblocking(true)
+            .expect("make response timeout listener nonblocking");
+        let server = thread::spawn(move || -> Result<(), String> {
+            let mut stream = accept_native_push_request(&listener, "destination lookup")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("GET /"));
             write!(
@@ -1277,7 +1309,7 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
             )
             .expect("write destination miss");
 
-            let (mut stream, _) = listener.accept().expect("accept NAR upload");
+            let mut stream = accept_native_push_request(&listener, "NAR upload")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
             thread::sleep(Duration::from_millis(1500));
@@ -1289,19 +1321,7 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
             listener
                 .set_nonblocking(true)
                 .expect("make narinfo accept nonblocking");
-            let accept_deadline = Instant::now() + Duration::from_secs(5);
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= accept_deadline {
-                            return Err("timed out waiting for narinfo upload".to_owned());
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => return Err(format!("accept narinfo upload: {error}")),
-                }
-            };
+            let mut stream = accept_native_push_request(&listener, "narinfo upload")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /"));
             write!(
@@ -1309,7 +1329,7 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .expect("write narinfo response");
-            Ok::<(), String>(())
+            Ok(())
         });
 
         let fixture = native_push_fixture();
@@ -1341,8 +1361,11 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
         let address = listener
             .local_addr()
             .expect("inspect response timeout listener");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept destination lookup");
+        listener
+            .set_nonblocking(true)
+            .expect("make response timeout listener nonblocking");
+        let server = thread::spawn(move || -> Result<(), String> {
+            let mut stream = accept_native_push_request(&listener, "destination lookup")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("GET /"));
             write!(
@@ -1351,7 +1374,7 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
             )
             .expect("write destination miss");
 
-            let (mut stream, _) = listener.accept().expect("accept NAR upload");
+            let mut stream = accept_native_push_request(&listener, "NAR upload")?;
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
             thread::sleep(Duration::from_millis(1500));
@@ -1373,6 +1396,7 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
                     Err(error) => panic!("PUT retry probe failed: {error}"),
                 }
             }
+            Ok(())
         });
 
         let fixture = native_push_fixture();
@@ -1387,7 +1411,7 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
                 ..NativePushRunOptions::default()
             },
         );
-        server.join().expect("response timeout server should exit");
+        let server_result = server.join().expect("response timeout server should exit");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
@@ -1398,6 +1422,7 @@ fn native_push_does_not_retry_a_put_after_its_response_timeout() {
             stderr.contains("receive response"),
             "failure should come from the configured response timeout: {stderr}"
         );
+        server_result.expect("response timeout server should receive the expected requests");
     }
 }
 

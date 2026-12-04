@@ -58,6 +58,7 @@ struct RecordedTransport {
     tls: bool,
     open: bool,
     stall_send: bool,
+    send_delay: Duration,
     receive_delay: Duration,
 }
 
@@ -70,6 +71,7 @@ impl RecordedTransport {
             tls: true,
             open: false,
             stall_send: false,
+            send_delay: Duration::ZERO,
             receive_delay: Duration::ZERO,
         }
     }
@@ -85,6 +87,7 @@ impl Transport for RecordedTransport {
             self.buffers.output()[..amount].to_vec(),
             timeout,
         ));
+        thread::sleep(self.send_delay);
         if self.stall_send {
             assert!(!timeout.after.is_not_happening());
             return Err(ureq::Error::Timeout(timeout.reason));
@@ -190,6 +193,143 @@ fn tls_reads_that_finish_after_the_response_header_deadline_return_timeout() {
         Err(ureq::Error::Timeout(Timeout::RecvResponse))
     ));
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn tls_writes_that_finish_after_the_response_header_deadline_return_timeout() {
+    let mut inner = RecordedTransport::new(b"", Arc::default());
+    inner.send_delay = Duration::from_millis(20);
+    let mut transport = IdleTransport {
+        inner: Box::new(inner),
+        timeout: IDLE,
+        response_deadline: None,
+    };
+    let buffer = transport.buffers();
+    buffer.output()[..3].copy_from_slice(b"tls");
+    let timeout = NextTimeout {
+        after: Duration::from_millis(5).into(),
+        reason: Timeout::RecvResponse,
+    };
+
+    assert!(matches!(
+        transport.transmit_output(3, timeout),
+        Err(ureq::Error::Timeout(Timeout::RecvResponse))
+    ));
+}
+
+#[test]
+fn https_put_response_deadline_bounds_fragmented_tls_records() {
+    use rustls::{ServerConfig, ServerConnection, pki_types::PrivateKeyDer};
+
+    const IO_TIMEOUT: Duration = Duration::from_secs(2);
+    const RESPONSE_TIMEOUT: Duration = Duration::from_millis(120);
+    const FRAGMENT_DELAY: Duration = Duration::from_millis(20);
+
+    let certificate = ureq::tls::Certificate::from_pem(include_bytes!(
+        "../../../tests/fixtures/tls/localhost-cert.pem"
+    ))
+    .expect("parse test TLS certificate");
+    let private_key = ureq::tls::PrivateKey::from_pem(include_bytes!(
+        "../../../tests/fixtures/tls/localhost-key.pem"
+    ))
+    .expect("parse test TLS private key");
+    let server_config = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().to_vec().into()],
+            PrivateKeyDer::Pkcs8(private_key.der().to_vec().into()),
+        )
+        .expect("build test TLS server config");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS deadline listener");
+    let address = listener
+        .local_addr()
+        .expect("inspect TLS deadline listener");
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().expect("accept TLS deadline connection");
+        socket
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .expect("set TLS server read timeout");
+        socket
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .expect("set TLS server write timeout");
+
+        let connection =
+            ServerConnection::new(Arc::new(server_config)).expect("create TLS server connection");
+        let mut tls = rustls::StreamOwned::new(connection, socket);
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let count = tls.read(&mut buffer).expect("read TLS HTTP request");
+            assert_ne!(count, 0, "client closed before completing TLS HTTP request");
+            request.extend_from_slice(&buffer[..count]);
+            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().expect("valid content length"))
+                })
+                .unwrap_or(0);
+            if request.len() >= header_end + 4 + content_length {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&request).starts_with("PUT /upload "));
+
+        tls.conn
+            .writer()
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .expect("queue TLS HTTP response");
+        let mut ciphertext = Vec::new();
+        tls.conn
+            .write_tls(&mut ciphertext)
+            .expect("encode TLS HTTP response");
+        assert!(ciphertext.len() > 5, "response must span a TLS record");
+        for fragment in ciphertext.chunks(1).take(10) {
+            if tls.sock.write_all(fragment).is_err() {
+                break;
+            }
+            thread::sleep(FRAGMENT_DELAY);
+        }
+    });
+
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .disable_verification(true)
+        .build();
+    let config = Agent::config_builder()
+        .timeout_resolve(Some(IO_TIMEOUT))
+        .timeout_connect(Some(IO_TIMEOUT))
+        .tls_config(tls_config)
+        .build();
+    let agent = Agent::with_parts(
+        config,
+        idle_connector(IO_TIMEOUT),
+        DefaultResolver::default(),
+    );
+    let started = Instant::now();
+    let result = agent
+        .put(format!("https://{address}/upload"))
+        .config()
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .build()
+        .send("nar");
+    let elapsed = started.elapsed();
+    server.join().expect("TLS response server should exit");
+
+    assert!(
+        matches!(result, Err(ureq::Error::Timeout(Timeout::RecvResponse))),
+        "a TLS record trickled past the response deadline should time out: {result:?}"
+    );
+    assert!(
+        elapsed < RESPONSE_TIMEOUT + Duration::from_millis(100),
+        "TLS response deadline should remain absolute: {elapsed:?}"
+    );
 }
 
 #[test]

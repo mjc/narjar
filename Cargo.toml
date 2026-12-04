@@ -26,6 +26,7 @@ include = [
     "tests/cli.rs",
     "tests/application.rs",
     "tests/fixtures/nix-2.31.5-http-v0.1.tsv",
+    "tests/fixtures/tls/**",
     "tests/gc_scale.rs",
     "tests/nar_decoder.rs",
     "tests/nar_encoder.rs",
@@ -100,6 +101,9 @@ tokio = { optional = true, version = "=1.54.1", default-features = false, featur
 h2 = { optional = true, version = "=0.4.20" }
 http = { optional = true, version = "=1.5.0", default-features = false, features = ["std"] }
 bytes = { optional = true, version = "=1.12.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(target_vendor = "apple")'.dev-dependencies]
 # rustix has no Apple mkfifo API; keep FIFO-rejection tests on Darwin.
