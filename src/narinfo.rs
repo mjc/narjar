@@ -360,10 +360,12 @@ impl NarInfoMetadata {
             claims,
             deriver: document
                 .field(NarInfoField::Deriver)
+                .filter(|value| !value.is_empty())
                 .map(Deriver::from_narinfo_value)
                 .transpose()?,
             content_address: document
                 .field(NarInfoField::ContentAddress)
+                .filter(|value| !value.is_empty())
                 .map(str::to_owned)
                 .map(ContentAddress::parse)
                 .transpose()?,
@@ -488,7 +490,8 @@ impl<'text> NarInfoDocument<'text> {
         line: &'text str,
         unknown_fields: UnknownFieldHandling,
     ) -> Result<Self, NarInfoError> {
-        let (name, value) = line.split_once(": ").ok_or(NarInfoError)?;
+        let (name, value) = line.split_once(':').ok_or(NarInfoError)?;
+        let value = value.strip_prefix(' ').unwrap_or(value);
         let Some(field) = NarInfoLineField::parse(name) else {
             return match unknown_fields {
                 UnknownFieldHandling::Reject => Err(NarInfoError),
@@ -522,9 +525,6 @@ impl<'text> NarInfoDocument<'text> {
     }
 
     fn named_signatures(&self) -> Result<Vec<NamedSignature>, NarInfoError> {
-        if self.signature_values.is_empty() {
-            return Err(NarInfoError);
-        }
         self.signature_values
             .iter()
             .copied()
@@ -1166,6 +1166,52 @@ mod tests {
         let claims = NarInfoClaims::from_external_document(&route, &document)
             .expect("missing references should mean an empty set");
         assert_eq!(claims.reference_paths().len(), 0);
+    }
+
+    #[test]
+    fn external_parser_accepts_empty_optional_fields_and_zero_or_more_signatures() {
+        let route = StoreHash::parse(STORE_HASH).expect("valid store hash");
+        let base = format!(
+            "StorePath: /nix/store/{STORE_HASH}-package\n\
+             URL: nar/{NAR_HASH}.nar\n\
+             Compression: none\n\
+             FileHash: sha256:{NAR_HASH}\n\
+             FileSize: 1\n\
+             NarHash: sha256:{NAR_HASH}\n\
+             NarSize: 1\n\
+             References:\n\
+             Deriver: \n\
+             CA:\n"
+        );
+        let document = NarInfoDocument::parse_external(&base)
+            .expect("bare and empty optional fields are valid");
+        let claims = NarInfoClaims::from_external_document(&route, &document)
+            .expect("empty references describe no references");
+        let metadata = NarInfoMetadata::from_document_claims(claims.clone(), &document)
+            .expect("empty optional metadata fields are absent");
+        assert!(metadata.deriver.is_none());
+        assert!(metadata.content_address.is_none());
+        assert!(document.named_signatures().unwrap().is_empty());
+
+        let signature = BASE64.encode(&[0; 64]);
+        let with_signatures = format!("{base}Sig: first:{signature}\nSig: second:{signature}\n");
+        let document = NarInfoDocument::parse_external(&with_signatures)
+            .expect("multiple signatures are allowed");
+        assert_eq!(document.signature_values.len(), 2);
+        assert!(document.signature_values[0].starts_with("first:"));
+        assert!(document.signature_values[1].starts_with("second:"));
+        assert_eq!(document.named_signatures().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn external_narinfo_text_accepts_the_configured_limit_and_rejects_one_byte_over() {
+        let at_limit = vec![b'a'; MAX_NARINFO_BYTES as usize];
+        let mut at_limit = at_limit;
+        *at_limit.last_mut().unwrap() = b'\n';
+        assert!(parse_narinfo_text(at_limit).is_ok());
+
+        let over_limit = vec![b'a'; MAX_NARINFO_BYTES as usize + 1];
+        assert!(parse_narinfo_text(over_limit).is_err());
     }
 
     #[test]
