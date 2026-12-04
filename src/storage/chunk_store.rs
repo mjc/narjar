@@ -1604,11 +1604,14 @@ impl<'store> VerifiedChunks<'store> {
 }
 
 impl DurableChunks<'_> {
-    fn publish_manifest(mut self) -> Result<CompletedChunkedIngest, ChunkStoreError> {
+    fn publish_manifest(
+        mut self,
+        before_publish: impl FnMut() -> io::Result<()>,
+    ) -> Result<CompletedChunkedIngest, ChunkStoreError> {
         let bytes = encoded_manifest_size(self.manifest.chunk_count())?;
         self.writer
             .reserve_before_materialization(&self.writer.store.manifests, bytes)?;
-        let outcome = self.publish_manifest_from_records()?;
+        let outcome = self.publish_manifest_from_records(before_publish)?;
         self.writer.release_materialized_bytes(bytes);
         Ok(CompletedChunkedIngest {
             manifest: self.manifest,
@@ -1619,6 +1622,7 @@ impl DurableChunks<'_> {
 
     fn publish_manifest_from_records(
         &mut self,
+        mut before_publish: impl FnMut() -> io::Result<()>,
     ) -> Result<super::publication::PublishOutcome, ChunkStoreError> {
         self.writer.record_file.sync_all()?;
         self.writer.record_file.seek(SeekFrom::Start(0))?;
@@ -1634,6 +1638,7 @@ impl DurableChunks<'_> {
             )?;
             write_complete_manifest(&mut temporary, self.manifest, &mut self.writer.record_file)?;
             temporary.sync_all()?;
+            before_publish()?;
             Ok(publish_temporary_file(
                 directory,
                 &name,
@@ -1780,7 +1785,24 @@ impl<'store> ChunkingWriter<'store> {
         expected: NarIdentity,
     ) -> Result<CompletedChunkedIngest, ChunkStoreError> {
         let durability = self.store.durability;
-        self.finish_with(expected, |directory| durability.synchronize(directory))
+        self.finish_with_check(
+            expected,
+            |directory| durability.synchronize(directory),
+            || Ok(()),
+        )
+    }
+
+    pub(crate) fn finish_checked(
+        self,
+        expected: NarIdentity,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<CompletedChunkedIngest, ChunkStoreError> {
+        let durability = self.store.durability;
+        self.finish_with_check(
+            expected,
+            |directory| durability.synchronize(directory),
+            before_publish,
+        )
     }
 
     fn finish_with(
@@ -1788,10 +1810,19 @@ impl<'store> ChunkingWriter<'store> {
         expected: NarIdentity,
         sync_chunks: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<CompletedChunkedIngest, ChunkStoreError> {
+        self.finish_with_check(expected, sync_chunks, || Ok(()))
+    }
+
+    fn finish_with_check(
+        self,
+        expected: NarIdentity,
+        sync_chunks: impl FnOnce(&File) -> io::Result<()>,
+        before_publish: impl FnMut() -> io::Result<()>,
+    ) -> Result<CompletedChunkedIngest, ChunkStoreError> {
         self.finish_pending_chunks()?
             .verify_identity_and_record_coverage(expected)?
             .make_chunks_durable(sync_chunks)?
-            .publish_manifest()
+            .publish_manifest(before_publish)
     }
 
     fn finish_pending_chunks(mut self) -> Result<FinishedChunks<'store>, ChunkStoreError> {

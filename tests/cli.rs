@@ -2072,7 +2072,7 @@ fn serve_reports_listener_and_stops_on_sigterm() {
     );
     assert!(
         server.startup_line.ends_with(
-            " workers=1 max_in_flight=64 max_nar_bytes=17179869184 max_encoded_nar_bytes=17179869184 max_decoder_memory_bytes=134217728 max_concurrent_decoders=1 min_free_bytes=1073741824 shutdown_grace_seconds=30 io_timeout_seconds=30\n"
+            " workers=1 max_in_flight=64 max_nar_bytes=17179869184 max_encoded_nar_bytes=17179869184 max_decoder_memory_bytes=134217728 max_concurrent_decoders=1 min_free_bytes=1073741824 shutdown_grace_seconds=30 io_timeout_seconds=30 request_timeout_seconds=3600\n"
         ),
         "startup line omits effective limits: {:?}",
         server.startup_line
@@ -2176,6 +2176,52 @@ fn stalled_upload_body_is_rejected_without_publication() {
     assert!(
         metrics.contains("narjar_connections_total{outcome=\"timeout\"} 1"),
         "stalled upload body should count as a timed-out connection: {metrics}"
+    );
+    let (_, status) = server.stop();
+    assert!(status.success(), "narjar should shut down cleanly");
+}
+
+#[test]
+fn slow_drip_upload_hits_the_absolute_request_deadline() {
+    let server = RunningServer::start_with_args(
+        "slow-drip-request-deadline",
+        &[
+            "--io-timeout-seconds",
+            "1",
+            "--request-timeout-seconds",
+            "1",
+        ],
+    );
+    let path = format!("/nar/{NARJAR_HASH}.nar");
+    let mut stream = server.open_request("PUT", &path, &[("Content-Length", "8")]);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("configure client timeout");
+    let started = Instant::now();
+    for _ in 0..8 {
+        thread::sleep(Duration::from_millis(150));
+        if stream.write_all(b"x").is_err() {
+            break;
+        }
+    }
+    let mut response = Vec::new();
+    match stream.read_to_end(&mut response) {
+        Ok(_) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(error) => panic!("reading the closed request connection: {error}"),
+    }
+
+    assert!(response.is_empty());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        !server
+            .data_dir
+            .join(format!("nar/{NARJAR_HASH}.nar"))
+            .exists()
     );
     let (_, status) = server.stop();
     assert!(status.success(), "narjar should shut down cleanly");
@@ -2616,6 +2662,56 @@ fn http11_connection_serves_two_sequential_requests() {
         );
     }
 
+    drop(writer);
+    drop(stream);
+    let (signal, status) = server.stop();
+    assert_clean_shutdown(signal, status);
+}
+
+#[test]
+fn http11_connection_is_closed_after_bounded_keep_alive_requests() {
+    let server = RunningServer::start("http11-bounded-keep-alive");
+    let stream = TcpStream::connect(&server.address).expect("connect to narjar");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("bound wait for the server to close the connection");
+    let mut writer = stream.try_clone().expect("clone client stream");
+    let mut stream = BufReader::new(stream);
+
+    for request_number in 0..100 {
+        writer
+            .write_all(
+                format!(
+                    "GET /nix-cache-info HTTP/1.1\r\nHost: {}\r\n\r\n",
+                    server.address
+                )
+                .as_bytes(),
+            )
+            .expect("write HTTP/1.1 request");
+        let response = read_http_response(&mut stream);
+        assert!(
+            response.starts_with(b"HTTP/1.1 200 OK\r\n"),
+            "request {request_number}: {response:?}"
+        );
+        let expected_connection = if request_number == 99 {
+            "Connection: close\r\n"
+        } else {
+            "Connection: keep-alive\r\n"
+        };
+        assert!(
+            response
+                .windows(expected_connection.len())
+                .any(|window| window == expected_connection.as_bytes()),
+            "request {request_number} must advertise its connection disposition: {response:?}"
+        );
+    }
+
+    let mut trailing = [0; 1];
+    assert_eq!(
+        stream.read(&mut trailing).expect("read connection close"),
+        0,
+        "server must close the connection after its request-count limit"
+    );
     drop(writer);
     drop(stream);
     let (signal, status) = server.stop();

@@ -5,6 +5,19 @@ use std::{
     net::TcpStream,
 };
 
+#[cfg(target_os = "linux")]
+const SENDFILE_REQUEST_CHUNK_BYTES: u64 = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+fn sendfile_chunk_length(remaining: u64, has_request_deadline: bool) -> usize {
+    let maximum = if has_request_deadline {
+        SENDFILE_REQUEST_CHUNK_BYTES
+    } else {
+        usize::MAX as u64
+    };
+    remaining.min(maximum) as usize
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static FORCE_PORTABLE_FILE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -161,10 +174,11 @@ impl<R> Response<R> {
         self
     }
 
-    pub(super) fn write_headers(
+    pub(super) fn write_headers_with_io(
         &self,
         stream: &mut TcpStream,
         connection: ConnectionDisposition,
+        io: Option<&super::request::RequestIo>,
     ) -> io::Result<()> {
         let mut headers = String::new();
         write!(
@@ -189,11 +203,14 @@ impl<R> Response<R> {
             ConnectionDisposition::KeepAlive => "Connection: keep-alive\r\n\r\n",
             ConnectionDisposition::Close => "Connection: close\r\n\r\n",
         });
-        stream.write_all(headers.as_bytes())
+        match io {
+            Some(io) => io.write_all(stream, headers.as_bytes()),
+            None => stream.write_all(headers.as_bytes()),
+        }
     }
 
     pub(super) fn write_to(
-        mut self,
+        self,
         stream: &mut TcpStream,
         head: bool,
         connection: ConnectionDisposition,
@@ -201,10 +218,23 @@ impl<R> Response<R> {
     where
         R: Read,
     {
-        self.write_headers(stream, connection)
+        self.write_to_with_io(stream, head, connection, None)
+    }
+
+    pub(super) fn write_to_with_io(
+        mut self,
+        stream: &mut TcpStream,
+        head: bool,
+        connection: ConnectionDisposition,
+        io: Option<&super::request::RequestIo>,
+    ) -> Result<u64, TransferFailure>
+    where
+        R: Read,
+    {
+        self.write_headers_with_io(stream, connection, io)
             .map_err(TransferFailure::before_body)?;
         if !head {
-            return BodyWriter::copy_from(stream, &mut self.body);
+            return BodyWriter::copy_from(stream, &mut self.body, io);
         }
         Ok(0)
     }
@@ -212,13 +242,19 @@ impl<R> Response<R> {
 
 struct BodyWriter<'a> {
     stream: &'a mut TcpStream,
+    io: Option<&'a super::request::RequestIo>,
     body_bytes: u64,
 }
 
 impl BodyWriter<'_> {
-    fn copy_from(stream: &mut TcpStream, mut source: impl Read) -> Result<u64, TransferFailure> {
+    fn copy_from(
+        stream: &mut TcpStream,
+        mut source: impl Read,
+        io: Option<&super::request::RequestIo>,
+    ) -> Result<u64, TransferFailure> {
         let mut writer = BodyWriter {
             stream,
+            io,
             body_bytes: 0,
         };
         io::copy(&mut source, &mut writer)
@@ -228,32 +264,39 @@ impl BodyWriter<'_> {
 
 impl io::Write for BodyWriter<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if let Some(io) = self.io {
+            io.configure_write(self.stream)?;
+        }
         let written = self.stream.write(buffer)?;
         self.body_bytes = self.body_bytes.saturating_add(written as u64);
         Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(io) = self.io {
+            io.configure_write(self.stream)?;
+        }
         self.stream.flush()
     }
 }
 
-pub(crate) fn copy_file_to_stream(
+pub(crate) fn copy_file_to_stream_with_io(
     file: &mut File,
     stream: &mut TcpStream,
     offset: u64,
     length: u64,
+    io: Option<&super::request::RequestIo>,
 ) -> Result<u64, TransferFailure> {
     #[cfg(test)]
     if FORCE_PORTABLE_FILE_COPY.with(std::cell::Cell::get) {
-        return copy_file_to_stream_portable(file, stream, offset, length);
+        return copy_file_to_stream_portable(file, stream, offset, length, io);
     }
     #[cfg(target_os = "linux")]
     {
-        copy_file_to_stream_linux(file, stream, offset, length)
+        copy_file_to_stream_linux(file, stream, offset, length, io)
     }
     #[cfg(not(target_os = "linux"))]
-    copy_file_to_stream_portable(file, stream, offset, length)
+    copy_file_to_stream_portable(file, stream, offset, length, io)
 }
 
 #[cfg(target_os = "linux")]
@@ -262,6 +305,7 @@ fn copy_file_to_stream_linux(
     stream: &mut TcpStream,
     offset: u64,
     length: u64,
+    io: Option<&super::request::RequestIo>,
 ) -> Result<u64, TransferFailure> {
     use rustix::io::Errno;
 
@@ -275,7 +319,11 @@ fn copy_file_to_stream_linux(
     let mut offset = offset;
     let mut remaining = length;
     while remaining != 0 {
-        let count = remaining.min(usize::MAX as u64) as usize;
+        if let Some(io) = io {
+            io.configure_write(stream)
+                .map_err(|error| TransferFailure::after_body(error, length - remaining))?;
+        }
+        let count = sendfile_chunk_length(remaining, io.is_some());
         match rustix::fs::sendfile(&*stream, &*file, Some(&mut offset), count) {
             Ok(0) => {
                 return Err(TransferFailure::truncated_body(length - remaining));
@@ -283,7 +331,7 @@ fn copy_file_to_stream_linux(
             Ok(sent) => remaining -= sent as u64,
             Err(Errno::INTR) => continue,
             Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) if length == remaining => {
-                return copy_file_to_stream_portable(file, stream, offset, remaining);
+                return copy_file_to_stream_portable(file, stream, offset, remaining, io);
             }
             Err(error) => {
                 return Err(TransferFailure::after_body(
@@ -301,10 +349,11 @@ fn copy_file_to_stream_portable(
     stream: &mut TcpStream,
     offset: u64,
     length: u64,
+    io: Option<&super::request::RequestIo>,
 ) -> Result<u64, TransferFailure> {
     file.seek(SeekFrom::Start(offset))
         .map_err(TransferFailure::before_body)?;
-    let copied = BodyWriter::copy_from(stream, file.take(length))?;
+    let copied = BodyWriter::copy_from(stream, file.take(length), io)?;
     if copied == length {
         Ok(copied)
     } else {
@@ -324,10 +373,22 @@ pub fn static_header(
 }
 
 pub fn write_status(stream: &mut TcpStream, status: StatusCode) -> io::Result<()> {
-    Response::empty(status)
-        .write_to(stream, false, ConnectionDisposition::Close)
-        .map(|_| ())
-        .map_err(|failure| failure.error)
+    write_status_with_io(stream, status, None)
+}
+
+pub(crate) fn write_status_with_io(
+    stream: &mut TcpStream,
+    status: StatusCode,
+    io: Option<&super::request::RequestIo>,
+) -> io::Result<()> {
+    let response = Response::empty(status);
+    let result = match io {
+        Some(io) => {
+            response.write_to_with_io(stream, false, ConnectionDisposition::Close, Some(io))
+        }
+        None => response.write_to(stream, false, ConnectionDisposition::Close),
+    };
+    result.map(|_| ()).map_err(|failure| failure.error)
 }
 
 fn reason(code: u16) -> &'static str {
@@ -379,6 +440,52 @@ pub(super) fn invalid_data(message: &'static str) -> io::Error {
 mod tests {
     use super::{Response, ResponseHeader, StatusCode, static_header};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deadline_control_bounds_each_sendfile_call() {
+        assert_eq!(super::sendfile_chunk_length(u64::MAX, true), 64 * 1024);
+        assert_eq!(super::sendfile_chunk_length(12, true), 12);
+        assert_eq!(super::sendfile_chunk_length(u64::MAX, false), usize::MAX);
+    }
+
+    #[test]
+    fn status_response_respects_an_expired_request_deadline() {
+        use std::{
+            io::Read,
+            net::TcpListener,
+            sync::{Arc, atomic::AtomicBool},
+            time::Duration,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let mut client =
+            std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect client");
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set client read timeout");
+        let (mut server, _) = listener.accept().expect("accept connection");
+        let io = super::super::request::RequestIo::new(
+            Duration::from_secs(1),
+            Duration::from_millis(20),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("request timeout is representable");
+        std::thread::sleep(Duration::from_millis(40));
+
+        let error = super::write_status_with_io(&mut server, StatusCode::BAD_REQUEST, Some(&io))
+            .expect_err("expired request must not write a response outside its deadline");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .expect("read closed response");
+        assert!(
+            response.is_empty(),
+            "no status bytes may be written after expiry"
+        );
+    }
+
     #[test]
     fn status_codes_are_validated_at_construction() {
         assert_eq!(StatusCode::new(99), None);
@@ -412,7 +519,7 @@ mod tests {
         let (mut stream, _) = listener.accept().expect("accept connection");
 
         let failure =
-            super::copy_file_to_stream_linux(&mut file, &mut stream, i64::MAX as u64 + 1, 0)
+            super::copy_file_to_stream_linux(&mut file, &mut stream, i64::MAX as u64 + 1, 0, None)
                 .expect_err("offset must fit the signed kernel offset");
         assert_eq!(failure.error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(failure.error.to_string(), "file offset is too large");
@@ -440,7 +547,7 @@ mod tests {
         );
 
         assert_eq!(
-            super::copy_file_to_stream_linux(&mut file, &mut stream, 2, 5)
+            super::copy_file_to_stream_linux(&mut file, &mut stream, 2, 5, None)
                 .expect("portable fallback should send the range"),
             5
         );

@@ -8,9 +8,8 @@ use std::{
 use super::{NarFileName, Storage, StorageError, StoreHash};
 use crate::cache::{
     filesystem::{
-        FilePrivacy, PreparedFile, ensure_directory_at, open_directory_at, open_regular_at,
-        read_dir_names, set_file_privacy, unlink_at, validate_private_directory,
-        validate_private_file,
+        FilePrivacy, PreparedFile, create_private_directory_at, open_directory_at, open_regular_at,
+        read_dir_names, unlink_at, validate_private_directory, validate_private_file,
     },
     token_file::valid_label,
 };
@@ -41,7 +40,11 @@ impl Storage {
         if !single_line(store_path) {
             return Err(invalid("publication store path is not a single line"));
         }
-        self.expire_elapsed_records(now)?;
+        let _guard = self
+            .publication_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.expire_elapsed_records_locked(now)?;
         let existing = self.publication_record_at(store)?;
         let writer = match writer {
             Some(label) if valid_label(label) => Some(label.to_owned()),
@@ -79,6 +82,10 @@ impl Storage {
         name: NarFileName,
         now: SystemTime,
     ) -> Result<Option<(StoreHash, PublicationRecord)>, StorageError> {
+        let _guard = self
+            .publication_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = name.to_string();
         let Some(directory) = open_private_directory(&self.root_directory()?, NAR_NAMES)? else {
             return Ok(None);
@@ -90,7 +97,7 @@ impl Storage {
         };
         validate_private_file(&file)?;
         let store = read_nar_owner(&file)?;
-        let Some(record) = self.publication_record(&store, now)? else {
+        let Some(record) = self.publication_record_locked(&store, now)? else {
             unlink_nar_name_if_owner(self, &name, &store)?;
             return Ok(None);
         };
@@ -106,7 +113,11 @@ impl Storage {
         store: &StoreHash,
         now: SystemTime,
     ) -> Result<(), StorageError> {
-        self.expire_elapsed_records(now)?;
+        let _guard = self
+            .publication_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.expire_elapsed_records_locked(now)?;
         let Some(mut record) = self.publication_record_at(store)? else {
             return Ok(());
         };
@@ -118,6 +129,18 @@ impl Storage {
     }
 
     pub(crate) fn publication_record(
+        &self,
+        store: &StoreHash,
+        now: SystemTime,
+    ) -> Result<Option<PublicationRecord>, StorageError> {
+        let _guard = self
+            .publication_records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.publication_record_locked(store, now)
+    }
+
+    fn publication_record_locked(
         &self,
         store: &StoreHash,
         now: SystemTime,
@@ -144,7 +167,7 @@ impl Storage {
         Ok(None)
     }
 
-    fn expire_elapsed_records(&self, now: SystemTime) -> Result<(), StorageError> {
+    fn expire_elapsed_records_locked(&self, now: SystemTime) -> Result<(), StorageError> {
         let Some(directory) = open_private_directory(&self.root_directory()?, DIRECTORY)? else {
             return Ok(());
         };
@@ -155,7 +178,7 @@ impl Storage {
             let Ok(store) = StoreHash::parse(name) else {
                 continue;
             };
-            self.publication_record(&store, now)?;
+            self.publication_record_locked(&store, now)?;
         }
         Ok(())
     }
@@ -196,11 +219,13 @@ fn ensure_private_directory(storage: &Storage, name: &str) -> Result<File, Stora
     if let Some(directory) = open_private_directory(&root, name)? {
         return Ok(directory);
     }
-    let directory = ensure_directory_at(&root, OsStr::new(name), name)?;
-    set_file_privacy(&directory, FilePrivacy::Private)?;
-    validate_private_directory(&directory)?;
-    root.sync_all()?;
-    Ok(directory)
+    match create_private_directory_at(&root, OsStr::new(name)) {
+        Ok(directory) => Ok(directory),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            open_private_directory(&root, name)?.ok_or_else(|| error.into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn open_private_directory(root: &File, name: &str) -> Result<Option<File>, StorageError> {

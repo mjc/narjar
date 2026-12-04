@@ -6,13 +6,15 @@ use std::{
 
 use crate::cache::{
     auth::{AcceptedAccess, Authorizer, Permission},
-    http_server::{BodyReader, BodyReaderError, Request, RequestExpectation, Response, StatusCode},
+    http_server::{
+        BodyReader, BodyReaderError, Request, RequestExpectation, RequestIo, Response, StatusCode,
+    },
     metrics::{ConnectionOutcome, Metrics, RequestGuard, RequestMethod, ValidationClass},
     narinfo::{MAX_NARINFO_BYTES, TrustedPublicKeys},
     object::{NarFileName, WireEncoding},
     storage::{
-        CapacityErrorKind, NarUploadPolicy, PublishOutcome, StagingReservation, Storage,
-        StorageError, StoreHash, capacity_error_kind,
+        CapacityErrorKind, NarUploadPolicy, PublicationControl, PublishOutcome, StagingReservation,
+        Storage, StorageError, StoreHash, capacity_error_kind,
     },
 };
 
@@ -239,6 +241,10 @@ fn require_upload_size_within_limit(length: u64, limit: u64) -> Result<u64, Stat
 }
 
 impl UploadRequest {
+    fn ensure_active(&self) -> io::Result<()> {
+        self.request.ensure_active()
+    }
+
     fn accept(request: Request, metrics: &Metrics) -> Option<Self> {
         match Self::validate_headers_and_length(&request) {
             Ok(length) => Some(Self { request, length }),
@@ -324,6 +330,15 @@ fn record_capacity_error(metrics: &Metrics, error: &StorageError) {
     metrics.capacity_failure(kind);
 }
 
+fn should_record_publication_result(result: &Result<PublishOutcome, StorageError>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(StorageError::Aborted(_)) => false,
+        Err(StorageError::Io(error)) => !RequestIo::is_control_error(error),
+        Err(_) => true,
+    }
+}
+
 fn respond_cache_info_put(
     mut upload: UploadRequest,
     storage: &Storage,
@@ -342,6 +357,10 @@ fn respond_cache_info_put(
     let bytes = match upload.read_body(cache_info.len(), metrics) {
         Ok(bytes) => bytes,
         Err(status) => {
+            if upload.ensure_active().is_err() {
+                guard.record_aborted_response();
+                return None;
+            }
             metrics.validation_failure(ValidationClass::Body);
             return upload.respond(guard, status);
         }
@@ -351,12 +370,31 @@ fn respond_cache_info_put(
         return upload.respond(guard, StatusCode::CONFLICT);
     }
 
+    if upload.ensure_active().is_err() {
+        guard.record_aborted_response();
+        return None;
+    }
+
+    let request_io = upload.request.request_io();
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
     let started = Instant::now();
-    let result = storage.publish_cache_info(bytes.as_slice());
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
-    if let Err(error) = &result {
+    let result = storage.publish_cache_info_controlled(bytes.as_slice(), &control);
+    let request_active = upload.ensure_active().is_ok();
+    if should_record_publication_result(&result) {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if should_record_publication_result(&result)
+        && let Err(error) = &result
+    {
         record_capacity_error(metrics, error);
+    }
+    if !request_active {
+        guard.record_aborted_response();
+        return None;
     }
     let status = match result {
         Ok(PublishOutcome::Created) => StatusCode::CREATED,
@@ -390,6 +428,11 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
     } = context;
     let length = upload.length();
     let _upload = metrics.upload(length as u64);
+    let request_io = upload.request.request_io();
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
     let started = Instant::now();
     let mut reader = match upload.reader(metrics) {
         Ok(reader) => reader,
@@ -399,18 +442,38 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
             return None;
         }
     };
-    let result =
-        storage.publish_nar_with_staging(name, &mut reader, length as u64, policy, staging);
-    let incomplete_upload_status = if reader.body_complete() {
+    let result = storage.publish_nar_with_staging_controlled(
+        name,
+        &mut reader,
+        length as u64,
+        policy,
+        staging,
+        &control,
+    );
+    let upload_body_complete = reader.body_complete();
+    let incomplete_upload_status = if upload_body_complete {
         None
     } else {
-        metrics.validation_failure(ValidationClass::Nar);
         response_after_incomplete_upload(&result, &mut reader)
     };
-    let upload_body_complete = reader.body_complete();
     drop(reader);
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
+    let request_active = upload.ensure_active().is_ok();
+    if should_record_publication_result(&result) {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if should_record_publication_result(&result)
+        && let Err(error) = &result
+    {
+        record_capacity_error(metrics, error);
+    }
+    if !request_active {
+        guard.record_aborted_response();
+        return None;
+    }
+    if !upload_body_complete {
+        metrics.validation_failure(ValidationClass::Nar);
+    }
     if !upload_body_complete {
         if let Some(status) = incomplete_upload_status {
             drop(upload.respond(guard, status));
@@ -418,9 +481,6 @@ fn respond_nar_put(mut upload: UploadRequest, context: NarPutContext<'_, '_>) ->
             guard.record_aborted_response();
         }
         return None;
-    }
-    if let Err(error) = &result {
-        record_capacity_error(metrics, error);
     }
     let status = match result {
         Ok(PublishOutcome::Created) => StatusCode::CREATED,
@@ -498,6 +558,10 @@ fn respond_narinfo_put(
     let bytes = match upload.read_body(MAX_NARINFO_BYTES as usize, metrics) {
         Ok(bytes) => bytes,
         Err(status) => {
+            if upload.ensure_active().is_err() {
+                guard.record_aborted_response();
+                return None;
+            }
             metrics.validation_failure(ValidationClass::Body);
             return upload.respond(guard, status);
         }
@@ -510,14 +574,32 @@ fn respond_narinfo_put(
         }
     };
     let started = Instant::now();
-    let result = storage
-        .bind_narinfo(validated, egress_compression, policy)
-        .map(|bound| bound.attributed_to(writer))
-        .and_then(|bound| bound.publish());
-    metrics.publication(started.elapsed());
-    metrics.record_publication_result(&result);
-    if let Err(error) = &result {
+    let request_io = upload.request.request_io();
+    let control = request_io.as_ref().map_or_else(
+        PublicationControl::unbounded,
+        RequestIo::publication_control,
+    );
+    let result =
+        match storage.bind_narinfo_controlled(validated, egress_compression, policy, &control) {
+            Ok(bound) => {
+                let bound = bound.attributed_to(writer);
+                bound.publish_controlled(&control)
+            }
+            Err(error) => Err(error),
+        };
+    let request_active = upload.ensure_active().is_ok();
+    if should_record_publication_result(&result) {
+        metrics.publication(started.elapsed());
+        metrics.record_publication_result(&result);
+    }
+    if should_record_publication_result(&result)
+        && let Err(error) = &result
+    {
         record_capacity_error(metrics, error);
+    }
+    if !request_active {
+        guard.record_aborted_response();
+        return None;
     }
     let status = match result {
         Ok(PublishOutcome::Created) => StatusCode::CREATED,
@@ -554,6 +636,10 @@ pub(super) fn unauthorized(guard: &RequestGuard<'_>, request: Request) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
 
     #[test]
     fn capacity_status_accepts_portable_io_errors_without_raw_os_codes() {
@@ -577,5 +663,27 @@ mod tests {
             assert_eq!(error.raw_os_error(), None);
             assert_eq!(capacity_status(&error), expected, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn publication_metrics_exclude_only_request_control_failures() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let request_io = RequestIo::new(Duration::from_secs(1), Duration::from_secs(1), cancelled)
+            .expect("one-second deadline should be representable");
+        let cancelled_error = request_io
+            .ensure_active()
+            .expect_err("the request is cancelled");
+        assert!(!should_record_publication_result(&Err(StorageError::Io(
+            cancelled_error
+        ))));
+        assert!(!should_record_publication_result(&Err(
+            StorageError::Aborted(crate::cache::storage::PublicationAbortReason::Cancelled)
+        )));
+        assert!(should_record_publication_result(&Err(StorageError::Io(
+            io::Error::from(io::ErrorKind::TimedOut),
+        ))));
+        assert!(should_record_publication_result(&Err(
+            StorageError::Conflict
+        )));
     }
 }

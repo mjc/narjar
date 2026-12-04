@@ -52,8 +52,8 @@ use super::{
     location::{StorePath, TemporaryPath},
     publication::{
         DestinationPublication, NEXT_TEMP, NarUploadPolicy, OwnedPublication, PublicationActivity,
-        PublicationDestination, PublishBoundary, PublishOutcome, PublishTarget, StagedPublication,
-        StagingReservation, StorageError, TemporaryDirectory, TemporaryFile,
+        PublicationControl, PublicationDestination, PublishBoundary, PublishOutcome, PublishTarget,
+        StagedPublication, StagingReservation, StorageError, TemporaryDirectory, TemporaryFile,
     },
     reconcile::{self, ReconcileEntry, ReconcileReport},
     recovery::{PublicationState, PublicationTransaction, RecoveryStatus},
@@ -79,7 +79,7 @@ pub(super) fn storage_error_for_chunk_store(error: ChunkStoreError) -> StorageEr
             io::ErrorKind::InvalidInput,
             "chunked NAR range is outside the object",
         )),
-        ChunkStoreError::Io(error) => StorageError::Io(error),
+        ChunkStoreError::Io(error) => StorageError::from(error),
         ChunkStoreError::Manifest(error) => {
             StorageError::Io(io::Error::new(io::ErrorKind::InvalidData, error))
         }
@@ -378,8 +378,16 @@ impl PublicationProgress {
 }
 
 impl BoundNarInfo<'_> {
+    #[cfg(test)]
     pub(crate) fn publish(self) -> Result<PublishOutcome, StorageError> {
         self.publish_with_source(None)
+    }
+
+    pub(crate) fn publish_controlled(
+        self,
+        control: &PublicationControl,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_with_source_checked(None, &mut || control.check_io())
     }
 
     pub(crate) fn publish_read_through(
@@ -393,17 +401,28 @@ impl BoundNarInfo<'_> {
         self,
         source: Option<UpstreamNarSource>,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_with_source_checked(source, &mut || Ok(()))
+    }
+
+    fn publish_with_source_checked(
+        self,
+        source: Option<UpstreamNarSource>,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
         let writer = self.writer().map(str::to_owned);
         let claims = self.claims();
         let output = self.output();
         let bytes = self.output_bytes()?;
-        self.stored().storage().publish_bound_narinfo_with_claims(
-            claims,
-            output,
-            bytes,
-            source,
-            writer.as_deref(),
-        )
+        self.stored()
+            .storage()
+            .publish_bound_narinfo_with_claims_checked(
+                claims,
+                output,
+                bytes,
+                source,
+                writer.as_deref(),
+                before_publish,
+            )
     }
 }
 
@@ -437,6 +456,7 @@ impl Storage {
         )
     }
 
+    #[cfg(test)]
     fn publish_bound_narinfo_with_claims(
         &self,
         claims: &NarInfoClaims,
@@ -445,14 +465,37 @@ impl Storage {
         source: Option<UpstreamNarSource>,
         writer: Option<&str>,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_bound_narinfo_with_claims_checked(
+            claims,
+            output,
+            bytes,
+            source,
+            writer,
+            &mut || Ok(()),
+        )
+    }
+
+    fn publish_bound_narinfo_with_claims_checked(
+        &self,
+        claims: &NarInfoClaims,
+        output: NarRepresentation,
+        bytes: Vec<u8>,
+        source: Option<UpstreamNarSource>,
+        writer: Option<&str>,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
         let _activity = self.collection.mutation()?;
         // Block reads and other publishers until retention is recorded or rollback finishes.
         let lock = self.narinfo_publication_lock(claims.store());
         let _guard = lock
             .write()
             .map_err(|_| io::Error::other("narinfo publication lock poisoned"))?;
-        let outcome = match self.publish(PublishTarget::NarInfo(claims.store()), Cursor::new(bytes))
-        {
+        before_publish()?;
+        let outcome = match self.publish_checked(
+            PublishTarget::NarInfo(claims.store()),
+            Cursor::new(bytes),
+            before_publish,
+        ) {
             Err(StorageError::Conflict) if self.existing_narinfo_matches(claims, output)? => {
                 Ok(PublishOutcome::Identical)
             }
@@ -594,8 +637,25 @@ impl Storage {
         reserve_staging_bytes(&self.staging_budget, &directory, min_free_bytes, bytes)
     }
 
+    #[cfg(test)]
     pub fn publish_cache_info(&self, source: impl Read) -> Result<PublishOutcome, StorageError> {
         self.publish(PublishTarget::CacheInfo, source)
+    }
+
+    pub fn publish_cache_info_checked(
+        &self,
+        source: impl Read,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_checked(PublishTarget::CacheInfo, source, before_publish)
+    }
+
+    pub fn publish_cache_info_controlled(
+        &self,
+        source: impl Read,
+        control: &PublicationControl,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_cache_info_checked(source, &mut || control.check_io())
     }
 
     pub fn cache_info(&self) -> Result<Vec<u8>, StorageError> {
@@ -622,6 +682,7 @@ impl Storage {
         self.publish_nar_with_staging(name, source, expected_length, policy, staging)
     }
 
+    #[cfg(test)]
     pub fn publish_nar_with_staging(
         &self,
         name: NarFileName,
@@ -630,15 +691,35 @@ impl Storage {
         policy: NarUploadPolicy,
         staging: StagingReservation,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_nar_with_staging_checked(
+            name,
+            source,
+            expected_length,
+            policy,
+            staging,
+            || Ok(()),
+        )
+    }
+
+    pub fn publish_nar_with_staging_checked(
+        &self,
+        name: NarFileName,
+        source: impl Read,
+        expected_length: u64,
+        policy: NarUploadPolicy,
+        staging: StagingReservation,
+        mut before_publish: impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
         policy.ensure_encoded_size_within_limit(expected_length)?;
         match &self.payloads {
             PayloadStorage::Flat => {
                 let receiving = self.begin_upload(name, expected_length, policy, staging)?;
                 let complete = receiving.receive(source)?;
-                complete.commit()
+                before_publish()?;
+                complete.commit_checked(&mut before_publish)
             }
-            PayloadStorage::Chunked(store) => {
-                self.publish_chunked_nar_with_staging(ChunkedNarUpload {
+            PayloadStorage::Chunked(store) => self.publish_chunked_nar_with_staging(
+                ChunkedNarUpload {
                     store,
                     name,
                     source,
@@ -646,14 +727,35 @@ impl Storage {
                     policy,
                     reservation: staging,
                     identity_requirement: DecodedNarIdentityRequirement::NotProvidedByTheCaller,
-                })
-            }
+                },
+                before_publish,
+            ),
         }
+    }
+
+    pub fn publish_nar_with_staging_controlled(
+        &self,
+        name: NarFileName,
+        source: impl Read,
+        expected_length: u64,
+        policy: NarUploadPolicy,
+        staging: StagingReservation,
+        control: &PublicationControl,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_nar_with_staging_checked(
+            name,
+            source,
+            expected_length,
+            policy,
+            staging,
+            || control.check_io(),
+        )
     }
 
     pub(super) fn publish_chunked_nar_with_staging<Source: Read>(
         &self,
         upload: ChunkedNarUpload<'_, Source>,
+        mut before_publish: impl FnMut() -> io::Result<()>,
     ) -> Result<PublishOutcome, StorageError> {
         let ChunkedNarUpload {
             store,
@@ -681,16 +783,27 @@ impl Storage {
             &mut destination,
         )?;
         identity_requirement.verify(received.identity())?;
+        before_publish()?;
         let completed = destination
-            .finish(received.identity())
+            .finish_checked(received.identity(), &mut before_publish)
             .map_err(storage_error_for_chunk_store)?;
         let identity = received.identity();
         let outcome = completed.outcome();
         self.activity
             .record_upload_validated_logical_bytes(identity.size().get());
-        self.activity
-            .record_upload_publication(outcome, identity.size().get());
-        self.publish_ingestion_receipt_for_received_nar(received)?;
+        if outcome == PublishOutcome::Created {
+            self.activity
+                .record_upload_publication(outcome, identity.size().get());
+        }
+        self.publish_ingestion_receipt_for_received_nar_checked(
+            received,
+            outcome,
+            &mut before_publish,
+        )?;
+        if outcome == PublishOutcome::Identical {
+            self.activity
+                .record_upload_publication(outcome, identity.size().get());
+        }
         activity.protect(ProtectedObject::CanonicalNar(identity.hash()))?;
         completed.release_reservation();
         Ok(outcome)
@@ -710,17 +823,39 @@ impl Storage {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_narinfo(
         &self,
         narinfo: ValidatedNarInfo,
         output_encoding: WireEncoding,
         policy: NarUploadPolicy,
     ) -> Result<BoundNarInfo<'_>, StorageError> {
+        self.bind_narinfo_checked(narinfo, output_encoding, policy, &mut || Ok(()))
+    }
+
+    pub(crate) fn bind_narinfo_checked(
+        &self,
+        narinfo: ValidatedNarInfo,
+        output_encoding: WireEncoding,
+        policy: NarUploadPolicy,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<BoundNarInfo<'_>, StorageError> {
+        before_publish()?;
         let stored = self.open_verified_canonical_nar(narinfo.payload())?;
-        let output = self.select_egress(&stored, output_encoding, policy)?;
+        let output = self.select_egress(&stored, output_encoding, policy, before_publish)?;
         narinfo
             .bind_to_stored_nar(stored, output)
             .map_err(|_| StorageError::NarMismatch)
+    }
+
+    pub(crate) fn bind_narinfo_controlled(
+        &self,
+        narinfo: ValidatedNarInfo,
+        output_encoding: WireEncoding,
+        policy: NarUploadPolicy,
+        control: &PublicationControl,
+    ) -> Result<BoundNarInfo<'_>, StorageError> {
+        self.bind_narinfo_checked(narinfo, output_encoding, policy, &mut || control.check_io())
     }
 
     /// Match signed NarHash and NarSize to the stored raw NAR, regardless of upload compression.
@@ -1085,6 +1220,20 @@ impl Storage {
         self.publish_with(target, source, |_| Ok(()))
     }
 
+    pub(super) fn publish_checked(
+        &self,
+        target: PublishTarget<'_>,
+        source: impl Read,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        self.publish_with(target, source, |boundary| {
+            if boundary == PublishBoundary::BeforeFinalLink {
+                before_publish()?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn begin_publication<'storage, 'target, Checkpoint>(
         &'storage self,
         target: PublishTarget<'target>,
@@ -1207,7 +1356,6 @@ impl Storage {
         let result = (|| {
             let root = self.root_directory()?;
             let destination_directory = destination.path.open_parent(&root)?;
-            checkpoint(PublishBoundary::BeforeFinalLink)?;
             self.publish_temporary_at_destination_or_resolve_existing(
                 &destination,
                 &destination_directory,
@@ -1299,6 +1447,7 @@ impl Storage {
             destination,
             destination_directory,
             temp,
+            checkpoint,
         )?;
         *progress = attempt.progress();
         let barrier = (|| {
@@ -1336,9 +1485,11 @@ impl Storage {
         destination: &PublicationDestination,
         destination_directory: &File,
         temp: &TemporaryFile,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match destination.publication {
             DestinationPublication::Replace | DestinationPublication::RenewAdvertisement(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1353,6 +1504,7 @@ impl Storage {
                 destination,
                 destination_directory,
                 temp,
+                checkpoint,
             ),
             DestinationPublication::Repair(output) => self
                 .repair_egress_derivative_while_destination_is_locked(
@@ -1360,6 +1512,7 @@ impl Storage {
                     destination_directory,
                     temp,
                     output,
+                    checkpoint,
                 ),
             DestinationPublication::RepairCanonical(identity) => self
                 .repair_canonical_nar_while_destination_is_locked(
@@ -1367,6 +1520,7 @@ impl Storage {
                     destination_directory,
                     temp,
                     identity,
+                    checkpoint,
                 ),
         }
     }
@@ -1377,12 +1531,14 @@ impl Storage {
         destination_directory: &File,
         temp: &TemporaryFile,
         identity: NarIdentity,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match open_regular_at(destination_directory, destination.path.name()) {
             Ok(file) if nar_file_matches(&file, NarRepresentation::Raw(identity))? => {
                 Ok(DestinationPublicationAttempt::Existing)
             }
             Ok(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1394,6 +1550,7 @@ impl Storage {
                 ))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1413,7 +1570,9 @@ impl Storage {
         destination: &PublicationDestination,
         destination_directory: &File,
         temp: &TemporaryFile,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
+        checkpoint(PublishBoundary::BeforeFinalLink)?;
         match link_or_compare_immutable(
             &temp.directory,
             &temp.name,
@@ -1434,12 +1593,14 @@ impl Storage {
         destination_directory: &File,
         temp: &TemporaryFile,
         output: EncodedIdentity,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
     ) -> Result<DestinationPublicationAttempt, StorageError> {
         match self.replace_corrupt_egress_derivative(
             temp,
             destination_directory,
             destination.path.name(),
             output,
+            checkpoint,
         ) {
             Ok(true) => Ok(DestinationPublicationAttempt::Repaired(
                 TemporaryLocation::Destination,
@@ -1447,10 +1608,10 @@ impl Storage {
             Ok(false) => Ok(DestinationPublicationAttempt::Created(
                 TemporaryLocation::Destination,
             )),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
                 Ok(DestinationPublicationAttempt::Existing)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 
@@ -1460,13 +1621,17 @@ impl Storage {
         destination_directory: &File,
         destination_name: &OsStr,
         output: EncodedIdentity,
-    ) -> io::Result<bool> {
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
+    ) -> Result<bool, StorageError> {
         match open_regular_at(destination_directory, destination_name) {
-            Ok(file) if encoded_file_matches(&file, output)? => Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "egress derivative was published concurrently",
-            )),
+            Ok(file) if encoded_file_matches(&file, output)? => {
+                Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "egress derivative was published concurrently",
+                )))
+            }
             Ok(_) => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1476,6 +1641,7 @@ impl Storage {
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                checkpoint(PublishBoundary::BeforeFinalLink)?;
                 rename_at(
                     &temp.directory,
                     &temp.name,
@@ -1484,7 +1650,7 @@ impl Storage {
                 )?;
                 Ok(false)
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -1629,10 +1795,25 @@ impl Storage {
         &self,
         receipt: IngestionReceipt,
     ) -> Result<PublishOutcome, StorageError> {
+        self.publish_ingestion_receipt_with_checkpoint(receipt, &mut |_| Ok(()))
+    }
+
+    pub(super) fn publish_ingestion_receipt_with_checkpoint(
+        &self,
+        receipt: IngestionReceipt,
+        checkpoint: &mut impl FnMut(PublishBoundary) -> Result<(), StorageError>,
+    ) -> Result<PublishOutcome, StorageError> {
         let bytes = receipt.bytes();
-        self.publish(
+        checkpoint(PublishBoundary::BeforeIngestionReceiptPublication)?;
+        self.publish_with(
             PublishTarget::IngestionReceipt(&receipt),
             Cursor::new(bytes),
+            |boundary| {
+                if boundary == PublishBoundary::BeforeFinalLink {
+                    checkpoint(PublishBoundary::BeforeIngestionReceiptPublication)?;
+                }
+                Ok(())
+            },
         )
     }
 
@@ -1644,6 +1825,36 @@ impl Storage {
             ReceivedNar::Raw(_) => Ok(()),
             ReceivedNar::Compressed(receipt) => self.publish_ingestion_receipt(receipt).map(|_| ()),
         }
+    }
+
+    pub(super) fn publish_ingestion_receipt_for_received_nar_checked(
+        &self,
+        received: ReceivedNar,
+        outcome: PublishOutcome,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<(), StorageError> {
+        match received {
+            ReceivedNar::Raw(_) => Ok(()),
+            ReceivedNar::Compressed(receipt) if outcome == PublishOutcome::Created => {
+                self.publish_ingestion_receipt(receipt).map(|_| ())
+            }
+            ReceivedNar::Compressed(receipt) => self
+                .publish_ingestion_receipt_checked(receipt, before_publish)
+                .map(|_| ()),
+        }
+    }
+
+    pub(super) fn publish_ingestion_receipt_checked(
+        &self,
+        receipt: IngestionReceipt,
+        before_publish: &mut impl FnMut() -> io::Result<()>,
+    ) -> Result<PublishOutcome, StorageError> {
+        before_publish()?;
+        self.publish_checked(
+            PublishTarget::IngestionReceipt(&receipt),
+            Cursor::new(receipt.bytes()),
+            before_publish,
+        )
     }
 
     pub(super) fn read_ingestion_receipt(

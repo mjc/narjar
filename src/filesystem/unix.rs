@@ -253,6 +253,15 @@ pub fn create_private_directory(path: &Path) -> io::Result<File> {
     Ok(directory)
 }
 
+pub fn create_private_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+    fs::mkdirat(parent, name, Mode::from_raw_mode(0o700))?;
+    let directory = open_directory_at(parent, name)?;
+    set_file_privacy(&directory, FilePrivacy::Private)?;
+    validate_private_directory(&directory)?;
+    parent.sync_all()?;
+    Ok(directory)
+}
+
 pub fn ensure_directory_at(parent: &File, name: &OsStr, label: &str) -> io::Result<File> {
     match open_directory_at(parent, name) {
         Ok(directory) => validate_directory(&directory, label),

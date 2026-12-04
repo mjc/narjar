@@ -31,12 +31,20 @@ struct WaitingConnection {
 impl WaitingConnection {
     fn new(accepted: AcceptedRequest, timeout: Duration) -> io::Result<Self> {
         accepted.stream.set_nonblocking(true)?;
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "idle timeout exceeds the platform's supported duration",
+            )
+        })?;
         Ok(Self {
             accepted: AcceptedRequest {
                 stream: TcpStream::from_std(accepted.stream),
                 _admission: accepted._admission,
+                _connection: accepted._connection,
+                requests_served: accepted.requests_served,
             },
-            deadline: Instant::now() + timeout,
+            deadline,
         })
     }
 
@@ -69,6 +77,8 @@ impl WaitingConnection {
         Ok(AcceptedRequest {
             stream,
             _admission: self.accepted._admission,
+            _connection: self.accepted._connection,
+            requests_served: self.accepted.requests_served,
         })
     }
 }
@@ -242,7 +252,7 @@ fn enqueue_ready_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::{Admissions, configure_accepted_socket};
+    use crate::server::{ActiveConnection, Admissions, configure_accepted_socket};
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -254,9 +264,15 @@ mod tests {
         let (stream, _) = listener.accept().unwrap();
         configure_accepted_socket(&stream, Duration::from_millis(100)).unwrap();
         let admissions = Arc::new(Admissions::new(1, Arc::new(Metrics::default())));
+        let connection = Arc::new(ActiveConnection {
+            shutdown_stream: stream.try_clone().unwrap(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
         let accepted = AcceptedRequest {
             stream,
             _admission: admissions.try_acquire().unwrap(),
+            _connection: connection,
+            requests_served: 0,
         };
         (
             WaitingConnection::new(accepted, Duration::from_secs(30)).unwrap(),

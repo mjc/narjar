@@ -2,7 +2,11 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, Read},
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
 };
 
 use super::{
@@ -20,6 +24,75 @@ pub(super) use target::Layout;
 pub(super) use target::{
     DestinationPublication, PublicationDestination, PublishTarget, TemporaryDirectory,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum PublicationAbortReason {
+    #[error("publication was cancelled")]
+    Cancelled,
+    #[error("publication deadline expired")]
+    DeadlineExpired,
+}
+
+impl PublicationAbortReason {
+    pub fn into_io_error(self) -> io::Error {
+        let kind = match self {
+            Self::Cancelled => io::ErrorKind::ConnectionAborted,
+            Self::DeadlineExpired => io::ErrorKind::TimedOut,
+        };
+        io::Error::new(kind, self)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PublicationControl {
+    state: PublicationControlState,
+}
+
+#[derive(Clone, Debug, Default)]
+enum PublicationControlState {
+    #[default]
+    Unbounded,
+    Bounded {
+        deadline: Instant,
+        cancelled: Arc<AtomicBool>,
+    },
+}
+
+impl PublicationControl {
+    pub const fn unbounded() -> Self {
+        Self {
+            state: PublicationControlState::Unbounded,
+        }
+    }
+
+    pub fn bounded(deadline: Instant, cancelled: Arc<AtomicBool>) -> Self {
+        Self {
+            state: PublicationControlState::Bounded {
+                deadline,
+                cancelled,
+            },
+        }
+    }
+
+    pub fn check(&self) -> Result<(), PublicationAbortReason> {
+        match &self.state {
+            PublicationControlState::Unbounded => Ok(()),
+            PublicationControlState::Bounded { cancelled, .. }
+                if cancelled.load(Ordering::Acquire) =>
+            {
+                Err(PublicationAbortReason::Cancelled)
+            }
+            PublicationControlState::Bounded { deadline, .. } if Instant::now() >= *deadline => {
+                Err(PublicationAbortReason::DeadlineExpired)
+            }
+            PublicationControlState::Bounded { .. } => Ok(()),
+        }
+    }
+
+    pub fn check_io(&self) -> io::Result<()> {
+        self.check().map_err(PublicationAbortReason::into_io_error)
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct TemporaryFile {
@@ -199,6 +272,7 @@ pub(super) enum PublishBoundary {
     BeforeParentSync,
     AfterParentSync,
     AfterNarPublication,
+    BeforeIngestionReceiptPublication,
 }
 
 #[cfg(test)]
@@ -494,6 +568,8 @@ pub enum PublishOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("{0}")]
+    Aborted(PublicationAbortReason),
     #[error("collection deferred while cache operations are active")]
     CollectionBusy,
     #[error("collection inventory changed during scanning")]
@@ -523,6 +599,9 @@ pub enum StorageError {
 impl From<io::Error> for StorageError {
     fn from(error: io::Error) -> Self {
         match error.get_ref() {
+            Some(source) if source.is::<PublicationAbortReason>() => {
+                Self::Aborted(*source.downcast_ref::<PublicationAbortReason>().unwrap())
+            }
             Some(source) if source.is::<DecoderMemoryLimitExceeded>() => {
                 Self::DecoderMemoryLimitExceeded
             }
@@ -541,6 +620,7 @@ impl From<StorageError> for io::Error {
                 io::ErrorKind::StorageFull.into()
             }
             StorageError::Io(error) => error,
+            StorageError::Aborted(reason) => reason.into_io_error(),
             error => io::Error::other(error),
         }
     }
@@ -559,6 +639,30 @@ pub(super) static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 mod error_contract_tests {
     use super::*;
+
+    #[test]
+    fn publication_control_reports_typed_cancellation_and_deadline_abort() {
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let control = PublicationControl::bounded(
+            Instant::now() + std::time::Duration::from_secs(1),
+            cancelled,
+        );
+        assert_eq!(control.check(), Err(PublicationAbortReason::Cancelled));
+        assert!(matches!(
+            StorageError::from(control.check_io().unwrap_err()),
+            StorageError::Aborted(PublicationAbortReason::Cancelled)
+        ));
+
+        let expired = PublicationControl::bounded(
+            Instant::now() - std::time::Duration::from_secs(1),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            expired.check(),
+            Err(PublicationAbortReason::DeadlineExpired)
+        );
+        assert_eq!(PublicationControl::unbounded().check(), Ok(()));
+    }
 
     #[test]
     fn a1_error_messages_and_leaf_sources() {

@@ -2,6 +2,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use clap::Args;
@@ -36,6 +37,7 @@ pub(crate) struct ServeConfig {
     pub(crate) min_free_bytes: u64,
     pub(crate) shutdown_grace_seconds: NonZeroU64,
     pub(crate) io_timeout_seconds: NonZeroU64,
+    pub(crate) request_timeout_seconds: NonZeroU64,
     pub(crate) source: ServeSource,
     pub(crate) stats_inventory_interval_seconds: Option<NonZeroU64>,
     pub(crate) stats_filesystem_sample: Option<PathBuf>,
@@ -292,6 +294,13 @@ pub(crate) struct ServeArgs {
         default_value_t = NonZeroU64::new(30).unwrap()
     )]
     io_timeout_seconds: NonZeroU64,
+    /// Maximum total duration of one request, including time spent making progress.
+    #[arg(
+        long,
+        env = "NARJAR_REQUEST_TIMEOUT_SECONDS",
+        default_value_t = NonZeroU64::new(3600).unwrap()
+    )]
+    request_timeout_seconds: NonZeroU64,
     #[arg(long, env = "NARJAR_EGRESS_COMPRESSION", default_value = "none")]
     egress_compression: WireEncoding,
     #[arg(long, env = "NARJAR_STORAGE_BACKEND", default_value = "flat")]
@@ -485,6 +494,26 @@ impl TryFrom<ServeArgs> for ServeConfig {
     type Error = String;
 
     fn try_from(args: ServeArgs) -> Result<Self, Self::Error> {
+        for (option, seconds) in [
+            (
+                "--request-timeout-seconds",
+                args.request_timeout_seconds.get(),
+            ),
+            ("--io-timeout-seconds", args.io_timeout_seconds.get()),
+            (
+                "--shutdown-grace-seconds",
+                args.shutdown_grace_seconds.get(),
+            ),
+        ] {
+            if Instant::now()
+                .checked_add(Duration::from_secs(seconds))
+                .is_none()
+            {
+                return Err(format!(
+                    "{option} exceeds the platform's supported duration"
+                ));
+            }
+        }
         let source = args.prepare_source().map_err(|error| error.to_string())?;
         if args.peer_share_store.is_none()
             && (args.peer_share_publish_all
@@ -527,6 +556,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
             min_free_bytes: args.min_free_bytes,
             shutdown_grace_seconds: args.shutdown_grace_seconds,
             io_timeout_seconds: args.io_timeout_seconds,
+            request_timeout_seconds: args.request_timeout_seconds,
             source,
             stats_inventory_interval_seconds: args.stats_inventory_interval_seconds,
             stats_filesystem_sample: args.stats_filesystem_sample,
@@ -819,6 +849,20 @@ mod tests {
                 clap::error::ErrorKind::MissingRequiredArgument
             );
             assert!(error.to_string().contains("--edge-upstream"));
+        }
+    }
+
+    #[test]
+    fn request_timeout_must_fit_the_platform_instant_range() {
+        for option in [
+            "--request-timeout-seconds",
+            "--io-timeout-seconds",
+            "--shutdown-grace-seconds",
+        ] {
+            let error = parse_serve_config(&[option, "18446744073709551615"])
+                .expect_err("unrepresentable timeout must fail during configuration");
+            assert!(error.contains(option), "{error}");
+            assert!(error.contains("supported duration"), "{error}");
         }
     }
 

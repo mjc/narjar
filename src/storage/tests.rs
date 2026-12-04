@@ -412,6 +412,212 @@ fn upload_raw_nar(storage: &Storage, raw: &[u8], policy: super::NarUploadPolicy)
     identity
 }
 
+#[test]
+fn request_expiration_before_nar_commit_leaves_no_published_payload() {
+    let (directory, storage) = flat_storage_fixture();
+    let raw = b"request body completes before its deadline expires";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let name = NarFileName::raw(identity.hash());
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+
+    let result = storage.publish_nar_with_staging_checked(
+        name,
+        Cursor::new(raw),
+        raw.len() as u64,
+        super::NarUploadPolicy::new(raw.len() as u64, 0),
+        reservation,
+        || {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request deadline expired",
+            ))
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        !directory
+            .path()
+            .join(format!("nar/{}.nar", identity.hash()))
+            .exists(),
+        "expired upload must not expose the final NAR"
+    );
+}
+
+#[test]
+fn request_cancellation_while_waiting_for_nar_publication_lock_prevents_visibility() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (_directory, storage) = flat_storage_fixture();
+    let storage = Arc::new(storage);
+    let raw = b"a request can expire while its NAR waits for the destination lock";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let name = NarFileName::raw(identity.hash());
+    let destination = PublishTarget::Nar(name).destination();
+    let publication_lock = storage.destination_lock(storage.destination_key(&destination));
+    let publication_guard = publication_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let callback_ran = Arc::new(AtomicBool::new(false));
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let publisher = {
+        let storage = Arc::clone(&storage);
+        let cancelled = Arc::clone(&cancelled);
+        let callback_ran = Arc::clone(&callback_ran);
+        std::thread::spawn(move || {
+            storage.publish_nar_with_staging_checked(
+                name,
+                Cursor::new(raw),
+                raw.len() as u64,
+                super::NarUploadPolicy::new(raw.len() as u64, 0),
+                reservation,
+                || {
+                    let was_cancelled = cancelled.load(Ordering::Acquire);
+                    if !callback_ran.swap(true, Ordering::AcqRel) {
+                        checked_tx.send(()).expect("signal the first request check");
+                    }
+                    if was_cancelled {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "request cancelled while waiting to publish",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        })
+    };
+    checked_rx
+        .recv()
+        .expect("wait for the pre-lock request check");
+    cancelled.store(true, Ordering::Release);
+    drop(publication_guard);
+
+    assert!(matches!(
+        publisher.join().expect("join the publisher"),
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted
+    ));
+    assert!(!storage.layout().nar_path(identity.hash()).exists());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn request_expiration_after_chunk_finalization_prevents_manifest_visibility() {
+    use std::cell::Cell;
+
+    let (directory, storage) = storage_fixture(StorageBackend::Chunked.try_into().unwrap());
+    let raw = b"the chunk manifest must remain hidden after the request expires";
+    let identity = NarIdentity::new(
+        NarHash::from_digest(Sha256::digest(raw).into()),
+        NarSize::new(raw.len() as u64),
+    );
+    let reservation = storage.reserve_staging(0, 0).unwrap();
+    let checks = Cell::new(0);
+    let result = storage.publish_nar_with_staging_checked(
+        NarFileName::raw(identity.hash()),
+        Cursor::new(raw),
+        raw.len() as u64,
+        super::NarUploadPolicy::new(raw.len() as u64, 0),
+        reservation,
+        || {
+            checks.set(checks.get() + 1);
+            match checks.get() {
+                1 => Ok(()),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired during chunk finalization",
+                )),
+            }
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        !directory
+            .path()
+            .join(super::MANIFEST_DIRECTORY)
+            .join(format!("{}.manifest", identity.hash()))
+            .exists(),
+        "a timed-out upload must not expose its chunk manifest"
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn request_expiration_before_identical_chunked_ingestion_receipt_prevents_visibility() {
+    use std::cell::Cell;
+
+    let (directory, storage) = storage_fixture(StorageBackend::Chunked.try_into().unwrap());
+    let raw = b"an existing chunk manifest must not gain a receipt after expiry";
+    let raw_hash = NarHash::from_digest(Sha256::digest(raw).into());
+    storage
+        .publish_nar(
+            NarFileName::raw(raw_hash),
+            Cursor::new(raw),
+            raw.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+        )
+        .expect("publish the canonical chunk manifest");
+
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let checks = Cell::new(0);
+    let result = storage.publish_nar_with_staging_checked(
+        NarFileName::new(encoded, encoding),
+        Cursor::new(&compressed),
+        compressed.len() as u64,
+        super::NarUploadPolicy::new(1024, 0),
+        reservation,
+        || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired before the identical upload receipt link",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert!(
+        directory
+            .path()
+            .join(super::MANIFEST_DIRECTORY)
+            .join(format!("{raw_hash}.manifest"))
+            .exists(),
+        "the preexisting canonical manifest remains available"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        0,
+        "the expired request must not publish a compressed identity receipt"
+    );
+}
+
 fn directory_entry_count(path: impl AsRef<Path>) -> usize {
     fs::read_dir(path).expect("read fixture directory").count()
 }
@@ -2116,6 +2322,118 @@ fn a_restart_after_raw_commit_retries_receipt_publication() {
             "the retry must publish exactly one durable receipt"
         );
     }
+}
+
+#[test]
+fn request_expiration_before_ingestion_receipt_publication_keeps_receipt_hidden() {
+    use std::cell::Cell;
+
+    let directory = TestDir::new();
+    let raw = b"canonical NAR is durable before its compressed receipt";
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let storage = initialize_storage(directory.path()).expect("initialize storage");
+    let raw_hash = NarHash::from_digest(Sha256::digest(raw).into());
+    storage
+        .publish_nar(
+            NarFileName::raw(raw_hash),
+            Cursor::new(raw),
+            raw.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+        )
+        .expect("publish the canonical NAR before the compressed upload");
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let complete = storage
+        .begin_upload(
+            NarFileName::new(encoded, encoding),
+            compressed.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+            reservation,
+        )
+        .expect("begin compressed upload")
+        .receive(Cursor::new(&compressed))
+        .expect("receive compressed upload");
+    let checks = Cell::new(0);
+    let result = complete.commit_checked(&mut || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 3 {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request expired before ingestion receipt publication",
+            ))
+        } else {
+            Ok(())
+        }
+    });
+
+    assert!(matches!(
+        result,
+        Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+    assert_eq!(
+        fs::read(storage.layout().nar_path(raw_hash)).unwrap(),
+        raw,
+        "the canonical NAR remains durable after request expiry"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        0,
+        "the expired request must not publish its ingestion receipt"
+    );
+}
+
+#[test]
+fn created_nar_publishes_its_ingestion_receipt_after_the_final_link() {
+    use std::cell::Cell;
+
+    let directory = TestDir::new();
+    let raw = b"finish the durable payload and its compressed receipt together";
+    let encoding = WireEncoding::Compressed(CompressionCodec::Zstd);
+    let compressed = compressed_bytes(encoding, raw);
+    let encoded = FileHash::from_digest(Sha256::digest(&compressed).into());
+    let storage = initialize_storage(directory.path()).expect("initialize storage");
+    let reservation = storage
+        .reserve_staging(compressed.len() as u64, 0)
+        .expect("reserve compressed upload");
+    let complete = storage
+        .begin_upload(
+            NarFileName::new(encoded, encoding),
+            compressed.len() as u64,
+            super::NarUploadPolicy::new(1024, 0),
+            reservation,
+        )
+        .expect("begin compressed upload")
+        .receive(Cursor::new(&compressed))
+        .expect("receive compressed upload");
+    let checks = Cell::new(0);
+    let outcome = complete
+        .commit_checked(&mut || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 1 {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "request expired after the canonical NAR was created",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+        .expect("finish the receipt paired with a newly published NAR");
+
+    assert_eq!(outcome, PublishOutcome::Created);
+    assert_eq!(
+        checks.get(),
+        1,
+        "the new payload needs one final-link check"
+    );
+    assert_eq!(
+        directory_entry_count(storage.layout().ingestion_receipt_dir()),
+        1,
+        "the new payload must keep its receipt"
+    );
 }
 
 #[test]
@@ -4564,6 +4882,57 @@ fn a_committed_narinfo_keeps_a_private_publication_record_for_seven_days() {
         ),
         "expired publication removes its nar name"
     );
+}
+
+#[test]
+fn concurrent_publication_records_create_private_indexes_and_serialize_updates() {
+    use std::{ffi::OsStr, sync::Barrier};
+
+    use super::{open_directory_at, publication_record};
+    use crate::cache::filesystem::validate_private_directory;
+
+    let (_directory, storage) = flat_storage_fixture();
+    let stores = (1..=8)
+        .map(|value| StoreHash::parse(&format!("{value:032x}")).unwrap())
+        .collect::<Vec<_>>();
+    let gate = Arc::new(Barrier::new(stores.len()));
+
+    std::thread::scope(|scope| {
+        let storage = &storage;
+        let writers = stores
+            .iter()
+            .copied()
+            .map(|store| {
+                let gate = Arc::clone(&gate);
+                scope.spawn(move || {
+                    gate.wait();
+                    storage.remember_publication(
+                        &store,
+                        &format!("/nix/store/{}-sample", store.as_str()),
+                        None,
+                        Some(NarFileName::raw(NarHash::parse(NAR_ID).unwrap())),
+                        SystemTime::now(),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        for writer in writers {
+            writer
+                .join()
+                .unwrap()
+                .expect("concurrent record publication");
+        }
+    });
+
+    let now = SystemTime::now();
+    for store in stores {
+        assert!(storage.publication_record(&store, now).unwrap().is_some());
+    }
+    let root = storage.root_directory().unwrap();
+    for name in [publication_record::DIRECTORY, publication_record::NAR_NAMES] {
+        let directory = open_directory_at(&root, OsStr::new(name)).unwrap();
+        validate_private_directory(&directory).unwrap();
+    }
 }
 
 #[test]

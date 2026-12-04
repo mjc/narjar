@@ -239,6 +239,7 @@ impl EdgeFailure {
                 | io::ErrorKind::ConnectionReset => Self::Transient,
                 _ => Self::Storage,
             },
+            StorageError::Aborted(_) => Self::Transient,
             StorageError::CollectionBusy
             | StorageError::CollectionChanged
             | StorageError::Locked
