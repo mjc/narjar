@@ -489,22 +489,50 @@ struct MdnsCatalog {
     backoff: Mutex<BTreeMap<String, Instant>>,
     self_names: SelfMdnsNames,
     public_origin: Option<String>,
-    listener_addresses: Vec<SocketAddr>,
+    listener: SocketAddr,
 }
 
 #[derive(Debug)]
 struct MdnsResolver {
     addresses: Vec<SocketAddr>,
+    listener: SocketAddr,
     #[cfg(test)]
     allow_loopback_for_test: bool,
 }
 
 impl MdnsResolver {
-    fn for_cache(cache: &MdnsCache) -> Self {
+    fn for_cache(cache: &MdnsCache, listener: SocketAddr) -> Self {
         Self {
             addresses: cache.cache.addresses.clone(),
+            listener,
             #[cfg(test)]
             allow_loopback_for_test: cache.allow_loopback_for_test,
+        }
+    }
+
+    fn permitted_addresses(
+        &self,
+        addresses: &ResolvedSocketAddrs,
+    ) -> Result<ResolvedSocketAddrs, UreqError> {
+        let listeners = listener_addresses(self.listener);
+        let mut permitted = self.empty();
+        for address in addresses.iter().copied().take(16) {
+            if matches_listener_address(address, &listeners) {
+                continue;
+            }
+            #[cfg(test)]
+            if self.allow_loopback_for_test {
+                permitted.push(address);
+                continue;
+            }
+            if is_permitted_probe_destination(address.ip()) {
+                permitted.push(address);
+            }
+        }
+        if permitted.is_empty() {
+            Err(UreqError::HostNotFound)
+        } else {
+            Ok(permitted)
         }
     }
 }
@@ -530,22 +558,7 @@ impl Resolver for MdnsResolver {
         } else {
             DefaultResolver::default().resolve(uri, config, timeout)?
         };
-        let mut permitted = self.empty();
-        for address in addresses.iter().copied().take(16) {
-            #[cfg(test)]
-            if self.allow_loopback_for_test {
-                permitted.push(address);
-                continue;
-            }
-            if is_permitted_probe_destination(address.ip()) {
-                permitted.push(address);
-            }
-        }
-        if permitted.is_empty() {
-            Err(UreqError::HostNotFound)
-        } else {
-            Ok(permitted)
-        }
+        self.permitted_addresses(&addresses)
     }
 }
 
@@ -577,6 +590,7 @@ async fn fetch_mdns_bytes(
     limit: usize,
     timeout: Duration,
     blocking_fetches: &Arc<Semaphore>,
+    listener: SocketAddr,
 ) -> Result<MdnsHttpResponse, String> {
     let blocking_permit = Arc::clone(blocking_fetches)
         .try_acquire_owned()
@@ -593,7 +607,7 @@ async fn fetch_mdns_bytes(
                 .timeout_connect(Some(timeout))
                 .build(),
             DefaultConnector::default(),
-            MdnsResolver::for_cache(&cache),
+            MdnsResolver::for_cache(&cache, listener),
         );
         let mut response = agent
             .get(url.as_str())
@@ -634,7 +648,7 @@ impl MdnsCatalog {
             backoff: Mutex::new(BTreeMap::new()),
             self_names,
             public_origin: public_origin.map(|origin| origin.to_ascii_lowercase()),
-            listener_addresses: listener_addresses(listener),
+            listener,
         }
     }
 
@@ -658,9 +672,13 @@ impl MdnsCatalog {
     fn candidates(&self, now: Instant) -> Vec<MdnsCache> {
         let self_names = locked(&self.self_names);
         let caches = locked(&self.caches);
+        if caches.is_empty() {
+            return Vec::new();
+        }
+        let listeners = listener_addresses(self.listener);
         caches
             .values()
-            .filter(|candidate| !self.is_self(candidate, &self_names))
+            .filter(|candidate| !self.is_self(candidate, &self_names, &listeners))
             .filter(|candidate| {
                 !locked(&self.backoff)
                     .get(&candidate.fullname.to_ascii_lowercase())
@@ -670,7 +688,12 @@ impl MdnsCatalog {
             .collect()
     }
 
-    fn is_self(&self, candidate: &MdnsCache, names: &BTreeSet<String>) -> bool {
+    fn is_self(
+        &self,
+        candidate: &MdnsCache,
+        names: &BTreeSet<String>,
+        listeners: &[SocketAddr],
+    ) -> bool {
         if names
             .iter()
             .any(|name| name.eq_ignore_ascii_case(&candidate.fullname))
@@ -684,12 +707,11 @@ impl MdnsCatalog {
         {
             return true;
         }
-        candidate.cache.addresses.iter().any(|address| {
-            self.listener_addresses.iter().any(|local| {
-                local.port() == address.port()
-                    && local.ip().to_canonical() == address.ip().to_canonical()
-            })
-        })
+        candidate
+            .cache
+            .addresses
+            .iter()
+            .any(|address| matches_listener_address(*address, listeners))
     }
 
     fn back_off(&self, fullname: &str, now: Instant) {
@@ -849,6 +871,12 @@ fn listener_addresses(listener: SocketAddr) -> Vec<SocketAddr> {
         );
     }
     addresses
+}
+
+fn matches_listener_address(address: SocketAddr, listeners: &[SocketAddr]) -> bool {
+    listeners.iter().any(|local| {
+        local.port() == address.port() && local.ip().to_canonical() == address.ip().to_canonical()
+    })
 }
 
 pub(crate) struct StoreMesh {
@@ -1806,6 +1834,7 @@ async fn substituter_narinfo(
                 narinfo_limit(),
                 state.stall,
                 &state.mdns_blocking_fetches,
+                state.mdns_catalog.listener,
             )
             .await
             {
@@ -2090,6 +2119,14 @@ async fn substituter_nar(
             Ok(())
         }
         NarProvider::Mdns(cache) => {
+            if state.mdns_catalog.is_self(
+                cache,
+                &locked(&state.mdns_catalog.self_names),
+                &listener_addresses(state.mdns_catalog.listener),
+            ) {
+                invalidate_route(&state.routes, path);
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            }
             let result = MdnsNarTransfer {
                 cache: cache.clone(),
                 url: route.upstream_url.clone(),
@@ -2303,13 +2340,14 @@ impl MdnsNarTransfer<'_> {
         let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
         let (body_tx, mut body_rx) = tokio::sync::mpsc::channel(2);
         let request_cache = cache.clone();
+        let listener = catalog.listener;
         let mut header_tx = Some(header_tx);
         let worker = tokio::task::spawn_blocking(move || {
             let _blocking_permit = blocking_permit;
             let _decoder_permit = decoder_permit;
             let _fetch_permit = fetch_permit;
             let result = (|| {
-                let agent = mdns_agent(&request_cache, timeout);
+                let agent = mdns_agent(&request_cache, listener, timeout);
                 let response = agent
                     .get(&url)
                     .header("Accept-Encoding", "identity")
@@ -2495,8 +2533,8 @@ impl Write for ChannelWriter {
     }
 }
 
-fn mdns_agent(cache: &MdnsCache, timeout: Duration) -> Agent {
-    crate::http_client::idle_agent_with_resolver(timeout, MdnsResolver::for_cache(cache))
+fn mdns_agent(cache: &MdnsCache, listener: SocketAddr, timeout: Duration) -> Agent {
+    crate::http_client::idle_agent_with_resolver(timeout, MdnsResolver::for_cache(cache, listener))
 }
 
 async fn ensure_usable(state: &MeshState, host: &MeshHost) -> Result<(), String> {
@@ -3133,6 +3171,26 @@ mod tests {
         let (headers, served) = split_http_response(&response);
         assert!(headers.starts_with(b"HTTP/1.1 200"));
         assert_eq!(served, body);
+    }
+
+    #[test]
+    fn mdns_resolver_filters_listener_addresses_from_dns_results() {
+        let resolver = MdnsResolver {
+            addresses: vec!["192.0.2.10:8080".parse().unwrap()],
+            listener: "192.0.2.20:8080".parse().unwrap(),
+            allow_loopback_for_test: false,
+        };
+        let mut resolved = resolver.empty();
+        resolved.push("[::ffff:192.0.2.20]:8080".parse().unwrap());
+        assert!(matches!(
+            resolver.permitted_addresses(&resolved),
+            Err(UreqError::HostNotFound)
+        ));
+
+        let peer = "192.0.2.20:8081".parse().unwrap();
+        resolved.push(peer);
+        let addresses = resolver.permitted_addresses(&resolved).unwrap();
+        assert!(addresses.iter().copied().eq([peer]));
     }
 
     #[test]
