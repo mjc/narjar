@@ -581,11 +581,12 @@ impl TryFrom<ServeArgs> for ServeConfig {
 fn store_mesh_settings(
     args: &ServeArgs,
 ) -> Result<Option<crate::store_mesh::MeshSettings>, String> {
-    crate::store_mesh::settings_from_cli(
+    crate::store_mesh::settings_from_cli_with_limits(
         &args.store_mesh_host,
         args.store_mesh_listen.as_deref(),
         args.peer_substituter_mdns,
         std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        args.max_nar_bytes.get(),
     )
 }
 

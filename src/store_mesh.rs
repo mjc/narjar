@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{Semaphore, watch},
 };
 
 use crate::{
@@ -43,6 +43,11 @@ const NAR_CHUNK: usize = 16 * 1024;
 const SUBSTITUTER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 35\n";
 const MESH_LISTENER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
 const NAR_TAIL_BYTES: usize = 64 * 1024;
+const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
+const MAX_PEER_FETCHES: usize = 16;
+const MAX_NAR_ROUTES: usize = 4096;
+const NAR_ROUTE_TTL: Duration = Duration::from_secs(600);
+const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const OUTSIDE_TAILSCALE: &str = "mesh address is outside the tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
@@ -70,6 +75,7 @@ pub(crate) struct MeshSettings {
     pub(crate) mdns_enabled: bool,
     pub(crate) stall_timeout: Duration,
     pub(crate) substituter: SocketAddr,
+    pub(crate) max_nar_bytes: u64,
 }
 
 impl MeshHost {
@@ -99,6 +105,22 @@ pub(crate) fn settings_from_cli(
     mdns_enabled: bool,
     stall_timeout: Duration,
 ) -> Result<Option<MeshSettings>, String> {
+    settings_from_cli_with_limits(
+        hosts,
+        listen,
+        mdns_enabled,
+        stall_timeout,
+        DEFAULT_MAX_NAR_BYTES,
+    )
+}
+
+pub(crate) fn settings_from_cli_with_limits(
+    hosts: &[String],
+    listen: Option<&str>,
+    mdns_enabled: bool,
+    stall_timeout: Duration,
+    max_nar_bytes: u64,
+) -> Result<Option<MeshSettings>, String> {
     if hosts.is_empty() && listen.is_none() && !mdns_enabled {
         return Ok(None);
     }
@@ -121,6 +143,7 @@ pub(crate) fn settings_from_cli(
         mdns_enabled,
         stall_timeout,
         substituter: substituter_socket(),
+        max_nar_bytes,
     }))
 }
 
@@ -289,10 +312,13 @@ struct MeshState {
     own: Vec<u8>,
     allow: Mutex<NameAllow>,
     usable: Mutex<BTreeSet<String>>,
-    routes: Mutex<BTreeMap<String, MeshNarRoute>>,
+    routes: Mutex<MeshRoutes>,
     next_route: AtomicU64,
+    substituter_connections: Arc<Semaphore>,
+    peer_fetches: Arc<Semaphore>,
     fetch: FetchMode,
     stall: Duration,
+    max_nar_bytes: u64,
     index: Option<Arc<ShareIndex>>,
 }
 
@@ -301,6 +327,56 @@ struct MeshNarRoute {
     host: MeshHost,
     upstream_path: String,
     identity: NarIdentity,
+}
+
+struct MeshRouteEntry {
+    route: MeshNarRoute,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MeshRoutes {
+    entries: BTreeMap<String, MeshRouteEntry>,
+    next_use: u64,
+}
+
+impl MeshRoutes {
+    fn insert(&mut self, path: String, route: MeshNarRoute, now: Instant) {
+        self.expire(now);
+        if self.entries.len() >= MAX_NAR_ROUTES && !self.entries.contains_key(&path) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        let last_used = self.next_use;
+        self.next_use = self.next_use.wrapping_add(1);
+        self.entries.insert(
+            path,
+            MeshRouteEntry {
+                route,
+                expires_at: now + NAR_ROUTE_TTL,
+                last_used,
+            },
+        );
+    }
+
+    fn get(&mut self, path: &str, now: Instant) -> Option<MeshNarRoute> {
+        self.expire(now);
+        let entry = self.entries.get_mut(path)?;
+        entry.last_used = self.next_use;
+        self.next_use = self.next_use.wrapping_add(1);
+        Some(entry.route.clone())
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| entry.expires_at > now);
+    }
 }
 
 pub(crate) struct StoreMesh {
@@ -366,10 +442,13 @@ impl StoreMesh {
             own: own_hostname(),
             allow: Mutex::new(allow),
             usable: Mutex::new(BTreeSet::new()),
-            routes: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(MeshRoutes::default()),
             next_route: AtomicU64::new(0),
+            substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
+            peer_fetches: Arc::new(Semaphore::new(MAX_PEER_FETCHES)),
             fetch,
             stall: settings.stall_timeout,
+            max_nar_bytes: settings.max_nar_bytes,
             index: share,
         });
         if let Some(substituter) = substituter {
@@ -902,8 +981,15 @@ async fn serve_substituter(
                     drop(stream);
                     continue;
                 }
+                let Ok(connection_permit) = Arc::clone(&state.substituter_connections)
+                    .try_acquire_owned()
+                else {
+                    drop(stream);
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _connection_permit = connection_permit;
                     let _ = stream.set_nodelay(true);
                     if let Err(error) = handle_substituter(stream, &state).await {
                         eprintln!("narjar: store mesh substituter failed: {error}");
@@ -1007,49 +1093,65 @@ async fn substituter_narinfo(
     include_body: bool,
 ) -> Result<(), String> {
     let hash = narinfo_hash(path).expect("caller validated narinfo path");
-    for host in fetch_targets(&state.hosts, &state.own) {
-        if ensure_usable(state, host).await.is_err() {
-            continue;
-        }
-        match fetch_bytes(state, host, path, narinfo_limit()).await {
-            Ok(Some(body)) => {
-                let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body) else {
-                    continue;
-                };
-                let Some(upstream_path) = nar_request_path(&body) else {
-                    continue;
-                };
-                let identity = claims.identity();
-                let route_id = format!(
-                    "narjar-{:016x}.nar",
-                    state.next_route.fetch_add(1, Ordering::Relaxed)
-                );
-                let local_path = format!("/nar/{route_id}");
-                let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
-                    continue;
-                };
-                locked(&state.routes).insert(
-                    local_path,
-                    MeshNarRoute {
-                        host: (*host).clone(),
-                        upstream_path,
-                        identity,
-                    },
-                );
-                return write_fixed_with_body(
-                    stream,
-                    200,
-                    "OK",
-                    "text/x-nix-narinfo",
-                    &normalized,
-                    include_body,
-                )
-                .await;
+    let Ok(fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    };
+    let lookup = tokio::time::timeout(state.stall, async {
+        for host in fetch_targets(&state.hosts, &state.own) {
+            if ensure_usable(state, host).await.is_err() {
+                continue;
             }
-            Ok(None) | Err(_) => {}
+            match fetch_bytes(state, host, path, narinfo_limit()).await {
+                Ok(Some(body)) => {
+                    let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
+                    else {
+                        continue;
+                    };
+                    let Some(upstream_path) = nar_request_path(&body) else {
+                        continue;
+                    };
+                    let identity = claims.identity();
+                    if identity.size().get() > state.max_nar_bytes {
+                        continue;
+                    }
+                    let route_id = format!(
+                        "narjar-{:016x}.nar",
+                        state.next_route.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let local_path = format!("/nar/{route_id}");
+                    let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
+                        continue;
+                    };
+                    locked(&state.routes).insert(
+                        local_path,
+                        MeshNarRoute {
+                            host: (*host).clone(),
+                            upstream_path,
+                            identity,
+                        },
+                        Instant::now(),
+                    );
+                    return write_fixed_with_body(
+                        stream,
+                        200,
+                        "OK",
+                        "text/x-nix-narinfo",
+                        &normalized,
+                        include_body,
+                    )
+                    .await;
+                }
+                Ok(None) | Err(_) => {}
+            }
         }
+        write_fixed(stream, 404, "Not Found", "text/plain", b"").await
+    })
+    .await;
+    drop(fetch_permit);
+    match lookup {
+        Ok(result) => result,
+        Err(_) => write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
     }
-    write_fixed(stream, 404, "Not Found", "text/plain", b"").await
 }
 
 async fn substituter_nar(
@@ -1058,11 +1160,17 @@ async fn substituter_nar(
     path: &str,
     include_body: bool,
 ) -> Result<(), String> {
-    let Some(route) = locked(&state.routes).get(path).cloned() else {
+    let Some(route) = locked(&state.routes).get(path, Instant::now()) else {
         return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
     };
     if !include_body {
         return write_nar_headers(stream, route.identity.size().get()).await;
+    }
+    let Ok(_fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    };
+    if route.identity.size().get() > state.max_nar_bytes {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
     }
     #[cfg(test)]
     if let FetchMode::Script(script) = &state.fetch {
@@ -1218,6 +1326,12 @@ async fn read_limited(
     limit: usize,
     stall: Duration,
 ) -> Result<Vec<u8>, String> {
+    if got
+        .content_length
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("mesh response is too large".to_owned());
+    }
     let mut out = Vec::new();
     loop {
         let next = tokio::time::timeout(stall, got.body.data())
@@ -1234,6 +1348,12 @@ async fn read_limited(
         got.flow
             .release_capacity(chunk.len())
             .map_err(|error| error.to_string())?;
+    }
+    if got
+        .content_length
+        .is_some_and(|length| length != out.len() as u64)
+    {
+        return Err("mesh response length does not match content-length".to_owned());
     }
     Ok(out)
 }
@@ -1496,6 +1616,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn nar_routes_expire_and_lru_evict_within_the_configured_bound() {
+        let now = Instant::now();
+        let route = || MeshNarRoute {
+            host: host("peer=100.64.0.2"),
+            upstream_path: "/nar/peer.nar".to_owned(),
+            identity: NarIdentity::new(NarHash::from_digest([7; 32]), 1.into()),
+        };
+        let mut routes = MeshRoutes::default();
+        routes.insert("/nar/first".to_owned(), route(), now);
+        assert!(
+            routes
+                .get("/nar/first", now + NAR_ROUTE_TTL - Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(routes.get("/nar/first", now + NAR_ROUTE_TTL).is_none());
+
+        for index in 0..MAX_NAR_ROUTES {
+            routes.insert(format!("/nar/{index}"), route(), now);
+        }
+        assert!(routes.get("/nar/0", now).is_some());
+        routes.insert("/nar/new".to_owned(), route(), now);
+        assert_eq!(routes.entries.len(), MAX_NAR_ROUTES);
+        assert!(routes.get("/nar/0", now).is_some());
+        assert!(routes.get("/nar/1", now).is_none());
     }
 
     #[test]
