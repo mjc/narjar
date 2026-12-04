@@ -1244,7 +1244,7 @@ async fn resolve_name(
         }),
     )
     .await
-    .map_err(|_| MeshFetchError::Peer(format!("mesh resolve stalled for {label}")))?
+    .map_err(|_| MeshFetchError::Deadline)?
     .map_err(|_| MeshFetchError::Peer(format!("mesh resolve failed for {label}")))?
     .map_err(MeshFetchError::Peer)
 }
@@ -1263,6 +1263,7 @@ async fn resolve_host(
 #[derive(Debug)]
 enum MeshFetchError {
     LocalCapacity,
+    Deadline,
     Peer(String),
 }
 
@@ -1270,6 +1271,7 @@ impl std::fmt::Display for MeshFetchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LocalCapacity => formatter.write_str("blocking peer I/O capacity is full"),
+            Self::Deadline => formatter.write_str("mesh peer attempt deadline expired"),
             Self::Peer(message) => formatter.write_str(message),
         }
     }
@@ -1290,23 +1292,17 @@ async fn connect_host(
 ) -> Result<TcpStream, MeshFetchError> {
     let resolve_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     if resolve_timeout.is_zero() {
-        return Err(MeshFetchError::Peer(format!(
-            "mesh connect deadline expired for {}",
-            host.name()
-        )));
+        return Err(MeshFetchError::Deadline);
     }
     let addrs = resolve_host(host, resolve_timeout, blocking_peer_io).await?;
     let dial_deadline = deadline.into_std();
     if dial_deadline <= std::time::Instant::now() {
-        return Err(MeshFetchError::Peer(format!(
-            "mesh resolve stalled for {}",
-            host.name()
-        )));
+        return Err(MeshFetchError::Deadline);
     }
     let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let name = host.name().to_owned();
     let dial_name = name.clone();
-    let std_stream = tokio::task::spawn_blocking(move || {
+    let dial_result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         dial_resolved(&addrs, |addr| {
             let dial_timeout = dial_deadline.saturating_duration_since(std::time::Instant::now());
@@ -1318,8 +1314,14 @@ async fn connect_host(
         })
     })
     .await
-    .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))?
-    .map_err(MeshFetchError::Peer)?;
+    .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))?;
+    let std_stream = dial_result.map_err(|message| {
+        if dial_deadline <= std::time::Instant::now() {
+            MeshFetchError::Deadline
+        } else {
+            MeshFetchError::Peer(message)
+        }
+    })?;
     std_stream
         .set_nonblocking(true)
         .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
@@ -1510,6 +1512,20 @@ fn attempt_share_expired(
     total_deadline: tokio::time::Instant,
 ) -> bool {
     attempt_deadline < total_deadline
+}
+
+fn should_back_off_mesh_attempt(
+    error: &MeshFetchError,
+    attempt_deadline: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+) -> bool {
+    match error {
+        MeshFetchError::LocalCapacity => false,
+        MeshFetchError::Deadline if attempt_share_expired(attempt_deadline, total_deadline) => {
+            false
+        }
+        MeshFetchError::Deadline | MeshFetchError::Peer(_) => true,
+    }
 }
 
 async fn acquire_decoder_permit(
@@ -2045,10 +2061,11 @@ async fn lookup_peer_narinfo(
                 return Some(normalized);
             }
             Ok(Ok(None)) => {}
-            Ok(Err(MeshFetchError::LocalCapacity)) => {}
-            Ok(Err(MeshFetchError::Peer(_))) => {
-                mesh_failed = true;
-                back_off_mesh_peer(state, host, Instant::now());
+            Ok(Err(error)) => {
+                if should_back_off_mesh_attempt(&error, attempt_deadline, deadline) {
+                    mesh_failed = true;
+                    back_off_mesh_peer(state, host, Instant::now());
+                }
             }
             Err(_) if attempt_share_expired(attempt_deadline, deadline) => {}
             Err(_) => {
@@ -2218,10 +2235,17 @@ async fn lookup_peer_narinfo(
         if expected_identity.is_some_and(|expected| expected != identity) {
             continue;
         }
-        if identity.size().get() == 0 || identity.size().get() > state.max_nar_bytes {
+        if identity.size().get() == 0 {
             state.metrics.peer_substituter_lookup(
                 source,
                 crate::cache::metrics::PeerSubstituterOutcome::Failure,
+            );
+            continue;
+        }
+        if identity.size().get() > state.max_nar_bytes {
+            state.metrics.peer_substituter_lookup(
+                source,
+                crate::cache::metrics::PeerSubstituterOutcome::Miss,
             );
             continue;
         }
@@ -2952,9 +2976,7 @@ async fn fetch_bytes(
                     opened.status
                 )));
             }
-            let body = read_limited(&mut opened, limit, deadline)
-                .await
-                .map_err(MeshFetchError::Peer)?;
+            let body = read_limited(&mut opened, limit, deadline).await?;
             Ok(Some(body))
         }
         #[cfg(test)]
@@ -2982,43 +3004,41 @@ async fn http2_open(
     deadline: tokio::time::Instant,
 ) -> Result<H2Response, MeshFetchError> {
     let stream = connect_host(host, deadline, &state.blocking_peer_io).await?;
-    http2_exchange(stream, path, deadline)
-        .await
-        .map_err(MeshFetchError::Peer)
+    http2_exchange(stream, path, deadline).await
 }
 
 async fn http2_exchange(
     stream: TcpStream,
     path: &str,
     deadline: tokio::time::Instant,
-) -> Result<H2Response, String> {
+) -> Result<H2Response, MeshFetchError> {
     let (client, connection) = tokio::time::timeout_at(deadline, h2::client::handshake(stream))
         .await
-        .map_err(|_| "mesh handshake stalled".to_owned())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| MeshFetchError::Deadline)?
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
     let mut client = tokio::time::timeout_at(deadline, client.ready())
         .await
-        .map_err(|_| "mesh request stalled".to_owned())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| MeshFetchError::Deadline)?
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let request = http::Request::builder()
         .method(http::Method::GET)
         .version(http::Version::HTTP_2)
-        .uri(mesh_uri(path)?)
+        .uri(mesh_uri(path).map_err(MeshFetchError::Peer)?)
         .body(())
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let (response, _send) = client
         .send_request(request, true)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let response = tokio::time::timeout_at(deadline, response)
         .await
-        .map_err(|_| "mesh response stalled".to_owned())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| MeshFetchError::Deadline)?
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let (parts, mut body) = response.into_parts();
     let flow = body.flow_control().clone();
-    let content_length = parse_content_length(&parts.headers)?;
+    let content_length = parse_content_length(&parts.headers).map_err(MeshFetchError::Peer)?;
     Ok(H2Response {
         status: parts.status.as_u16(),
         content_length,
@@ -3040,35 +3060,41 @@ async fn read_limited(
     got: &mut H2Response,
     limit: usize,
     deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, MeshFetchError> {
     if got
         .content_length
         .is_some_and(|length| length > limit as u64)
     {
-        return Err("mesh response is too large".to_owned());
+        return Err(MeshFetchError::Peer(
+            "mesh response is too large".to_owned(),
+        ));
     }
     let mut out = Vec::new();
     loop {
         let next = tokio::time::timeout_at(deadline, got.body.data())
             .await
-            .map_err(|_| "mesh body stalled".to_owned())?;
+            .map_err(|_| MeshFetchError::Deadline)?;
         let Some(chunk) = next else {
             break;
         };
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(|error| MeshFetchError::Peer(error.to_string()))?;
         if out.len().saturating_add(chunk.len()) > limit {
-            return Err("mesh response is too large".to_owned());
+            return Err(MeshFetchError::Peer(
+                "mesh response is too large".to_owned(),
+            ));
         }
         out.extend_from_slice(&chunk);
         got.flow
             .release_capacity(chunk.len())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     }
     if got
         .content_length
         .is_some_and(|length| length != out.len() as u64)
     {
-        return Err("mesh response length does not match content-length".to_owned());
+        return Err(MeshFetchError::Peer(
+            "mesh response length does not match content-length".to_owned(),
+        ));
     }
     Ok(out)
 }
@@ -3933,6 +3959,33 @@ mod tests {
                 >= MIN_PEER_ATTEMPT_WINDOW - Duration::from_millis(10)
         );
         assert!(first_mesh_share < crowded_deadline);
+    }
+
+    #[test]
+    fn mesh_attempt_share_expiry_does_not_back_off_the_peer() {
+        let now = tokio::time::Instant::now();
+        let total_deadline = now + Duration::from_secs(2);
+        let attempt_deadline = peer_attempt_deadline(total_deadline, 2);
+        assert!(!should_back_off_mesh_attempt(
+            &MeshFetchError::Deadline,
+            attempt_deadline,
+            total_deadline,
+        ));
+        assert!(should_back_off_mesh_attempt(
+            &MeshFetchError::Deadline,
+            total_deadline,
+            total_deadline,
+        ));
+        assert!(!should_back_off_mesh_attempt(
+            &MeshFetchError::LocalCapacity,
+            attempt_deadline,
+            total_deadline,
+        ));
+        assert!(should_back_off_mesh_attempt(
+            &MeshFetchError::Peer("connection refused".to_owned()),
+            attempt_deadline,
+            total_deadline,
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
