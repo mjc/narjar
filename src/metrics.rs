@@ -2396,6 +2396,7 @@ pub(crate) enum PeerSubstituterSource {
     Local,
     Mesh,
     Mdns,
+    Peerix,
 }
 
 impl PeerSubstituterSource {
@@ -2404,6 +2405,7 @@ impl PeerSubstituterSource {
             Self::Local => "local",
             Self::Mesh => "mesh",
             Self::Mdns => "mdns",
+            Self::Peerix => "peerix",
         }
     }
 }

@@ -1094,11 +1094,14 @@ fn start_store_mesh(
     crate::store_mesh::StoreMesh::start_with_mdns_identity(
         &settings,
         share,
-        listener,
-        config.hosting.public_origin(),
-        self_names,
-        local_storage,
-        metrics,
+        crate::store_mesh::StoreMeshServices {
+            listener,
+            public_origin: config.hosting.public_origin(),
+            self_names,
+            local_storage,
+            metrics,
+            peer_providers: Vec::new(),
+        },
     )
     .map(Some)
     .map_err(Error::runtime)

@@ -10,9 +10,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    future::poll_fn,
+    future::{Future, poll_fn},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
+    pin::Pin,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -26,7 +27,7 @@ use bytes::Bytes;
 use mdns_sd::{DaemonEvent, DaemonStatus, ServiceDaemon};
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
 };
@@ -350,6 +351,7 @@ struct MeshState {
     mdns_blocking_fetches: Arc<Semaphore>,
     mdns_decoders: Arc<Semaphore>,
     mdns_catalog: Arc<MdnsCatalog>,
+    peer_providers: Vec<Arc<dyn PeerProvider>>,
     fetch: FetchMode,
     stall: Duration,
     max_nar_bytes: u64,
@@ -372,7 +374,39 @@ struct MeshNarRoute {
 enum NarProvider {
     Mesh(MeshHost),
     Mdns(MdnsCache),
+    External(Arc<dyn PeerNarFetcher>),
     Local,
+}
+
+pub(crate) type PeerProviderFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// A provider that can find a raw NAR for a store hash.
+///
+/// Implementations own discovery and transport details. The substituter still
+/// validates the returned narinfo and verifies the raw NAR before releasing
+/// its withheld tail to Nix.
+pub(crate) trait PeerProvider: Send + Sync {
+    fn source(&self) -> crate::cache::metrics::PeerSubstituterSource;
+
+    fn lookup<'a>(&'a self, hash: &'a StoreHash)
+    -> PeerProviderFuture<'a, Option<PeerProviderHit>>;
+}
+
+/// A peer response that the substituter can validate and route to later.
+pub(crate) struct PeerProviderHit {
+    pub(crate) narinfo: Vec<u8>,
+    pub(crate) fetcher: Arc<dyn PeerNarFetcher>,
+}
+
+/// Streams raw NAR bytes into the substituter's bounded verification path.
+pub(crate) trait PeerNarFetcher: Send + Sync {
+    fn fetch<'a>(
+        &'a self,
+        identity: NarIdentity,
+        output: &'a mut (dyn AsyncWrite + Unpin + Send),
+        timeout: Duration,
+    ) -> PeerProviderFuture<'a, ()>;
 }
 
 struct MeshRouteEntry {
@@ -831,6 +865,15 @@ struct MdnsIdentity {
     self_names: SelfMdnsNames,
 }
 
+pub(crate) struct StoreMeshServices {
+    pub(crate) listener: SocketAddr,
+    pub(crate) public_origin: Option<String>,
+    pub(crate) self_names: SelfMdnsNames,
+    pub(crate) local_storage: Option<Arc<Storage>>,
+    pub(crate) metrics: Arc<crate::cache::metrics::Metrics>,
+    pub(crate) peer_providers: Vec<Arc<dyn PeerProvider>>,
+}
+
 impl MdnsIdentity {
     #[cfg_attr(not(test), allow(dead_code))]
     fn test_default(settings: &MeshSettings) -> Self {
@@ -855,29 +898,27 @@ impl StoreMesh {
             MdnsIdentity::test_default(settings),
             None,
             Arc::new(crate::cache::metrics::Metrics::default()),
+            Vec::new(),
         )
     }
 
     pub(crate) fn start_with_mdns_identity(
         settings: &MeshSettings,
         share: Option<Arc<ShareIndex>>,
-        listener: SocketAddr,
-        public_origin: Option<String>,
-        self_names: SelfMdnsNames,
-        local_storage: Option<Arc<Storage>>,
-        metrics: Arc<crate::cache::metrics::Metrics>,
+        services: StoreMeshServices,
     ) -> Result<Self, String> {
         Self::spawn(
             settings,
             share,
             FetchMode::Http,
             MdnsIdentity {
-                listener,
-                public_origin,
-                self_names,
+                listener: services.listener,
+                public_origin: services.public_origin,
+                self_names: services.self_names,
             },
-            local_storage,
-            metrics,
+            services.local_storage,
+            services.metrics,
+            services.peer_providers,
         )
     }
 
@@ -893,6 +934,7 @@ impl StoreMesh {
             MdnsIdentity::test_default(&settings),
             None,
             Arc::new(crate::cache::metrics::Metrics::default()),
+            Vec::new(),
         )
     }
 
@@ -911,6 +953,7 @@ impl StoreMesh {
         mdns_identity: MdnsIdentity,
         local_storage: Option<Arc<Storage>>,
         metrics: Arc<crate::cache::metrics::Metrics>,
+        peer_providers: Vec<Arc<dyn PeerProvider>>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -957,6 +1000,7 @@ impl StoreMesh {
             mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog,
+            peer_providers,
             fetch,
             stall: settings.stall_timeout,
             max_nar_bytes: settings.max_nar_bytes,
@@ -1857,6 +1901,77 @@ async fn substituter_narinfo(
                 },
             );
         }
+        for provider in &state.peer_providers {
+            let source = provider.source();
+            let hit = match provider.lookup(&hash).await {
+                Ok(Some(hit)) => hit,
+                Ok(None) => {
+                    state.metrics.peer_substituter_lookup(
+                        source,
+                        crate::cache::metrics::PeerSubstituterOutcome::Miss,
+                    );
+                    continue;
+                }
+                Err(_) => {
+                    state.metrics.peer_substituter_lookup(
+                        source,
+                        crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                    );
+                    continue;
+                }
+            };
+            let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &hit.narinfo)
+            else {
+                state.metrics.peer_substituter_lookup(
+                    source,
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                );
+                continue;
+            };
+            let identity = claims.identity();
+            if identity.size().get() > state.max_nar_bytes {
+                state.metrics.peer_substituter_lookup(
+                    source,
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                );
+                continue;
+            }
+            let route_id = format!(
+                "narjar-{:016x}.nar",
+                state.next_route.fetch_add(1, Ordering::Relaxed)
+            );
+            let local_path = format!("/nar/{route_id}");
+            let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
+                state.metrics.peer_substituter_lookup(
+                    source,
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                );
+                continue;
+            };
+            locked(&state.routes).insert(
+                local_path,
+                MeshNarRoute {
+                    provider: NarProvider::External(hit.fetcher),
+                    upstream_url: String::new(),
+                    identity,
+                    representation: NarRepresentation::Raw(identity),
+                },
+                Instant::now(),
+            );
+            state.metrics.peer_substituter_lookup(
+                source,
+                crate::cache::metrics::PeerSubstituterOutcome::Hit,
+            );
+            return write_fixed_with_body(
+                stream,
+                200,
+                "OK",
+                "text/x-nix-narinfo",
+                &normalized,
+                include_body,
+            )
+            .await;
+        }
         write_fixed(stream, 404, "Not Found", "text/plain", b"").await
     })
     .await;
@@ -1999,8 +2114,82 @@ async fn substituter_nar(
             }
             result
         }
+        NarProvider::External(fetcher) => {
+            let result = write_verified_provider_nar(
+                Arc::clone(fetcher),
+                route.identity,
+                state.stall,
+                stream,
+            )
+            .await;
+            if result.is_err() {
+                invalidate_route(&state.routes, path);
+            }
+            result
+        }
         NarProvider::Local => unreachable!("local route returned before peer dispatch"),
     }
+}
+
+async fn write_verified_provider_nar(
+    fetcher: Arc<dyn PeerNarFetcher>,
+    identity: NarIdentity,
+    timeout: Duration,
+    stream: &mut TcpStream,
+) -> Result<(), String> {
+    write_nar_headers(stream, identity.size().get()).await?;
+    let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 2);
+    let mut transfer =
+        tokio::spawn(async move { fetcher.fetch(identity, &mut sender, timeout).await });
+    let abort = transfer.abort_handle();
+    let result = async {
+        let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES + NAR_CHUNK);
+        let mut received = 0u64;
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0; NAR_CHUNK];
+        loop {
+            let count = tokio::time::timeout(timeout, receiver.read(&mut chunk))
+                .await
+                .map_err(|_| "peer NAR transfer stalled".to_owned())?
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&chunk[..count]);
+            let send_length = append_unverified_nar_chunk(
+                &mut withheld,
+                &mut received,
+                &chunk[..count],
+                identity.size().get(),
+            )?;
+            if send_length > 0 {
+                tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
+                    .await
+                    .map_err(|_| "loopback NAR write stalled".to_owned())?
+                    .map_err(|error| error.to_string())?;
+                withheld.drain(..send_length);
+            }
+        }
+        tokio::time::timeout(timeout, &mut transfer)
+            .await
+            .map_err(|_| "peer NAR verification stalled".to_owned())?
+            .map_err(|error| format!("peer NAR task failed: {error}"))??;
+        if received != identity.size().get()
+            || NarHash::from_digest(hasher.finalize().into()) != identity.hash()
+        {
+            return Err("peer NAR does not match its advertised identity".to_owned());
+        }
+        tokio::time::timeout(timeout, stream.write_all(&withheld))
+            .await
+            .map_err(|_| "loopback NAR write stalled".to_owned())?
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        abort.abort();
+    }
+    result
 }
 
 async fn write_verified_local_nar(
@@ -2665,6 +2854,47 @@ mod tests {
     use super::*;
     use crate::{cache::storage::StoreHash, peer_share::ShareIndex};
 
+    struct TestPeerFetcher(Vec<u8>);
+
+    impl PeerNarFetcher for TestPeerFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _identity: NarIdentity,
+            output: &'a mut (dyn AsyncWrite + Unpin + Send),
+            _timeout: Duration,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                output
+                    .write_all(&self.0)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+    }
+
+    struct TestPeerProvider {
+        narinfo: Vec<u8>,
+        fetcher: Arc<dyn PeerNarFetcher>,
+    }
+
+    impl PeerProvider for TestPeerProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async move {
+                Ok(Some(PeerProviderHit {
+                    narinfo: self.narinfo.clone(),
+                    fetcher: Arc::clone(&self.fetcher),
+                }))
+            })
+        }
+    }
+
     fn host(spec: &str) -> MeshHost {
         parse_host(spec).expect("host")
     }
@@ -2759,6 +2989,150 @@ mod tests {
         );
         assert_eq!(received, NAR_TAIL_BYTES as u64);
         assert_eq!(withheld.len(), NAR_TAIL_BYTES);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_transfer_verifies_raw_bytes_before_releasing_withheld_tail() {
+        let expected = b"verified provider bytes";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(expected).into()),
+            (expected.len() as u64).into(),
+        );
+        let (mut client, mut server) = loopback_stream_pair().await;
+        write_verified_provider_nar(
+            Arc::new(TestPeerFetcher(expected.to_vec())),
+            identity,
+            Duration::from_secs(1),
+            &mut server,
+        )
+        .await
+        .expect("verified provider transfer");
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read response");
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body, expected);
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        let error = write_verified_provider_nar(
+            Arc::new(TestPeerFetcher(b"corrupt provider bytes".to_vec())),
+            identity,
+            Duration::from_secs(1),
+            &mut server,
+        )
+        .await
+        .expect_err("wrong hash must be rejected");
+        assert!(error.contains("advertised identity"));
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read short response");
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert!(
+            std::str::from_utf8(headers)
+                .unwrap()
+                .contains(&format!("content-length: {}", expected.len()))
+        );
+        assert!(body.len() < expected.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn registered_peer_provider_serves_a_validated_narinfo_and_nar() {
+        use crate::cache::narinfo::NarInfoMetadata;
+
+        let body = b"raw peer provider NAR";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            (body.len() as u64).into(),
+        );
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").expect("store hash");
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("narinfo metadata")
+        .serialize(NarRepresentation::Raw(identity))
+        .expect("narinfo body");
+        let provider = Arc::new(TestPeerProvider {
+            narinfo,
+            fetcher: Arc::new(TestPeerFetcher(body.to_vec())),
+        });
+        let state = MeshState {
+            hosts: Vec::new(),
+            own: own_hostname(),
+            allow: Mutex::new(NameAllow {
+                by_host: BTreeMap::new(),
+                refreshed: Instant::now(),
+                retry_soon: false,
+            }),
+            usable: Mutex::new(BTreeSet::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(MeshRoutes::default()),
+            next_route: AtomicU64::new(0),
+            substituter_connections: Arc::new(Semaphore::new(2)),
+            peer_fetches: Arc::new(Semaphore::new(2)),
+            mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+            mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
+            mdns_catalog: Arc::new(MdnsCatalog::new(
+                Arc::new(Mutex::new(BTreeSet::new())),
+                None,
+                "127.0.0.1:9740".parse().unwrap(),
+            )),
+            peer_providers: vec![provider],
+            fetch: FetchMode::Http,
+            stall: Duration::from_secs(1),
+            max_nar_bytes: 1024 * 1024,
+            max_encoded_nar_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 1024 * 1024,
+            local_storage: None,
+            metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+            index: None,
+        };
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_narinfo(
+            &mut server,
+            &state,
+            &format!("/{}.narinfo", store.as_str()),
+            true,
+        )
+        .await
+        .expect("serve provider narinfo");
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read narinfo");
+        let (headers, normalized) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        let route = std::str::from_utf8(normalized)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: nar/"))
+            .expect("opaque NAR route");
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &state, &format!("/nar/{route}"), true)
+            .await
+            .expect("serve provider NAR");
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("read NAR");
+        let (headers, served) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(served, body);
     }
 
     #[test]
@@ -2971,6 +3345,7 @@ mod tests {
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
             )),
+            peer_providers: Vec::new(),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
             max_nar_bytes: 1024 * 1024,
@@ -3178,6 +3553,7 @@ mod tests {
             mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: catalog,
+            peer_providers: Vec::new(),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
             max_nar_bytes: 1024 * 1024,
@@ -3296,6 +3672,7 @@ mod tests {
                 mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
                 mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
                 mdns_catalog: Arc::clone(&catalog),
+                peer_providers: Vec::new(),
                 fetch: FetchMode::Http,
                 stall: Duration::from_secs(2),
                 max_nar_bytes: 1024 * 1024,
