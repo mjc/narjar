@@ -192,6 +192,18 @@ impl NarInfoClaims {
         Self::from_external_document(route, &document)
     }
 
+    pub(crate) fn parse_external_transport(
+        route: &StoreHash,
+        bytes: &[u8],
+    ) -> Result<(Self, NarRepresentation, String), NarInfoError> {
+        let text = parse_narinfo_text(bytes.to_vec())?;
+        let document = NarInfoDocument::parse_external(&text)?;
+        document.validate_external_transport()?;
+        let claims = Self::from_external_document(route, &document)?;
+        let transport = document.external_transport(claims.identity())?;
+        Ok((claims, transport.payload, transport.download_url))
+    }
+
     pub(crate) fn parse_external_publication(
         route: &StoreHash,
         bytes: Vec<u8>,

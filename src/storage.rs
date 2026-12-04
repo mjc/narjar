@@ -104,6 +104,31 @@ pub use operations::{RecoveredStorage, StorageReadiness};
 pub use population::PopulationCounts;
 pub use reconcile::{CleanupOutcome, ReconcileClass, ReconcileEntry};
 
+pub(crate) fn receive_peer_nar<R: std::io::Read, W: std::io::Write>(
+    source: R,
+    destination: &mut W,
+    representation: crate::cache::object::NarRepresentation,
+    max_nar_bytes: u64,
+    max_decoder_memory_bytes: u64,
+) -> std::io::Result<crate::cache::object::NarIdentity> {
+    let received = compression::receive_uploaded_nar(
+        source,
+        representation.file_name(),
+        representation.encoded_size().get(),
+        max_nar_bytes,
+        publication::DecoderMemoryLimit::new(max_decoder_memory_bytes),
+        destination,
+    )?;
+    let identity = received.identity();
+    if identity != representation.identity() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "peer NAR differs from its narinfo identity",
+        ));
+    }
+    Ok(identity)
+}
+
 pub const NAR_DIRECTORY: &str = "nar";
 pub const TEMPORARY_DIRECTORY: &str = ".tmp";
 pub const VALIDATION_DIRECTORY: &str = ".narjar-validation";

@@ -48,6 +48,10 @@ enum StoredNarSource<'storage> {
 
 pub(crate) enum NarReadBody<'storage> {
     File(File),
+    ProtectedFile {
+        file: File,
+        _activity: ActivityLease<'storage>,
+    },
     Chunked {
         reader: Box<ChunkedNarReader<'storage>>,
         _activity: ActivityLease<'storage>,
@@ -58,6 +62,7 @@ impl Read for NarReadBody<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::File(file) => file.read(buffer),
+            Self::ProtectedFile { file, .. } => file.read(buffer),
             Self::Chunked { reader, .. } => reader.read(buffer),
         }
     }

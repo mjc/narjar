@@ -1,4 +1,4 @@
-mod advertisement;
+pub(crate) mod advertisement;
 mod browse;
 mod configuration;
 pub(crate) mod hosting;

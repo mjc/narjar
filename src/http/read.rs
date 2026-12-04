@@ -770,6 +770,11 @@ fn respond_nar_bytes(
                 nar_range_response(response_range, content_length, visibility, io::empty());
             send_file_response(guard, request, response, file, range.start, range_length)
         }
+        NarReadBody::ProtectedFile { file, _activity } => {
+            let response =
+                nar_range_response(response_range, content_length, visibility, io::empty());
+            send_file_response(guard, request, response, file, range.start, range_length)
+        }
         NarReadBody::Chunked { reader, _activity } => {
             let response = nar_range_response(response_range, content_length, visibility, reader);
             send_response(guard, request, response)

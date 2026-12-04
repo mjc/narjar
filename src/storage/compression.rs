@@ -300,7 +300,7 @@ impl ReceivedNar {
     }
 }
 
-pub(super) fn receive_uploaded_nar<W: Write>(
+pub(crate) fn receive_uploaded_nar<W: Write>(
     source: impl Read,
     name: NarFileName,
     length: u64,

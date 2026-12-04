@@ -268,6 +268,10 @@ pub(crate) struct OpenedNar<'storage> {
 }
 
 impl OpenedNar<'_> {
+    pub(crate) const fn identity(&self) -> NarIdentity {
+        self.identity
+    }
+
     pub(crate) fn record_served_access(&self, storage: &Storage, name: NarFileName) {
         storage
             .access
@@ -1022,14 +1026,33 @@ impl Storage {
                     },
                 }))
             }
-            (PayloadStorage::Flat | PayloadStorage::Chunked(_), None)
-            | (PayloadStorage::Flat, Some(_)) => self.open_nar(name)?.map_or(Ok(None), |file| {
-                let identity = self.validated_delivery_identity(name, &file)?;
-                Ok(Some(OpenedNar {
-                    identity,
-                    body: NarReadBody::File(file),
-                }))
-            }),
+            (PayloadStorage::Flat, Some(hash)) => {
+                let Some(activity) = self
+                    .collection
+                    .reader(ProtectedObject::CanonicalNar(hash))?
+                else {
+                    return Ok(None);
+                };
+                self.open_nar(name)?.map_or(Ok(None), |file| {
+                    let identity = self.validated_delivery_identity(name, &file)?;
+                    Ok(Some(OpenedNar {
+                        identity,
+                        body: NarReadBody::ProtectedFile {
+                            file,
+                            _activity: activity,
+                        },
+                    }))
+                })
+            }
+            (PayloadStorage::Flat | PayloadStorage::Chunked(_), None) => {
+                self.open_nar(name)?.map_or(Ok(None), |file| {
+                    let identity = self.validated_delivery_identity(name, &file)?;
+                    Ok(Some(OpenedNar {
+                        identity,
+                        body: NarReadBody::File(file),
+                    }))
+                })
+            }
         }
     }
 
@@ -1069,6 +1092,36 @@ impl Storage {
         let directory = self.root_directory()?;
         let name = format!("{}.narinfo", store.as_str());
         open_optional_at(&directory, OsStr::new(&name))
+    }
+
+    pub(crate) fn read_peer_narinfo(
+        &self,
+        store: &StoreHash,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let publication = self.narinfo_publication_lock(store);
+        let _publication = match publication.try_read() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(io::Error::other("narinfo publication lock poisoned").into());
+            }
+        };
+        let Some(activity) = self
+            .collection
+            .reader(ProtectedObject::Publication(*store))?
+        else {
+            return Ok(None);
+        };
+        let Some(file) = self.open_narinfo(store)? else {
+            return Ok(None);
+        };
+        let bytes = crate::cache::records::read_bounded_bytes(
+            file,
+            crate::cache::narinfo::MAX_NARINFO_BYTES,
+        )
+        .map_err(io::Error::from)?;
+        drop(activity.advertise(*store)?);
+        Ok(Some(bytes))
     }
 
     pub(crate) fn read_advertised_narinfo(

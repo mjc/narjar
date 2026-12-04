@@ -11,29 +11,45 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::poll_fn,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
+use mdns_sd::{DaemonEvent, DaemonStatus, ServiceDaemon};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
 };
+use ureq::{
+    Agent, Error as UreqError,
+    config::Config,
+    unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
+};
 
 use crate::{
     cache::{
         narinfo::{MAX_NARINFO_BYTES, NarInfoClaims},
-        object::{NarHash, NarIdentity},
-        storage::StoreHash,
+        object::{NarFileName, NarHash, NarIdentity, NarRepresentation},
+        storage::{Storage, StoreHash},
     },
+    discovery::{
+        advertisement::{AdvertisedCache, Catalog, SERVICE_TYPES, is_permitted_probe_destination},
+        hosting::SelfMdnsNames,
+    },
+    http_url::HttpUrl,
     peer_share::ShareIndex,
 };
 
@@ -47,7 +63,9 @@ const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
 const MAX_PEER_FETCHES: usize = 16;
 const MAX_NAR_ROUTES: usize = 4096;
 const NAR_ROUTE_TTL: Duration = Duration::from_secs(600);
+#[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
+const MAX_MDNS_CACHES: usize = 64;
 const OUTSIDE_TAILSCALE: &str = "mesh address is outside the tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
@@ -76,6 +94,8 @@ pub(crate) struct MeshSettings {
     pub(crate) stall_timeout: Duration,
     pub(crate) substituter: SocketAddr,
     pub(crate) max_nar_bytes: u64,
+    pub(crate) max_encoded_nar_bytes: u64,
+    pub(crate) max_decoder_memory_bytes: u64,
 }
 
 impl MeshHost {
@@ -99,27 +119,32 @@ impl MeshHost {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn settings_from_cli(
     hosts: &[String],
     listen: Option<&str>,
     mdns_enabled: bool,
     stall_timeout: Duration,
 ) -> Result<Option<MeshSettings>, String> {
-    settings_from_cli_with_limits(
+    settings_from_cli_with_resource_limits(
         hosts,
         listen,
         mdns_enabled,
         stall_timeout,
         DEFAULT_MAX_NAR_BYTES,
+        DEFAULT_MAX_NAR_BYTES,
+        128 * 1024 * 1024,
     )
 }
 
-pub(crate) fn settings_from_cli_with_limits(
+pub(crate) fn settings_from_cli_with_resource_limits(
     hosts: &[String],
     listen: Option<&str>,
     mdns_enabled: bool,
     stall_timeout: Duration,
     max_nar_bytes: u64,
+    max_encoded_nar_bytes: u64,
+    max_decoder_memory_bytes: u64,
 ) -> Result<Option<MeshSettings>, String> {
     if hosts.is_empty() && listen.is_none() && !mdns_enabled {
         return Ok(None);
@@ -144,6 +169,8 @@ pub(crate) fn settings_from_cli_with_limits(
         stall_timeout,
         substituter: substituter_socket(),
         max_nar_bytes,
+        max_encoded_nar_bytes,
+        max_decoder_memory_bytes,
     }))
 }
 
@@ -312,21 +339,35 @@ struct MeshState {
     own: Vec<u8>,
     allow: Mutex<NameAllow>,
     usable: Mutex<BTreeSet<String>>,
+    peer_backoff: Mutex<BTreeMap<String, Instant>>,
     routes: Mutex<MeshRoutes>,
     next_route: AtomicU64,
     substituter_connections: Arc<Semaphore>,
     peer_fetches: Arc<Semaphore>,
+    mdns_catalog: Arc<MdnsCatalog>,
     fetch: FetchMode,
     stall: Duration,
     max_nar_bytes: u64,
+    max_encoded_nar_bytes: u64,
+    max_decoder_memory_bytes: u64,
+    local_storage: Option<Arc<Storage>>,
+    metrics: Arc<crate::cache::metrics::Metrics>,
     index: Option<Arc<ShareIndex>>,
 }
 
 #[derive(Clone)]
 struct MeshNarRoute {
-    host: MeshHost,
-    upstream_path: String,
+    provider: NarProvider,
+    upstream_url: String,
     identity: NarIdentity,
+    representation: NarRepresentation,
+}
+
+#[derive(Clone)]
+enum NarProvider {
+    Mesh(MeshHost),
+    Mdns(MdnsCache),
+    Local,
 }
 
 struct MeshRouteEntry {
@@ -344,15 +385,15 @@ struct MeshRoutes {
 impl MeshRoutes {
     fn insert(&mut self, path: String, route: MeshNarRoute, now: Instant) {
         self.expire(now);
-        if self.entries.len() >= MAX_NAR_ROUTES && !self.entries.contains_key(&path) {
-            if let Some(oldest) = self
+        if self.entries.len() >= MAX_NAR_ROUTES
+            && !self.entries.contains_key(&path)
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(path, _)| path.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
         }
         let last_used = self.next_use;
         self.next_use = self.next_use.wrapping_add(1);
@@ -377,6 +418,348 @@ impl MeshRoutes {
     fn expire(&mut self, now: Instant) {
         self.entries.retain(|_, entry| entry.expires_at > now);
     }
+
+    fn remove(&mut self, path: &str) {
+        self.entries.remove(path);
+    }
+}
+
+#[derive(Clone)]
+struct MdnsCache {
+    fullname: String,
+    cache: AdvertisedCache,
+    updated_at: Instant,
+}
+
+struct MdnsCatalog {
+    caches: Mutex<BTreeMap<String, MdnsCache>>,
+    backoff: Mutex<BTreeMap<String, Instant>>,
+    self_names: SelfMdnsNames,
+    public_origin: Option<String>,
+    listener_addresses: Vec<SocketAddr>,
+}
+
+#[derive(Debug)]
+struct MdnsResolver {
+    addresses: Vec<SocketAddr>,
+}
+
+impl Resolver for MdnsResolver {
+    fn resolve(
+        &self,
+        _uri: &ureq::http::Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, UreqError> {
+        let mut resolved = self.empty();
+        for address in self.addresses.iter().copied().take(16) {
+            if cfg!(test) || is_permitted_probe_destination(address.ip()) {
+                resolved.push(address);
+            }
+        }
+        if resolved.is_empty() {
+            Err(UreqError::HostNotFound)
+        } else {
+            Ok(resolved)
+        }
+    }
+}
+
+struct MdnsHttpResponse {
+    status: u16,
+    content_length: Option<u64>,
+    body: Vec<u8>,
+}
+
+fn parse_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, String> {
+    let mut parsed = None;
+    for value in headers.get_all(http::header::CONTENT_LENGTH).iter() {
+        let current = value
+            .to_str()
+            .map_err(|error| format!("invalid content-length: {error}"))?
+            .parse::<u64>()
+            .map_err(|error| format!("invalid content-length: {error}"))?;
+        if parsed.is_some_and(|previous| previous != current) {
+            return Err("conflicting content-length headers".to_owned());
+        }
+        parsed = Some(current);
+    }
+    Ok(parsed)
+}
+
+async fn fetch_mdns_bytes(
+    cache: MdnsCache,
+    url: HttpUrl,
+    limit: usize,
+    timeout: Duration,
+) -> Result<MdnsHttpResponse, String> {
+    tokio::task::spawn_blocking(move || {
+        let agent = Agent::with_parts(
+            Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .http_status_as_error(false)
+                .timeout_global(Some(timeout))
+                .timeout_resolve(Some(timeout))
+                .timeout_connect(Some(timeout))
+                .build(),
+            DefaultConnector::default(),
+            MdnsResolver {
+                addresses: cache.cache.addresses,
+            },
+        );
+        let mut response = agent
+            .get(url.as_str())
+            .header("Accept-Encoding", "identity")
+            .call()
+            .map_err(|error| error.to_string())?;
+        let content_length = parse_content_length(response.headers())?;
+        let content_encoding = response
+            .headers()
+            .get("content-encoding")
+            .and_then(|value| value.to_str().ok());
+        if content_encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+            || content_length.is_some_and(|length| length > limit as u64)
+        {
+            return Err("mDNS cache response has unsupported encoding or size".to_owned());
+        }
+        let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(limit as u64)
+            .read_to_vec()
+            .map_err(|error| error.to_string())?;
+        Ok(MdnsHttpResponse {
+            status,
+            content_length,
+            body,
+        })
+    })
+    .await
+    .map_err(|error| format!("mDNS cache request task failed: {error}"))?
+}
+
+impl MdnsCatalog {
+    fn new(self_names: SelfMdnsNames, public_origin: Option<String>, listener: SocketAddr) -> Self {
+        Self {
+            caches: Mutex::new(BTreeMap::new()),
+            backoff: Mutex::new(BTreeMap::new()),
+            self_names,
+            public_origin: public_origin.map(|origin| origin.to_ascii_lowercase()),
+            listener_addresses: listener_addresses(listener),
+        }
+    }
+
+    fn replace(&self, catalog: &Catalog) {
+        let now = Instant::now();
+        let mut caches = locked(&self.caches);
+        let mut next = BTreeMap::new();
+        for (fullname, cache) in catalog.instances().take(MAX_MDNS_CACHES) {
+            next.insert(
+                fullname.to_ascii_lowercase(),
+                MdnsCache {
+                    fullname: fullname.to_owned(),
+                    cache: cache.clone(),
+                    updated_at: now,
+                },
+            );
+        }
+        *caches = next;
+    }
+
+    fn candidates(&self, now: Instant) -> Vec<MdnsCache> {
+        let self_names = locked(&self.self_names);
+        let mut caches = locked(&self.caches);
+        caches.retain(|_, cache| now.duration_since(cache.updated_at) < NAR_ROUTE_TTL);
+        caches
+            .values()
+            .filter(|candidate| !self.is_self(candidate, &self_names))
+            .filter(|candidate| {
+                !locked(&self.backoff)
+                    .get(&candidate.fullname.to_ascii_lowercase())
+                    .is_some_and(|until| *until > now)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn is_self(&self, candidate: &MdnsCache, names: &BTreeSet<String>) -> bool {
+        if names.contains(&candidate.fullname.to_ascii_lowercase()) {
+            return true;
+        }
+        if self
+            .public_origin
+            .as_deref()
+            .is_some_and(|origin| candidate.cache.origin.as_str().eq_ignore_ascii_case(origin))
+        {
+            return true;
+        }
+        candidate.cache.addresses.iter().any(|address| {
+            self.listener_addresses.iter().any(|local| {
+                local.port() == address.port()
+                    && local.ip().to_canonical() == address.ip().to_canonical()
+            })
+        })
+    }
+
+    fn back_off(&self, fullname: &str, now: Instant) {
+        let mut backoff = locked(&self.backoff);
+        backoff.retain(|_, until| *until > now);
+        if backoff.len() >= MAX_MDNS_CACHES
+            && !backoff.contains_key(&fullname.to_ascii_lowercase())
+            && let Some(oldest) = backoff
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(name, _)| name.clone())
+        {
+            backoff.remove(&oldest);
+        }
+        backoff.insert(fullname.to_ascii_lowercase(), now + Duration::from_secs(60));
+    }
+}
+
+fn invalidate_mdns_route(
+    catalog: &MdnsCatalog,
+    routes: &Mutex<MeshRoutes>,
+    fullname: &str,
+    route_path: &str,
+    now: Instant,
+) {
+    catalog.back_off(fullname, now);
+    locked(routes).remove(route_path);
+}
+
+struct MdnsBrowser {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl MdnsBrowser {
+    fn start(catalog: Arc<MdnsCatalog>) -> Result<Self, String> {
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
+        let (started, ready) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("narjar-peer-mdns".to_owned())
+            .spawn(move || run_mdns_browser(catalog, worker_stop, started))
+            .map_err(|error| format!("cannot start peer mDNS browser: {error}"))?;
+        match ready.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(Self {
+                stopping,
+                worker: Some(worker),
+            }),
+            Ok(Err(error)) => {
+                let _ = worker.join();
+                Err(error)
+            }
+            Err(_) => {
+                stopping.store(true, Ordering::Release);
+                let _ = worker.join();
+                Err("peer mDNS browser did not start within three seconds".to_owned())
+            }
+        }
+    }
+}
+
+impl Drop for MdnsBrowser {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("narjar: peer mDNS browser panicked");
+        }
+    }
+}
+
+fn run_mdns_browser(
+    shared: Arc<MdnsCatalog>,
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    started: mpsc::SyncSender<Result<(), String>>,
+) {
+    let daemon = match ServiceDaemon::new() {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            let _ = started.send(Err(format!("cannot start peer mDNS daemon: {error}")));
+            return;
+        }
+    };
+    let events = match daemon.monitor() {
+        Ok(events) => events,
+        Err(error) => {
+            let _ = started.send(Err(format!("cannot monitor peer mDNS daemon: {error}")));
+            let _ = shutdown_mdns(&daemon);
+            return;
+        }
+    };
+    let receivers = match SERVICE_TYPES
+        .map(|kind| daemon.browse(kind))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(receivers) => receivers,
+        Err(error) => {
+            let _ = started.send(Err(format!("cannot browse peer mDNS services: {error}")));
+            let _ = shutdown_mdns(&daemon);
+            return;
+        }
+    };
+    let _ = started.send(Ok(()));
+    let mut catalog = Catalog::new(MAX_MDNS_CACHES);
+    let mut receiver = 0usize;
+    while !stopping.load(Ordering::Acquire) {
+        for event in events.try_iter().take(100) {
+            if let DaemonEvent::Error(error) = event {
+                eprintln!("narjar: peer mDNS browser error: {error}");
+            }
+        }
+        let source = &receivers[receiver % receivers.len()];
+        receiver = receiver.wrapping_add(1);
+        match source.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => {
+                catalog.record(event);
+                shared.replace(&catalog);
+            }
+            Err(mdns_sd::RecvTimeoutError::Timeout) => {}
+            Err(mdns_sd::RecvTimeoutError::Disconnected) => {
+                eprintln!("narjar: peer mDNS event stream closed");
+                break;
+            }
+        }
+    }
+    SERVICE_TYPES.iter().for_each(|kind| {
+        let _ = daemon.stop_browse(kind);
+    });
+    if let Err(error) = shutdown_mdns(&daemon) {
+        eprintln!("narjar: cannot stop peer mDNS browser: {error}");
+    }
+}
+
+fn shutdown_mdns(daemon: &ServiceDaemon) -> Result<(), String> {
+    match daemon
+        .shutdown()
+        .map_err(|error| error.to_string())?
+        .recv_timeout(Duration::from_millis(500))
+        .map_err(|error| error.to_string())?
+    {
+        DaemonStatus::Shutdown => Ok(()),
+        _ => Err("peer mDNS daemon did not shut down".to_owned()),
+    }
+}
+
+fn listener_addresses(listener: SocketAddr) -> Vec<SocketAddr> {
+    let mut addresses = vec![listener];
+    if listener.ip().is_unspecified()
+        && let Ok(interfaces) = if_addrs::get_if_addrs()
+    {
+        addresses.extend(
+            interfaces
+                .into_iter()
+                .map(|interface| SocketAddr::new(interface.ip(), listener.port())),
+        );
+    }
+    addresses
 }
 
 pub(crate) struct StoreMesh {
@@ -384,14 +767,63 @@ pub(crate) struct StoreMesh {
     shutdown: Option<watch::Sender<bool>>,
     substituter_addr: Option<SocketAddr>,
     listen_addr: Option<SocketAddr>,
+    _mdns_browser: Option<MdnsBrowser>,
+}
+
+struct MdnsIdentity {
+    listener: SocketAddr,
+    public_origin: Option<String>,
+    self_names: SelfMdnsNames,
+}
+
+impl MdnsIdentity {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn test_default(settings: &MeshSettings) -> Self {
+        Self {
+            listener: settings.substituter,
+            public_origin: None,
+            self_names: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
 }
 
 impl StoreMesh {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn start(
         settings: &MeshSettings,
         share: Option<Arc<ShareIndex>>,
     ) -> Result<Self, String> {
-        Self::spawn(settings, share, FetchMode::Http)
+        Self::spawn(
+            settings,
+            share,
+            FetchMode::Http,
+            MdnsIdentity::test_default(settings),
+            None,
+            Arc::new(crate::cache::metrics::Metrics::default()),
+        )
+    }
+
+    pub(crate) fn start_with_mdns_identity(
+        settings: &MeshSettings,
+        share: Option<Arc<ShareIndex>>,
+        listener: SocketAddr,
+        public_origin: Option<String>,
+        self_names: SelfMdnsNames,
+        local_storage: Option<Arc<Storage>>,
+        metrics: Arc<crate::cache::metrics::Metrics>,
+    ) -> Result<Self, String> {
+        Self::spawn(
+            settings,
+            share,
+            FetchMode::Http,
+            MdnsIdentity {
+                listener,
+                public_origin,
+                self_names,
+            },
+            local_storage,
+            metrics,
+        )
     }
 
     #[cfg(test)]
@@ -399,7 +831,14 @@ impl StoreMesh {
         settings: MeshSettings,
         script: HostScript,
     ) -> Result<Self, String> {
-        Self::spawn(&settings, None, FetchMode::Script(script))
+        Self::spawn(
+            &settings,
+            None,
+            FetchMode::Script(script),
+            MdnsIdentity::test_default(&settings),
+            None,
+            Arc::new(crate::cache::metrics::Metrics::default()),
+        )
     }
 
     pub(crate) fn substituter_addr(&self) -> Option<SocketAddr> {
@@ -414,6 +853,9 @@ impl StoreMesh {
         settings: &MeshSettings,
         share: Option<Arc<ShareIndex>>,
         fetch: FetchMode,
+        mdns_identity: MdnsIdentity,
+        local_storage: Option<Arc<Storage>>,
+        metrics: Arc<crate::cache::metrics::Metrics>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -423,6 +865,16 @@ impl StoreMesh {
             .build()
             .map_err(|error| format!("cannot start store mesh runtime: {error}"))?;
         let (substituter, listen, allow) = runtime.block_on(bind_listeners(settings))?;
+        let mdns_catalog = Arc::new(MdnsCatalog::new(
+            mdns_identity.self_names,
+            mdns_identity.public_origin,
+            mdns_identity.listener,
+        ));
+        let mdns_browser = if settings.mdns_enabled && matches!(&fetch, FetchMode::Http) {
+            Some(MdnsBrowser::start(Arc::clone(&mdns_catalog))?)
+        } else {
+            None
+        };
         let substituter_addr = substituter
             .as_ref()
             .map(|substituter| {
@@ -442,13 +894,19 @@ impl StoreMesh {
             own: own_hostname(),
             allow: Mutex::new(allow),
             usable: Mutex::new(BTreeSet::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
             peer_fetches: Arc::new(Semaphore::new(MAX_PEER_FETCHES)),
+            mdns_catalog,
             fetch,
             stall: settings.stall_timeout,
             max_nar_bytes: settings.max_nar_bytes,
+            max_encoded_nar_bytes: settings.max_encoded_nar_bytes,
+            max_decoder_memory_bytes: settings.max_decoder_memory_bytes,
+            local_storage,
+            metrics,
             index: share,
         });
         if let Some(substituter) = substituter {
@@ -466,6 +924,7 @@ impl StoreMesh {
             shutdown: Some(shutdown),
             substituter_addr,
             listen_addr,
+            _mdns_browser: mdns_browser,
         };
         if let Some(addr) = mesh.substituter_addr() {
             eprintln!("{}", substituter_line(addr));
@@ -1093,43 +1552,37 @@ async fn substituter_narinfo(
     include_body: bool,
 ) -> Result<(), String> {
     let hash = narinfo_hash(path).expect("caller validated narinfo path");
-    let Ok(fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
-        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
-    };
-    let lookup = tokio::time::timeout(state.stall, async {
-        for host in fetch_targets(&state.hosts, &state.own) {
-            if ensure_usable(state, host).await.is_err() {
-                continue;
-            }
-            match fetch_bytes(state, host, path, narinfo_limit()).await {
-                Ok(Some(body)) => {
-                    let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
-                    else {
-                        continue;
-                    };
-                    let Some(upstream_path) = nar_request_path(&body) else {
-                        continue;
-                    };
-                    let identity = claims.identity();
-                    if identity.size().get() > state.max_nar_bytes {
-                        continue;
-                    }
-                    let route_id = format!(
-                        "narjar-{:016x}.nar",
-                        state.next_route.fetch_add(1, Ordering::Relaxed)
-                    );
-                    let local_path = format!("/nar/{route_id}");
-                    let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
-                        continue;
-                    };
+    if let Some(storage) = &state.local_storage
+        && let Ok(Some(body)) = storage.read_peer_narinfo(&hash)
+        && let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
+    {
+        let identity = claims.identity();
+        if identity.size().get() <= state.max_nar_bytes {
+            let available = storage
+                .open_nar_range(NarFileName::raw(identity.hash()), 0..identity.size().get())
+                .ok()
+                .flatten()
+                .is_some_and(|opened| opened.identity() == identity);
+            if available {
+                let route_id = format!(
+                    "narjar-{:016x}.nar",
+                    state.next_route.fetch_add(1, Ordering::Relaxed)
+                );
+                let local_path = format!("/nar/{route_id}");
+                if let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) {
                     locked(&state.routes).insert(
                         local_path,
                         MeshNarRoute {
-                            host: (*host).clone(),
-                            upstream_path,
+                            provider: NarProvider::Local,
+                            upstream_url: String::new(),
                             identity,
+                            representation: NarRepresentation::Raw(identity),
                         },
                         Instant::now(),
+                    );
+                    state.metrics.peer_substituter_lookup(
+                        crate::cache::metrics::PeerSubstituterSource::Local,
+                        crate::cache::metrics::PeerSubstituterOutcome::Hit,
                     );
                     return write_fixed_with_body(
                         stream,
@@ -1141,8 +1594,200 @@ async fn substituter_narinfo(
                     )
                     .await;
                 }
-                Ok(None) | Err(_) => {}
             }
+        }
+    }
+    if state.local_storage.is_some() {
+        state.metrics.peer_substituter_lookup(
+            crate::cache::metrics::PeerSubstituterSource::Local,
+            crate::cache::metrics::PeerSubstituterOutcome::Miss,
+        );
+    }
+    let Ok(fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    };
+    let mut mesh_failed = false;
+    let mut mdns_failed = false;
+    let mdns_candidates = state.mdns_catalog.candidates(Instant::now());
+    let lookup = tokio::time::timeout(state.stall, async {
+        for host in fetch_targets(&state.hosts, &state.own) {
+            if mesh_peer_is_backed_off(state, host, Instant::now()) {
+                mesh_failed = true;
+                continue;
+            }
+            if ensure_usable(state, host).await.is_err() {
+                mesh_failed = true;
+                back_off_mesh_peer(state, host, Instant::now());
+                continue;
+            }
+            match fetch_bytes(state, host, path, narinfo_limit()).await {
+                Ok(Some(body)) => {
+                    let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
+                    else {
+                        mesh_failed = true;
+                        back_off_mesh_peer(state, host, Instant::now());
+                        continue;
+                    };
+                    let Some(upstream_path) = nar_request_path(&body) else {
+                        mesh_failed = true;
+                        back_off_mesh_peer(state, host, Instant::now());
+                        continue;
+                    };
+                    let identity = claims.identity();
+                    if identity.size().get() > state.max_nar_bytes {
+                        mesh_failed = true;
+                        back_off_mesh_peer(state, host, Instant::now());
+                        continue;
+                    }
+                    let route_id = format!(
+                        "narjar-{:016x}.nar",
+                        state.next_route.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let local_path = format!("/nar/{route_id}");
+                    let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
+                        mesh_failed = true;
+                        back_off_mesh_peer(state, host, Instant::now());
+                        continue;
+                    };
+                    clear_mesh_peer_backoff(state, host);
+                    locked(&state.routes).insert(
+                        local_path,
+                        MeshNarRoute {
+                            provider: NarProvider::Mesh((*host).clone()),
+                            upstream_url: upstream_path,
+                            identity,
+                            representation: NarRepresentation::Raw(identity),
+                        },
+                        Instant::now(),
+                    );
+                    state.metrics.peer_substituter_lookup(
+                        crate::cache::metrics::PeerSubstituterSource::Mesh,
+                        crate::cache::metrics::PeerSubstituterOutcome::Hit,
+                    );
+                    return write_fixed_with_body(
+                        stream,
+                        200,
+                        "OK",
+                        "text/x-nix-narinfo",
+                        &normalized,
+                        include_body,
+                    )
+                    .await;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    mesh_failed = true;
+                    back_off_mesh_peer(state, host, Instant::now());
+                }
+            }
+        }
+        if !state.hosts.is_empty() {
+            state.metrics.peer_substituter_lookup(
+                crate::cache::metrics::PeerSubstituterSource::Mesh,
+                if mesh_failed {
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure
+                } else {
+                    crate::cache::metrics::PeerSubstituterOutcome::Miss
+                },
+            );
+        }
+        for cache in &mdns_candidates {
+            let name = format!("{}.narinfo", hash.as_str());
+            let info_url = cache.cache.origin.url().endpoint(&[&name]);
+            let response =
+                match fetch_mdns_bytes(cache.clone(), info_url, narinfo_limit(), state.stall).await
+                {
+                    Ok(response) => response,
+                    Err(_) => {
+                        mdns_failed = true;
+                        state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                        continue;
+                    }
+                };
+            if matches!(response.status, 401 | 403) {
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                mdns_failed = true;
+                continue;
+            }
+            if response.status != 200
+                || response
+                    .content_length
+                    .is_some_and(|length| length != response.body.len() as u64)
+            {
+                mdns_failed |= response.status != 404;
+                if response.status != 404 {
+                    state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                }
+                continue;
+            }
+            let Ok((claims, representation, download_url)) =
+                NarInfoClaims::parse_external_transport(&hash, &response.body)
+            else {
+                mdns_failed = true;
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                continue;
+            };
+            let identity = claims.identity();
+            if identity.size().get() > state.max_nar_bytes
+                || representation.encoded_size().get() > state.max_encoded_nar_bytes
+            {
+                mdns_failed = true;
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                continue;
+            }
+            let Ok(upstream_url) = cache
+                .cache
+                .origin
+                .url()
+                .resolve_trusted_cache_resource(&download_url)
+            else {
+                mdns_failed = true;
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                continue;
+            };
+            let route_id = format!(
+                "narjar-{:016x}.nar",
+                state.next_route.fetch_add(1, Ordering::Relaxed)
+            );
+            let local_path = format!("/nar/{route_id}");
+            let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
+                mdns_failed = true;
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                continue;
+            };
+            locked(&state.routes).insert(
+                local_path,
+                MeshNarRoute {
+                    provider: NarProvider::Mdns(cache.clone()),
+                    upstream_url: upstream_url.as_str().to_owned(),
+                    identity,
+                    representation,
+                },
+                Instant::now(),
+            );
+            state.metrics.peer_substituter_lookup(
+                crate::cache::metrics::PeerSubstituterSource::Mdns,
+                crate::cache::metrics::PeerSubstituterOutcome::Hit,
+            );
+            return write_fixed_with_body(
+                stream,
+                200,
+                "OK",
+                "text/x-nix-narinfo",
+                &normalized,
+                include_body,
+            )
+            .await;
+        }
+        if !mdns_candidates.is_empty() {
+            state.metrics.peer_substituter_lookup(
+                crate::cache::metrics::PeerSubstituterSource::Mdns,
+                if mdns_failed {
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure
+                } else {
+                    crate::cache::metrics::PeerSubstituterOutcome::Miss
+                },
+            );
         }
         write_fixed(stream, 404, "Not Found", "text/plain", b"").await
     })
@@ -1150,7 +1795,21 @@ async fn substituter_narinfo(
     drop(fetch_permit);
     match lookup {
         Ok(result) => result,
-        Err(_) => write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
+        Err(_) => {
+            if !state.hosts.is_empty() {
+                state.metrics.peer_substituter_lookup(
+                    crate::cache::metrics::PeerSubstituterSource::Mesh,
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                );
+            }
+            if !mdns_candidates.is_empty() {
+                state.metrics.peer_substituter_lookup(
+                    crate::cache::metrics::PeerSubstituterSource::Mdns,
+                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                );
+            }
+            write_fixed(stream, 404, "Not Found", "text/plain", b"").await
+        }
     }
 }
 
@@ -1166,15 +1825,31 @@ async fn substituter_nar(
     if !include_body {
         return write_nar_headers(stream, route.identity.size().get()).await;
     }
-    let Ok(_fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
-        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
-    };
     if route.identity.size().get() > state.max_nar_bytes {
         return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
     }
+    if let NarProvider::Local = route.provider {
+        let Some(storage) = &state.local_storage else {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+        };
+        let opened = match storage.open_nar_range(
+            NarFileName::raw(route.identity.hash()),
+            0..route.identity.size().get(),
+        ) {
+            Ok(Some(opened)) if opened.identity() == route.identity => opened,
+            _ => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
+        };
+        return write_verified_local_nar(opened.body, route.identity, state.stall, stream).await;
+    }
+    let Ok(_fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    };
     #[cfg(test)]
     if let FetchMode::Script(script) = &state.fetch {
-        let body = match script(&route.host, &route.upstream_path)? {
+        let NarProvider::Mesh(host) = &route.provider else {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+        };
+        let body = match script(host, &route.upstream_url)? {
             ScriptReply::Body(body) => body,
             ScriptReply::Miss => {
                 return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
@@ -1191,23 +1866,297 @@ async fn substituter_nar(
             .await
             .map_err(|error| error.to_string());
     }
-    let mut opened = match http2_open(&route.host, &route.upstream_path, state.stall).await {
-        Ok(opened) if opened.status == 200 => opened,
-        _ => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
-    };
-    if opened
-        .content_length
-        .is_some_and(|length| length != route.identity.size().get())
-    {
-        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    match &route.provider {
+        NarProvider::Mesh(host) => {
+            let mut opened = match http2_open(host, &route.upstream_url, state.stall).await {
+                Ok(opened) if opened.status == 200 => opened,
+                _ => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
+            };
+            if opened
+                .content_length
+                .is_some_and(|length| length != route.identity.size().get())
+            {
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            }
+            write_nar_headers(stream, route.identity.size().get()).await?;
+            if let Err(error) =
+                write_verified_h2_nar(&mut opened, stream, route.identity, state.stall).await
+            {
+                eprintln!("narjar: store mesh nar stream failed: {error}");
+            }
+            Ok(())
+        }
+        NarProvider::Mdns(cache) => {
+            MdnsNarTransfer {
+                cache: cache.clone(),
+                url: route.upstream_url.clone(),
+                representation: route.representation,
+                identity: route.identity,
+                catalog: Arc::clone(&state.mdns_catalog),
+                routes: &state.routes,
+                route_path: path.to_owned(),
+                max_nar_bytes: state.max_nar_bytes,
+                max_encoded_nar_bytes: state.max_encoded_nar_bytes,
+                max_decoder_memory_bytes: state.max_decoder_memory_bytes,
+                timeout: state.stall,
+            }
+            .stream(stream)
+            .await
+        }
+        NarProvider::Local => unreachable!("local route returned before peer dispatch"),
     }
-    write_nar_headers(stream, route.identity.size().get()).await?;
-    if let Err(error) =
-        write_verified_h2_nar(&mut opened, stream, route.identity, state.stall).await
-    {
-        eprintln!("narjar: store mesh nar stream failed: {error}");
+}
+
+async fn write_verified_local_nar(
+    mut body: crate::cache::storage::NarReadBody<'_>,
+    identity: NarIdentity,
+    timeout: Duration,
+    stream: &mut TcpStream,
+) -> Result<(), String> {
+    write_nar_headers(stream, identity.size().get()).await?;
+    let mut received = 0u64;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0; NAR_CHUNK];
+    let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
+    loop {
+        let count = tokio::task::block_in_place(|| body.read(&mut buffer))
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        received = received
+            .checked_add(count as u64)
+            .ok_or_else(|| "local NAR size overflow".to_owned())?;
+        if received > identity.size().get() {
+            return Ok(());
+        }
+        hasher.update(&buffer[..count]);
+        withheld.extend_from_slice(&buffer[..count]);
+        let send_length = withheld.len().saturating_sub(NAR_TAIL_BYTES);
+        if send_length > 0 {
+            tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
+                .await
+                .map_err(|_| "loopback NAR write stalled".to_owned())?
+                .map_err(|error| error.to_string())?;
+            withheld.drain(..send_length);
+        }
     }
-    Ok(())
+    if received != identity.size().get()
+        || NarHash::from_digest(hasher.finalize().into()) != identity.hash()
+    {
+        return Ok(());
+    }
+    tokio::time::timeout(timeout, stream.write_all(&withheld))
+        .await
+        .map_err(|_| "loopback NAR write stalled".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
+struct MdnsNarTransfer<'a> {
+    cache: MdnsCache,
+    url: String,
+    representation: NarRepresentation,
+    identity: NarIdentity,
+    catalog: Arc<MdnsCatalog>,
+    routes: &'a Mutex<MeshRoutes>,
+    route_path: String,
+    max_nar_bytes: u64,
+    max_encoded_nar_bytes: u64,
+    max_decoder_memory_bytes: u64,
+    timeout: Duration,
+}
+
+impl MdnsNarTransfer<'_> {
+    async fn stream(self, stream: &mut TcpStream) -> Result<(), String> {
+        let Self {
+            cache,
+            url,
+            representation,
+            identity,
+            catalog,
+            routes,
+            route_path,
+            max_nar_bytes,
+            max_encoded_nar_bytes,
+            max_decoder_memory_bytes,
+            timeout,
+        } = self;
+        if representation.encoded_size().get() > max_encoded_nar_bytes {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+        }
+        let (header_tx, header_rx) = tokio::sync::oneshot::channel();
+        let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
+        let (body_tx, mut body_rx) = tokio::sync::mpsc::channel(2);
+        let request_cache = cache.clone();
+        let mut header_tx = Some(header_tx);
+        let worker = tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let agent = mdns_agent(&request_cache, timeout);
+                let response = agent
+                    .get(&url)
+                    .header("Accept-Encoding", "identity")
+                    .call()
+                    .map_err(|error| error.to_string())?;
+                let status = response.status().as_u16();
+                let content_length = parse_content_length(response.headers())?;
+                let content_encoding = response
+                    .headers()
+                    .get("content-encoding")
+                    .and_then(|value| value.to_str().ok());
+                if content_encoding.is_some_and(|value| !value.eq_ignore_ascii_case("identity")) {
+                    return Err("mDNS NAR response used an unsupported content encoding".to_owned());
+                }
+                if content_length
+                    .is_some_and(|length| length != representation.encoded_size().get())
+                {
+                    return Err("mDNS NAR content-length differs from its narinfo".to_owned());
+                }
+                if header_tx
+                    .take()
+                    .is_none_or(|sender| sender.send(Ok((status, content_length))).is_err())
+                {
+                    return Err("loopback client closed before NAR headers".to_owned());
+                }
+                if status != 200 {
+                    return Err(format!("mDNS cache returned HTTP {status}"));
+                }
+                let source = response.into_body().into_reader();
+                let mut destination = ChannelWriter(body_tx);
+                crate::cache::storage::receive_peer_nar(
+                    source,
+                    &mut destination,
+                    representation,
+                    max_nar_bytes,
+                    max_decoder_memory_bytes,
+                )
+                .map_err(|error| error.to_string())
+            })();
+            let completion = match result {
+                Ok(received) if received == identity => Ok(()),
+                Ok(_) => Err("peer NAR differs from its narinfo identity".to_owned()),
+                Err(error) => Err(error),
+            };
+            let header_error = completion.as_ref().err().cloned();
+            let _ = complete_tx.send(completion);
+            if let (Some(sender), Some(error)) = (header_tx, header_error) {
+                let _ = sender.send(Err(error));
+            }
+        });
+        let status = match tokio::time::timeout(timeout, header_rx).await {
+            Ok(Ok(Ok((status, content_length)))) => {
+                if content_length
+                    .is_some_and(|length| length != representation.encoded_size().get())
+                {
+                    return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+                }
+                status
+            }
+            Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => {
+                invalidate_mdns_route(
+                    &catalog,
+                    routes,
+                    &cache.fullname,
+                    &route_path,
+                    Instant::now(),
+                );
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            }
+        };
+        if status == 401 || status == 403 {
+            invalidate_mdns_route(
+                &catalog,
+                routes,
+                &cache.fullname,
+                &route_path,
+                Instant::now(),
+            );
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+        }
+        if status != 200 {
+            invalidate_mdns_route(
+                &catalog,
+                routes,
+                &cache.fullname,
+                &route_path,
+                Instant::now(),
+            );
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+        }
+        write_nar_headers(stream, identity.size().get()).await?;
+        let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
+        while let Some(chunk) = tokio::time::timeout(timeout, body_rx.recv())
+            .await
+            .map_err(|_| "mDNS NAR transfer stalled".to_owned())?
+        {
+            withheld.extend_from_slice(&chunk);
+            let send_length = withheld.len().saturating_sub(NAR_TAIL_BYTES);
+            if send_length > 0 {
+                tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
+                    .await
+                    .map_err(|_| "loopback NAR write stalled".to_owned())?
+                    .map_err(|error| error.to_string())?;
+                withheld.drain(..send_length);
+            }
+        }
+        let completed = tokio::time::timeout(timeout, complete_rx)
+            .await
+            .map_err(|_| "mDNS NAR verification stalled".to_owned())?
+            .map_err(|_| "mDNS NAR verification worker stopped".to_owned())?;
+        if let Err(error) = completed {
+            eprintln!("narjar: mDNS NAR verification failed: {error}");
+            invalidate_mdns_route(
+                &catalog,
+                routes,
+                &cache.fullname,
+                &route_path,
+                Instant::now(),
+            );
+            return Ok(());
+        }
+        tokio::time::timeout(timeout, stream.write_all(&withheld))
+            .await
+            .map_err(|_| "loopback NAR write stalled".to_owned())?
+            .map_err(|error| error.to_string())?;
+        worker
+            .await
+            .map_err(|error| format!("mDNS NAR task failed: {error}"))?;
+        Ok(())
+    }
+}
+
+struct ChannelWriter(tokio::sync::mpsc::Sender<Vec<u8>>);
+
+impl Write for ChannelWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.0
+            .blocking_send(bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "loopback client closed"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn mdns_agent(cache: &MdnsCache, timeout: Duration) -> Agent {
+    Agent::with_parts(
+        Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .timeout_resolve(Some(timeout))
+            .timeout_connect(Some(timeout))
+            .build(),
+        DefaultConnector::default(),
+        MdnsResolver {
+            addresses: cache.cache.addresses.clone(),
+        },
+    )
 }
 
 async fn ensure_usable(state: &MeshState, host: &MeshHost) -> Result<(), String> {
@@ -1217,10 +2166,31 @@ async fn ensure_usable(state: &MeshState, host: &MeshHost) -> Result<(), String>
     match fetch_bytes(state, host, "/nix-cache-info", 64 * 1024).await? {
         Some(_) => {
             locked(&state.usable).insert(host.name().to_owned());
+            locked(&state.peer_backoff).remove(host.name());
             Ok(())
         }
         None => Err(format!("mesh host {} has no cache info", host.name())),
     }
+}
+
+fn mesh_peer_is_backed_off(state: &MeshState, host: &MeshHost, now: Instant) -> bool {
+    let mut backoff = locked(&state.peer_backoff);
+    if let Some(until) = backoff.get(host.name()).copied() {
+        if until > now {
+            return true;
+        }
+        backoff.remove(host.name());
+    }
+    false
+}
+
+fn back_off_mesh_peer(state: &MeshState, host: &MeshHost, now: Instant) {
+    locked(&state.usable).remove(host.name());
+    locked(&state.peer_backoff).insert(host.name().to_owned(), now + Duration::from_secs(60));
+}
+
+fn clear_mesh_peer_backoff(state: &MeshState, host: &MeshHost) {
+    locked(&state.peer_backoff).remove(host.name());
 }
 
 async fn fetch_bytes(
@@ -1299,11 +2269,7 @@ async fn http2_exchange(
         .map_err(|error| error.to_string())?;
     let (parts, mut body) = response.into_parts();
     let flow = body.flow_control().clone();
-    let content_length = parts
-        .headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse().ok());
+    let content_length = parse_content_length(&parts.headers)?;
     Ok(H2Response {
         status: parts.status.as_u16(),
         content_length,
@@ -1619,12 +2585,87 @@ mod tests {
     }
 
     #[test]
+    fn mdns_content_length_distinguishes_absence_from_invalid_values() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(parse_content_length(&headers).unwrap(), None);
+        headers.insert(http::header::CONTENT_LENGTH, "12".parse().unwrap());
+        assert_eq!(parse_content_length(&headers).unwrap(), Some(12));
+        headers.insert(http::header::CONTENT_LENGTH, "twelve".parse().unwrap());
+        assert!(parse_content_length(&headers).is_err());
+        headers.clear();
+        headers.append(http::header::CONTENT_LENGTH, "12".parse().unwrap());
+        headers.append(http::header::CONTENT_LENGTH, "13".parse().unwrap());
+        assert!(parse_content_length(&headers).is_err());
+    }
+
+    #[test]
+    fn mdns_catalog_excludes_current_self_identity_and_bounds_backoff() {
+        let self_names = Arc::new(Mutex::new(BTreeSet::from([
+            "NARJAR._HTTP._TCP.LOCAL.".to_owned()
+        ])));
+        let catalog = MdnsCatalog::new(
+            Arc::clone(&self_names),
+            Some("https://cache.example".to_owned()),
+            "127.0.0.1:9740".parse().unwrap(),
+        );
+        let make_cache = |fullname: &str, origin: &str, address: SocketAddr| MdnsCache {
+            fullname: fullname.to_owned(),
+            cache: crate::discovery::advertisement::AdvertisedCache {
+                origin: origin.parse().expect("cache origin"),
+                setup: crate::discovery::advertisement::SetupPage::NotAdvertised,
+                addresses: vec![address],
+            },
+            updated_at: Instant::now(),
+        };
+        let now = Instant::now();
+        locked(&catalog.caches).insert(
+            "narjar._http._tcp.local.".to_owned(),
+            make_cache(
+                "narjar._http._tcp.local.",
+                "http://127.0.0.1:9740",
+                "127.0.0.1:9740".parse().unwrap(),
+            ),
+        );
+        locked(&catalog.caches).insert(
+            "same-url._http._tcp.local.".to_owned(),
+            make_cache(
+                "same-url._http._tcp.local.",
+                "https://CACHE.example",
+                "127.0.0.1:9741".parse().unwrap(),
+            ),
+        );
+        locked(&catalog.caches).insert(
+            "other._http._tcp.local.".to_owned(),
+            make_cache(
+                "other._http._tcp.local.",
+                "http://cache.other",
+                "127.0.0.1:9742".parse().unwrap(),
+            ),
+        );
+        assert_eq!(catalog.candidates(now).len(), 1);
+        self_names
+            .lock()
+            .expect("self names")
+            .insert("other._http._tcp.local.".to_owned());
+        assert!(catalog.candidates(now).is_empty());
+
+        for index in 0..(MAX_MDNS_CACHES * 2) {
+            catalog.back_off(&format!("cache-{index}"), now);
+        }
+        assert!(locked(&catalog.backoff).len() <= MAX_MDNS_CACHES);
+    }
+
+    #[test]
     fn nar_routes_expire_and_lru_evict_within_the_configured_bound() {
         let now = Instant::now();
-        let route = || MeshNarRoute {
-            host: host("peer=100.64.0.2"),
-            upstream_path: "/nar/peer.nar".to_owned(),
-            identity: NarIdentity::new(NarHash::from_digest([7; 32]), 1.into()),
+        let route = || {
+            let identity = NarIdentity::new(NarHash::from_digest([7; 32]), 1.into());
+            MeshNarRoute {
+                provider: NarProvider::Mesh(host("peer=100.64.0.2")),
+                upstream_url: "/nar/peer.nar".to_owned(),
+                identity,
+                representation: NarRepresentation::Raw(identity),
+            }
         };
         let mut routes = MeshRoutes::default();
         routes.insert("/nar/first".to_owned(), route(), now);
@@ -1666,6 +2707,467 @@ mod tests {
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
         assert!(mesh.listen_addr().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn public_local_storage_serves_raw_nars_without_peer_fetch_capacity() {
+        use crate::cache::{
+            narinfo::{NarInfoClaims, NarInfoMetadata},
+            storage::{CacheCreation, Directory, SupportedStorageBackend},
+        };
+        use narjar::{
+            nar_encode::{Encoder, Event},
+            object::{CompressionCodec, NarRepresentation},
+        };
+
+        let root = tempfile::tempdir().expect("cache directory");
+        let directory = Directory::open(root.path()).expect("open cache directory");
+        let storage = CacheCreation::prepare(&directory, SupportedStorageBackend::FLAT)
+            .and_then(CacheCreation::create_or_complete)
+            .expect("initialize storage");
+
+        let mut encoder = Encoder::new(Vec::new()).expect("NAR encoder");
+        encoder
+            .push(Event::BeginFile {
+                executable: false,
+                size: 5,
+            })
+            .expect("begin NAR file");
+        encoder
+            .push(Event::FileChunk(b"hello"))
+            .expect("NAR file content");
+        encoder.push(Event::EndFile).expect("end NAR file");
+        let (raw, summary) = encoder.finish().expect("finish NAR");
+        let identity = NarIdentity::new(
+            NarHash::from_digest(summary.raw_sha256),
+            summary.raw_size.into(),
+        );
+        storage
+            .publish_nar(
+                NarFileName::raw(identity.hash()),
+                std::io::Cursor::new(&raw),
+                raw.len() as u64,
+                crate::cache::storage::NarUploadPolicy::with_limits(
+                    raw.len() as u64,
+                    raw.len() as u64,
+                    1024 * 1024,
+                    0,
+                ),
+            )
+            .expect("publish canonical NAR");
+
+        storage
+            .enable_access_tracking()
+            .expect("enable access tracking");
+        let sidecar_entries = |name: &str| {
+            let path = root.path().join(name);
+            if !path.exists() {
+                return Vec::new();
+            }
+            let mut entries = std::fs::read_dir(path)
+                .expect("read sidecar directory")
+                .map(|entry| entry.expect("sidecar entry").file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let advertisements_before = sidecar_entries(".narjar-advertisements");
+        let access_before = sidecar_entries(".narjar-access");
+        let storage = Arc::new(storage);
+
+        let self_names = Arc::new(Mutex::new(BTreeSet::new()));
+        let state = MeshState {
+            hosts: Vec::new(),
+            own: own_hostname(),
+            allow: Mutex::new(NameAllow {
+                by_host: BTreeMap::new(),
+                refreshed: Instant::now(),
+                retry_soon: false,
+            }),
+            usable: Mutex::new(BTreeSet::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(MeshRoutes::default()),
+            next_route: AtomicU64::new(0),
+            substituter_connections: Arc::new(Semaphore::new(1)),
+            peer_fetches: Arc::new(Semaphore::new(0)),
+            mdns_catalog: Arc::new(MdnsCatalog::new(
+                self_names,
+                None,
+                "127.0.0.1:9740".parse().unwrap(),
+            )),
+            fetch: FetchMode::Http,
+            stall: Duration::from_secs(2),
+            max_nar_bytes: 1024 * 1024,
+            max_encoded_nar_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 1024 * 1024,
+            local_storage: Some(Arc::clone(&storage)),
+            metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+            index: None,
+        };
+
+        for (index, codec) in [CompressionCodec::Xz, CompressionCodec::Zstd]
+            .into_iter()
+            .enumerate()
+        {
+            let store = StoreHash::parse(if index == 0 {
+                "0123456789abcdfghijklmnpqrsvwxyz"
+            } else {
+                "1123456789abcdfghijklmnpqrsvwxyz"
+            })
+            .expect("store hash");
+            let mut encoded = Vec::new();
+            let encoded_identity = crate::cache::nar_compression::encode_and_measure_nar(
+                codec,
+                &mut encoded,
+                |writer| writer.write_all(&raw),
+            )
+            .expect("encode compressed egress representation");
+            assert_eq!(encoded.len() as u64, encoded_identity.size().get());
+            let metadata = NarInfoMetadata::from_store_metadata(
+                format!("/nix/store/{}-package", store.as_str()),
+                None,
+                None,
+                identity,
+                Vec::new(),
+                vec!["cache.example:AAAA".to_owned()],
+            )
+            .expect("narinfo metadata");
+            let narinfo = metadata
+                .serialize(NarRepresentation::compressed(encoded_identity, identity))
+                .expect("serialize compressed narinfo");
+            let claims = NarInfoClaims::parse_external_logical_claims(&store, &narinfo)
+                .expect("parse narinfo claims");
+            storage
+                .publish_narinfo_with_claims(&claims, narinfo)
+                .expect("publish narinfo");
+
+            let (mut client, mut server) = loopback_stream_pair().await;
+            substituter_narinfo(
+                &mut server,
+                &state,
+                &format!("/{}.narinfo", store.as_str()),
+                true,
+            )
+            .await
+            .expect("serve local narinfo");
+            drop(server);
+            let mut info_response = Vec::new();
+            client
+                .read_to_end(&mut info_response)
+                .await
+                .expect("read local narinfo");
+            let (info_headers, normalized) = split_http_response(&info_response);
+            assert!(info_headers.starts_with(b"HTTP/1.1 200"));
+            let normalized = std::str::from_utf8(normalized).unwrap();
+            assert!(normalized.contains("Compression: none"));
+            let nar_path = normalized
+                .lines()
+                .find_map(|line| line.strip_prefix("URL: nar/"))
+                .expect("normalized route");
+            assert!(nar_path.starts_with("narjar-"));
+
+            let (mut client, mut server) = loopback_stream_pair().await;
+            substituter_nar(&mut server, &state, &format!("/nar/{nar_path}"), true)
+                .await
+                .expect("serve local NAR");
+            drop(server);
+            let mut nar_response = Vec::new();
+            client
+                .read_to_end(&mut nar_response)
+                .await
+                .expect("read local NAR");
+            let (nar_headers, served_raw) = split_http_response(&nar_response);
+            assert!(nar_headers.starts_with(b"HTTP/1.1 200"));
+            assert!(
+                std::str::from_utf8(nar_headers)
+                    .unwrap()
+                    .contains(&format!("content-length: {}", raw.len()))
+            );
+            assert_eq!(served_raw, raw);
+        }
+        assert_eq!(
+            sidecar_entries(".narjar-advertisements"),
+            advertisements_before,
+            "peer substitution must not write advertisement lease files"
+        );
+        assert_eq!(
+            sidecar_entries(".narjar-access"),
+            access_before,
+            "peer substitution must not write access hints"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mdns_http_provider_serves_a_verified_narinfo_and_nar() {
+        use crate::{
+            cache::narinfo::NarInfoMetadata,
+            discovery::advertisement::{AdvertisedCache, CacheOrigin, SetupPage},
+        };
+        use narjar::nar_encode::{Encoder, Event};
+
+        let mut encoder = Encoder::new(Vec::new()).expect("NAR encoder");
+        encoder
+            .push(Event::BeginFile {
+                executable: false,
+                size: 5,
+            })
+            .expect("begin NAR file");
+        encoder
+            .push(Event::FileChunk(b"hello"))
+            .expect("NAR file content");
+        encoder.push(Event::EndFile).expect("end NAR file");
+        let (raw, summary) = encoder.finish().expect("finish NAR");
+        let identity = NarIdentity::new(
+            NarHash::from_digest(summary.raw_sha256),
+            summary.raw_size.into(),
+        );
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").expect("store hash");
+        let metadata = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            vec!["cache.example:AAAA".to_owned()],
+        )
+        .expect("narinfo metadata");
+        let narinfo = metadata
+            .serialize(NarRepresentation::Raw(identity))
+            .expect("serialize narinfo");
+
+        let provider = TcpListener::bind("127.0.0.1:0").await.expect("provider");
+        let provider_addr = provider.local_addr().expect("provider address");
+        let origin: CacheOrigin = format!("http://cache.test:{}", provider_addr.port())
+            .parse()
+            .expect("cache origin");
+        let catalog = Arc::new(MdnsCatalog::new(
+            Arc::new(Mutex::new(BTreeSet::new())),
+            None,
+            "127.0.0.1:9740".parse().unwrap(),
+        ));
+        locked(&catalog.caches).insert(
+            "cache._http._tcp.local.".to_owned(),
+            MdnsCache {
+                fullname: "cache._http._tcp.local.".to_owned(),
+                cache: AdvertisedCache {
+                    origin,
+                    setup: SetupPage::NotAdvertised,
+                    addresses: vec![provider_addr],
+                },
+                updated_at: Instant::now(),
+            },
+        );
+
+        let provider_raw = raw.clone();
+        let provider_task = tokio::spawn(async move {
+            for (index, body) in [narinfo, provider_raw].into_iter().enumerate() {
+                let (mut stream, _) = provider.accept().await.expect("accept provider request");
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.expect("read request");
+                    assert_ne!(count, 0, "request headers must complete");
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let header = if index == 1 {
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                };
+                stream
+                    .write_all(header.as_bytes())
+                    .await
+                    .expect("write headers");
+                stream.write_all(&body).await.expect("write body");
+            }
+        });
+
+        let state = MeshState {
+            hosts: Vec::new(),
+            own: own_hostname(),
+            allow: Mutex::new(NameAllow {
+                by_host: BTreeMap::new(),
+                refreshed: Instant::now(),
+                retry_soon: false,
+            }),
+            usable: Mutex::new(BTreeSet::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(MeshRoutes::default()),
+            next_route: AtomicU64::new(0),
+            substituter_connections: Arc::new(Semaphore::new(2)),
+            peer_fetches: Arc::new(Semaphore::new(2)),
+            mdns_catalog: catalog,
+            fetch: FetchMode::Http,
+            stall: Duration::from_secs(2),
+            max_nar_bytes: 1024 * 1024,
+            max_encoded_nar_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 1024 * 1024,
+            local_storage: None,
+            metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+            index: None,
+        };
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_narinfo(
+            &mut server,
+            &state,
+            &format!("/{}.narinfo", store.as_str()),
+            true,
+        )
+        .await
+        .expect("serve mDNS narinfo");
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read narinfo");
+        let (headers, normalized) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        let route = std::str::from_utf8(normalized)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: nar/"))
+            .expect("opaque route");
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &state, &format!("/nar/{route}"), true)
+            .await
+            .expect("serve mDNS NAR");
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.expect("read NAR");
+        let (headers, served) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(served, raw);
+        provider_task.await.expect("provider task");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mdns_authentication_failures_return_misses_and_back_off_the_provider() {
+        for status in [401, 403] {
+            let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+            let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider_addr = provider.local_addr().unwrap();
+            let origin: crate::discovery::advertisement::CacheOrigin =
+                format!("http://cache.test:{}", provider_addr.port())
+                    .parse()
+                    .unwrap();
+            let fullname = format!("auth-{status}._http._tcp.local.");
+            let catalog = Arc::new(MdnsCatalog::new(
+                Arc::new(Mutex::new(BTreeSet::new())),
+                None,
+                "127.0.0.1:9740".parse().unwrap(),
+            ));
+            locked(&catalog.caches).insert(
+                fullname.clone(),
+                MdnsCache {
+                    fullname: fullname.clone(),
+                    cache: crate::discovery::advertisement::AdvertisedCache {
+                        origin,
+                        setup: crate::discovery::advertisement::SetupPage::NotAdvertised,
+                        addresses: vec![provider_addr],
+                    },
+                    updated_at: Instant::now(),
+                },
+            );
+            let provider_task = tokio::spawn(async move {
+                let (mut stream, _) = provider.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                assert!(request.contains("accept-encoding: identity"));
+                assert!(!request.contains("authorization:"));
+                let reason = if status == 401 {
+                    "Unauthorized"
+                } else {
+                    "Forbidden"
+                };
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let state = MeshState {
+                hosts: Vec::new(),
+                own: own_hostname(),
+                allow: Mutex::new(NameAllow {
+                    by_host: BTreeMap::new(),
+                    refreshed: Instant::now(),
+                    retry_soon: false,
+                }),
+                usable: Mutex::new(BTreeSet::new()),
+                peer_backoff: Mutex::new(BTreeMap::new()),
+                routes: Mutex::new(MeshRoutes::default()),
+                next_route: AtomicU64::new(0),
+                substituter_connections: Arc::new(Semaphore::new(1)),
+                peer_fetches: Arc::new(Semaphore::new(1)),
+                mdns_catalog: Arc::clone(&catalog),
+                fetch: FetchMode::Http,
+                stall: Duration::from_secs(2),
+                max_nar_bytes: 1024 * 1024,
+                max_encoded_nar_bytes: 1024 * 1024,
+                max_decoder_memory_bytes: 1024 * 1024,
+                local_storage: None,
+                metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+                index: None,
+            };
+            let (mut client, mut server) = loopback_stream_pair().await;
+            substituter_narinfo(
+                &mut server,
+                &state,
+                &format!("/{}.narinfo", store.as_str()),
+                true,
+            )
+            .await
+            .unwrap();
+            drop(server);
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert!(
+                split_http_response(&response)
+                    .0
+                    .starts_with(b"HTTP/1.1 404")
+            );
+            let key = fullname.to_ascii_lowercase();
+            assert!(
+                locked(&catalog.backoff)
+                    .get(&key)
+                    .is_some_and(|until| { *until > Instant::now() })
+            );
+            assert!(catalog.candidates(Instant::now()).is_empty());
+            provider_task.await.unwrap();
+        }
+    }
+
+    async fn loopback_stream_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (server, _) = accepted.expect("accept connection");
+        (client.expect("connect client"), server)
+    }
+
+    fn split_http_response(response: &[u8]) -> (&[u8], &[u8]) {
+        let separator = b"\r\n\r\n";
+        let split = response
+            .windows(separator.len())
+            .position(|window| window == separator)
+            .expect("HTTP response separator");
+        (&response[..split], &response[split + separator.len()..])
     }
 
     #[test]
@@ -1866,6 +3368,26 @@ mod tests {
         assert!(info.starts_with("HTTP/1.1 200"));
         assert!(info.contains("WantMassQuery: 0"));
         assert!(info.contains("Priority: 35"));
+        let head_info = http1(
+            &mesh,
+            "HEAD /nix-cache-info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(head_info.starts_with("HTTP/1.1 200"));
+        assert!(head_info.contains(&format!("content-length: {}", SUBSTITUTER_CACHE_INFO.len())));
+        assert!(head_info.ends_with("\r\n\r\n"));
+        let head_info_route = http1(
+            &mesh,
+            &format!(
+                "HEAD /{store_hash}.narinfo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(head_info_route.starts_with("HTTP/1.1 200"));
+        assert!(head_info_route.ends_with("\r\n\r\n"));
+        let head_registered_nar = http1(
+            &mesh,
+            "HEAD /nar/narjar-0000000000000000.nar HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(head_registered_nar.starts_with("HTTP/1.1 200"));
         let body = http1(
             &mesh,
             &format!(

@@ -874,6 +874,44 @@ mod tests {
     }
 
     #[test]
+    fn peerix_narinfo_adapter_accepts_exact_limit_and_rejects_oversize() {
+        let runtime = runtime();
+        for length in [NARINFO_RESPONSE_LIMIT, NARINFO_RESPONSE_LIMIT + 1] {
+            let peer = runtime
+                .block_on(bind_endpoint(SecretKey::generate(), true))
+                .expect("narinfo peer");
+            let peer_addr = peer.addr();
+            let response = vec![b'x'; length];
+            let serving = peer.clone();
+            let serve = runtime.spawn(async move {
+                let incoming = serving.accept().await.expect("incoming");
+                let connection = incoming.await.expect("connection");
+                let (mut send, mut recv) = connection.accept_bi().await.expect("streams");
+                let _query = recv.read_to_end(NARINFO_QUERY_LIMIT).await.expect("query");
+                send.write_all(&response).await.expect("narinfo body");
+                send.finish().expect("finish");
+                connection.closed().await;
+            });
+            let client_state = tempfile::tempdir().expect("client state");
+            let client = PeerEndpoint::start_local(
+                &settings(client_state.path(), Duration::from_secs(2)),
+                None,
+            )
+            .expect("client");
+            let fetched = runtime.block_on(client.fetch_narinfo(&peer_addr, HASH));
+            if length == NARINFO_RESPONSE_LIMIT {
+                assert_eq!(
+                    fetched.expect("exact maximum response").unwrap().len(),
+                    length
+                );
+            } else {
+                assert!(fetched.is_err(), "oversize narinfo response was accepted");
+            }
+            runtime.block_on(serve).expect("server task");
+        }
+    }
+
+    #[test]
     fn backoff_grows_and_then_caps_at_one_minute() {
         assert_eq!(backoff_delay(1), Duration::from_secs(1));
         assert_eq!(backoff_delay(2), Duration::from_secs(2));
