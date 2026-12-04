@@ -2747,6 +2747,21 @@ mod tests {
     }
 
     #[test]
+    fn decoded_peer_chunks_never_exceed_the_advertised_nar_size() {
+        let mut withheld = vec![0; NAR_TAIL_BYTES];
+        let mut received = NAR_TAIL_BYTES as u64;
+        let next = vec![1; 4096];
+        let expected_size = received + next.len() as u64 - 1;
+
+        assert!(
+            append_unverified_nar_chunk(&mut withheld, &mut received, &next, expected_size,)
+                .is_err()
+        );
+        assert_eq!(received, NAR_TAIL_BYTES as u64);
+        assert_eq!(withheld.len(), NAR_TAIL_BYTES);
+    }
+
+    #[test]
     fn mdns_catalog_excludes_current_self_identity_and_bounds_backoff() {
         let self_names = Arc::new(Mutex::new(BTreeSet::from([
             "NARJAR._HTTP._TCP.LOCAL.".to_owned()

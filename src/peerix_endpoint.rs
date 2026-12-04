@@ -13,6 +13,7 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -48,7 +49,7 @@ struct Backoff {
 }
 
 pub(crate) struct PeerEndpoint {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -199,7 +200,7 @@ impl PeerEndpoint {
         let id = endpoint.id();
         eprintln!("narjar: peerix endpoint {id}");
         Ok(Self {
-            runtime,
+            runtime: Some(runtime),
             endpoint,
             shutdown: Some(shutdown),
             backoff: Mutex::new(BTreeMap::new()),
@@ -239,7 +240,15 @@ impl PeerEndpoint {
 impl Drop for PeerEndpoint {
     fn drop(&mut self) {
         self.shutdown.take();
-        self.runtime.block_on(self.endpoint.close());
+        if let Some(runtime) = self.runtime.take() {
+            let endpoint = self.endpoint.clone();
+            let _ = thread::Builder::new()
+                .name("narjar-peerix-shutdown".into())
+                .spawn(move || {
+                    runtime.block_on(endpoint.close());
+                    drop(runtime);
+                });
+        }
     }
 }
 
@@ -737,6 +746,19 @@ mod tests {
                 .expect("second endpoint");
         assert_eq!(second.id(), id);
         assert_eq!(fs::read(path).expect("reused secret"), secret);
+    }
+
+    #[test]
+    fn endpoint_can_be_dropped_from_a_tokio_worker() {
+        let state = tempfile::tempdir().expect("state");
+        let endpoint =
+            PeerEndpoint::start_local(&settings(state.path(), Duration::from_secs(2)), None)
+                .expect("endpoint");
+        runtime().block_on(async move {
+            tokio::spawn(async move { drop(endpoint) })
+                .await
+                .expect("drop task must not panic");
+        });
     }
 
     #[test]
