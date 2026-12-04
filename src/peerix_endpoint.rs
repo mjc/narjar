@@ -242,12 +242,27 @@ impl Drop for PeerEndpoint {
         self.shutdown.take();
         if let Some(runtime) = self.runtime.take() {
             let endpoint = self.endpoint.clone();
-            let _ = thread::Builder::new()
+            let runtime = Arc::new(Mutex::new(Some(runtime)));
+            let worker_runtime = Arc::clone(&runtime);
+            let shutdown_timeout = Duration::from_secs(2);
+            if thread::Builder::new()
                 .name("narjar-peerix-shutdown".into())
                 .spawn(move || {
-                    runtime.block_on(endpoint.close());
-                    drop(runtime);
-                });
+                    let runtime = worker_runtime.lock().unwrap().take().unwrap();
+                    runtime.block_on(async {
+                        let _ = tokio::time::timeout(shutdown_timeout, endpoint.close()).await;
+                    });
+                    runtime.shutdown_timeout(shutdown_timeout);
+                })
+                .is_err()
+            {
+                runtime
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .shutdown_background();
+            }
         }
     }
 }
@@ -569,12 +584,13 @@ async fn fetch_narinfo(
             .await
             .map_err(|_| format!("peerix narinfo connection to {} stalled", addr.id))?
             .map_err(|error| format!("cannot connect to {} for narinfo: {error}", addr.id))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
+        .map_err(|_| format!("opening a narinfo stream to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
-    send.write_all(hash.trim().as_bytes())
+    tokio::time::timeout(stall_timeout, send.write_all(hash.trim().as_bytes()))
         .await
+        .map_err(|_| format!("writing a narinfo request to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
     let response = tokio::time::timeout(stall_timeout, recv.read_to_end(NARINFO_RESPONSE_LIMIT))
@@ -603,12 +619,13 @@ async fn fetch_nar<W: AsyncWrite + Unpin>(
         .await
         .map_err(|_| format!("peerix NAR connection to {} stalled", addr.id))?
         .map_err(|error| format!("cannot connect to {} for a NAR: {error}", addr.id))?;
-    let (mut send, mut recv) = connection
-        .open_bi()
+    let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
+        .map_err(|_| format!("opening a NAR stream to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
-    send.write_all(query.trim().as_bytes())
+    tokio::time::timeout(stall_timeout, send.write_all(query.trim().as_bytes()))
         .await
+        .map_err(|_| format!("writing a NAR request to {} stalled", addr.id))?
         .map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
     let mut length = [0_u8; 8];

@@ -458,6 +458,7 @@ mod tests {
             &origin,
             "127.0.0.1:8080".parse().unwrap(),
             daemon(),
+            Arc::new(Mutex::new(BTreeSet::new())),
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -63,7 +63,7 @@ const NAR_TAIL_BYTES: usize = 64 * 1024;
 const SUBSTITUTER_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
 const MAX_PEER_FETCHES: usize = 16;
-const MAX_MDNS_BLOCKING_FETCHES: usize = 16;
+const MAX_BLOCKING_PEER_IO: usize = 16;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MAX_NAR_ROUTES: usize = 4096;
 const NAR_ROUTE_TTL: Duration = crate::cache::storage::ONLINE_GC_GRACE;
@@ -348,7 +348,7 @@ struct MeshState {
     next_route: AtomicU64,
     substituter_connections: Arc<Semaphore>,
     peer_fetches: Arc<Semaphore>,
-    mdns_blocking_fetches: Arc<Semaphore>,
+    blocking_peer_io: Arc<Semaphore>,
     mdns_decoders: Arc<Semaphore>,
     mdns_catalog: Arc<MdnsCatalog>,
     peer_providers: Vec<Arc<dyn PeerProvider>>,
@@ -990,7 +990,12 @@ impl StoreMesh {
             .thread_name("narjar-mesh")
             .build()
             .map_err(|error| format!("cannot start store mesh runtime: {error}"))?;
-        let (substituter, listen, allow) = runtime.block_on(bind_listeners(settings))?;
+        let blocking_peer_io = Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO));
+        let (substituter, listen, allow) = runtime.block_on(bind_listeners(
+            settings,
+            !peer_providers.is_empty(),
+            &blocking_peer_io,
+        ))?;
         let mdns_catalog = Arc::new(MdnsCatalog::new(
             mdns_identity.self_names,
             mdns_identity.public_origin,
@@ -1025,7 +1030,7 @@ impl StoreMesh {
             next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
             peer_fetches: Arc::new(Semaphore::new(MAX_PEER_FETCHES)),
-            mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+            blocking_peer_io,
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog,
             peer_providers,
@@ -1078,8 +1083,10 @@ impl Drop for StoreMesh {
 
 async fn bind_listeners(
     settings: &MeshSettings,
+    has_providers: bool,
+    blocking_peer_io: &Arc<Semaphore>,
 ) -> Result<(Option<TcpListener>, Option<TcpListener>, NameAllow), String> {
-    let substituter_enabled = !settings.hosts.is_empty() || settings.mdns_enabled;
+    let substituter_enabled = !settings.hosts.is_empty() || settings.mdns_enabled || has_providers;
     let substituter = if substituter_enabled {
         Some(
             TcpListener::bind(settings.substituter)
@@ -1099,7 +1106,13 @@ async fn bind_listeners(
         ),
         None => None,
     };
-    let allow = resolve_names(&settings.hosts, &BTreeMap::new(), settings.stall_timeout).await;
+    let allow = resolve_names(
+        &settings.hosts,
+        &BTreeMap::new(),
+        settings.stall_timeout,
+        blocking_peer_io,
+    )
+    .await;
     Ok((substituter, listen, allow))
 }
 
@@ -1127,6 +1140,7 @@ async fn resolve_names(
     hosts: &[MeshHost],
     previous: &BTreeMap<String, Vec<IpAddr>>,
     stall: Duration,
+    blocking_peer_io: &Arc<Semaphore>,
 ) -> NameAllow {
     let mut by_host = BTreeMap::new();
     let mut retry_soon = false;
@@ -1134,7 +1148,7 @@ async fn resolve_names(
         let HostTarget::Name { host: name, port } = &host.target else {
             continue;
         };
-        let result = resolve_name(name, *port, stall)
+        let result = resolve_name(name, *port, stall, blocking_peer_io)
             .await
             .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect::<Vec<_>>());
         if let Err(error) = &result {
@@ -1160,7 +1174,13 @@ async fn resolve_names(
 async fn current_allow(state: &MeshState) -> Vec<IpAddr> {
     if allow_due(&locked(&state.allow)) {
         let previous = locked(&state.allow).by_host.clone();
-        let next = resolve_names(&state.hosts, &previous, state.stall).await;
+        let next = resolve_names(
+            &state.hosts,
+            &previous,
+            state.stall,
+            &state.blocking_peer_io,
+        )
+        .await;
         *locked(&state.allow) = next;
     }
     locked(&state.allow)
@@ -1171,12 +1191,19 @@ async fn current_allow(state: &MeshState) -> Vec<IpAddr> {
         .collect()
 }
 
-async fn resolve_name(host: &str, port: u16, stall: Duration) -> Result<Vec<SocketAddr>, String> {
+async fn resolve_name(
+    host: &str,
+    port: u16,
+    stall: Duration,
+    blocking_peer_io: &Arc<Semaphore>,
+) -> Result<Vec<SocketAddr>, String> {
+    let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let label = host.to_owned();
     let lookup = label.clone();
     tokio::time::timeout(
         stall,
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             (lookup.as_str(), port)
                 .to_socket_addrs()
                 .map(|iter| iter.collect::<Vec<_>>())
@@ -1188,18 +1215,36 @@ async fn resolve_name(host: &str, port: u16, stall: Duration) -> Result<Vec<Sock
     .map_err(|_| format!("mesh resolve failed for {label}"))?
 }
 
-async fn resolve_host(host: &MeshHost, stall: Duration) -> Result<Vec<SocketAddr>, String> {
+async fn resolve_host(
+    host: &MeshHost,
+    stall: Duration,
+    blocking_peer_io: &Arc<Semaphore>,
+) -> Result<Vec<SocketAddr>, String> {
     match &host.target {
         HostTarget::Socket(addr) => Ok(vec![*addr]),
-        HostTarget::Name { host, port } => resolve_name(host, *port, stall).await,
+        HostTarget::Name { host, port } => resolve_name(host, *port, stall, blocking_peer_io).await,
     }
 }
 
-async fn connect_host(host: &MeshHost, stall: Duration) -> Result<TcpStream, String> {
-    let addrs = resolve_host(host, stall).await?;
+fn reserve_blocking_peer_io(
+    capacity: &Arc<Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    Arc::clone(capacity)
+        .try_acquire_owned()
+        .map_err(|_| "blocking peer I/O capacity is full".to_owned())
+}
+
+async fn connect_host(
+    host: &MeshHost,
+    stall: Duration,
+    blocking_peer_io: &Arc<Semaphore>,
+) -> Result<TcpStream, String> {
+    let addrs = resolve_host(host, stall, blocking_peer_io).await?;
+    let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let name = host.name().to_owned();
     let dial_name = name.clone();
     let std_stream = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         dial_resolved(&addrs, |addr| {
             std::net::TcpStream::connect_timeout(&addr, stall)
                 .map_err(|error| format!("cannot dial {dial_name}: {error}"))
@@ -1738,291 +1783,274 @@ async fn substituter_narinfo(
     let Ok(fetch_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
         return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
     };
+    let deadline = tokio::time::Instant::now()
+        .checked_add(state.stall)
+        .ok_or_else(|| "peer lookup deadline is out of range".to_owned())?;
+    let lookup = lookup_peer_narinfo(state, &hash, path, deadline).await;
+    drop(fetch_permit);
+    match lookup {
+        Some(body) => {
+            write_fixed_with_body(stream, 200, "OK", "text/x-nix-narinfo", &body, include_body)
+                .await
+        }
+        None => write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
+    }
+}
+
+async fn lookup_peer_narinfo(
+    state: &MeshState,
+    hash: &StoreHash,
+    path: &str,
+    deadline: tokio::time::Instant,
+) -> Option<Vec<u8>> {
     let mut mesh_failed = false;
     let mut mdns_failed = false;
-    let mut mesh_outcome_recorded = false;
+    let mut mdns_attempted = false;
     let mdns_candidates = state.mdns_catalog.candidates(Instant::now());
-    let lookup = tokio::time::timeout(state.stall, async {
-        for host in fetch_targets(&state.hosts, &state.own) {
-            if mesh_peer_is_backed_off(state, host, Instant::now()) {
-                mesh_failed = true;
-                continue;
-            }
-            if ensure_usable(state, host).await.is_err() {
-                mesh_failed = true;
-                back_off_mesh_peer(state, host, Instant::now());
-                continue;
-            }
-            match fetch_bytes(state, host, path, narinfo_limit()).await {
-                Ok(Some(body)) => {
-                    let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
-                    else {
-                        mesh_failed = true;
-                        back_off_mesh_peer(state, host, Instant::now());
-                        continue;
-                    };
-                    let Some(upstream_path) = nar_request_path(&body) else {
-                        mesh_failed = true;
-                        back_off_mesh_peer(state, host, Instant::now());
-                        continue;
-                    };
-                    let identity = claims.identity();
-                    if identity.size().get() > state.max_nar_bytes {
-                        mesh_failed = true;
-                        back_off_mesh_peer(state, host, Instant::now());
-                        continue;
-                    }
-                    let route_id = format!(
-                        "narjar-{:016x}.nar",
-                        state.next_route.fetch_add(1, Ordering::Relaxed)
-                    );
-                    let local_path = format!("/nar/{route_id}");
-                    let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
-                        mesh_failed = true;
-                        back_off_mesh_peer(state, host, Instant::now());
-                        continue;
-                    };
-                    clear_mesh_peer_backoff(state, host);
-                    locked(&state.routes).insert(
-                        local_path,
-                        MeshNarRoute {
-                            provider: NarProvider::Mesh((*host).clone()),
-                            upstream_url: upstream_path,
-                            identity,
-                            representation: NarRepresentation::Raw(identity),
-                        },
-                        Instant::now(),
-                    );
-                    state.metrics.peer_substituter_lookup(
-                        crate::cache::metrics::PeerSubstituterSource::Mesh,
-                        crate::cache::metrics::PeerSubstituterOutcome::Hit,
-                    );
-                    return write_fixed_with_body(
-                        stream,
-                        200,
-                        "OK",
-                        "text/x-nix-narinfo",
-                        &normalized,
-                        include_body,
-                    )
-                    .await;
-                }
-                Ok(None) => {}
-                Err(_) => {
+    for host in fetch_targets(&state.hosts, &state.own) {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if mesh_peer_is_backed_off(state, host, Instant::now()) {
+            mesh_failed = true;
+            continue;
+        }
+        let attempt = tokio::time::timeout_at(deadline, async {
+            ensure_usable(state, host).await?;
+            fetch_bytes(state, host, path, narinfo_limit()).await
+        })
+        .await;
+        match attempt {
+            Ok(Ok(Some(body))) => {
+                let Ok(claims) = NarInfoClaims::parse_external_logical_claims(hash, &body) else {
                     mesh_failed = true;
                     back_off_mesh_peer(state, host, Instant::now());
+                    continue;
+                };
+                let Some(upstream_path) = nar_request_path(&body) else {
+                    mesh_failed = true;
+                    back_off_mesh_peer(state, host, Instant::now());
+                    continue;
+                };
+                let identity = claims.identity();
+                if identity.size().get() > state.max_nar_bytes {
+                    mesh_failed = true;
+                    back_off_mesh_peer(state, host, Instant::now());
+                    continue;
                 }
+                let route_id = format!(
+                    "narjar-{:016x}.nar",
+                    state.next_route.fetch_add(1, Ordering::Relaxed)
+                );
+                let local_path = format!("/nar/{route_id}");
+                let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
+                    mesh_failed = true;
+                    back_off_mesh_peer(state, host, Instant::now());
+                    continue;
+                };
+                clear_mesh_peer_backoff(state, host);
+                locked(&state.routes).insert(
+                    local_path,
+                    MeshNarRoute {
+                        provider: NarProvider::Mesh((*host).clone()),
+                        upstream_url: upstream_path,
+                        identity,
+                        representation: NarRepresentation::Raw(identity),
+                    },
+                    Instant::now(),
+                );
+                state.metrics.peer_substituter_lookup(
+                    crate::cache::metrics::PeerSubstituterSource::Mesh,
+                    crate::cache::metrics::PeerSubstituterOutcome::Hit,
+                );
+                return Some(normalized);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(_)) | Err(_) => {
+                mesh_failed = true;
+                back_off_mesh_peer(state, host, Instant::now());
             }
         }
-        if !state.hosts.is_empty() {
-            state.metrics.peer_substituter_lookup(
-                crate::cache::metrics::PeerSubstituterSource::Mesh,
-                if mesh_failed {
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure
-                } else {
-                    crate::cache::metrics::PeerSubstituterOutcome::Miss
-                },
-            );
-            mesh_outcome_recorded = true;
+    }
+    if !state.hosts.is_empty() {
+        state.metrics.peer_substituter_lookup(
+            crate::cache::metrics::PeerSubstituterSource::Mesh,
+            if mesh_failed {
+                crate::cache::metrics::PeerSubstituterOutcome::Failure
+            } else {
+                crate::cache::metrics::PeerSubstituterOutcome::Miss
+            },
+        );
+    }
+    for cache in mdns_candidates {
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
-        for cache in &mdns_candidates {
-            let name = format!("{}.narinfo", hash.as_str());
-            let info_url = cache.cache.origin.url().endpoint(&[&name]);
-            let response = match fetch_mdns_bytes(
+        mdns_attempted = true;
+        let name = format!("{}.narinfo", hash.as_str());
+        let info_url = cache.cache.origin.url().endpoint(&[&name]);
+        let attempt = tokio::time::timeout_at(
+            deadline,
+            fetch_mdns_bytes(
                 cache.clone(),
                 info_url,
                 narinfo_limit(),
-                state.stall,
-                &state.mdns_blocking_fetches,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                &state.blocking_peer_io,
                 state.mdns_catalog.listener,
-            )
-            .await
-            {
-                Ok(response) => response,
-                Err(_) => {
-                    mdns_failed = true;
-                    state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                    continue;
-                }
-            };
-            if matches!(response.status, 401 | 403) {
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                mdns_failed = true;
-                continue;
-            }
-            if response.status != 200
-                || response
-                    .content_length
-                    .is_some_and(|length| length != response.body.len() as u64)
-            {
-                mdns_failed |= response.status != 404;
-                if response.status != 404 {
-                    state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                }
-                continue;
-            }
-            let Ok((claims, representation, download_url)) =
-                NarInfoClaims::parse_external_transport(&hash, &response.body)
-            else {
-                mdns_failed = true;
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                continue;
-            };
-            let identity = claims.identity();
-            if identity.size().get() > state.max_nar_bytes
-                || representation.encoded_size().get() > state.max_encoded_nar_bytes
-            {
+            ),
+        )
+        .await;
+        let response = match attempt {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) | Err(_) => {
                 mdns_failed = true;
                 state.mdns_catalog.back_off(&cache.fullname, Instant::now());
                 continue;
             }
-            let Ok(upstream_url) = cache
-                .cache
-                .origin
-                .url()
-                .resolve_trusted_cache_resource(&download_url)
-            else {
-                mdns_failed = true;
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                continue;
-            };
-            let route_id = format!(
-                "narjar-{:016x}.nar",
-                state.next_route.fetch_add(1, Ordering::Relaxed)
-            );
-            let local_path = format!("/nar/{route_id}");
-            let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
-                mdns_failed = true;
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-                continue;
-            };
-            locked(&state.routes).insert(
-                local_path,
-                MeshNarRoute {
-                    provider: NarProvider::Mdns(cache.clone()),
-                    upstream_url: upstream_url.as_str().to_owned(),
-                    identity,
-                    representation,
-                },
-                Instant::now(),
-            );
-            state.metrics.peer_substituter_lookup(
-                crate::cache::metrics::PeerSubstituterSource::Mdns,
-                crate::cache::metrics::PeerSubstituterOutcome::Hit,
-            );
-            return write_fixed_with_body(
-                stream,
-                200,
-                "OK",
-                "text/x-nix-narinfo",
-                &normalized,
-                include_body,
-            )
-            .await;
+        };
+        if matches!(response.status, 401 | 403) {
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            mdns_failed = true;
+            continue;
         }
-        if !mdns_candidates.is_empty() {
-            state.metrics.peer_substituter_lookup(
-                crate::cache::metrics::PeerSubstituterSource::Mdns,
-                if mdns_failed {
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure
-                } else {
-                    crate::cache::metrics::PeerSubstituterOutcome::Miss
-                },
-            );
+        if response.status != 200
+            || response
+                .content_length
+                .is_some_and(|length| length != response.body.len() as u64)
+        {
+            mdns_failed |= response.status != 404;
+            if response.status != 404 {
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            }
+            continue;
         }
-        for provider in &state.peer_providers {
-            let source = provider.source();
-            let hit = match provider.lookup(&hash).await {
-                Ok(Some(hit)) => hit,
-                Ok(None) => {
-                    state.metrics.peer_substituter_lookup(
-                        source,
-                        crate::cache::metrics::PeerSubstituterOutcome::Miss,
-                    );
-                    continue;
-                }
-                Err(_) => {
-                    state.metrics.peer_substituter_lookup(
-                        source,
-                        crate::cache::metrics::PeerSubstituterOutcome::Failure,
-                    );
-                    continue;
-                }
-            };
-            let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &hit.narinfo)
-            else {
+        let Ok((claims, representation, download_url)) =
+            NarInfoClaims::parse_external_transport(hash, &response.body)
+        else {
+            mdns_failed = true;
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            continue;
+        };
+        let identity = claims.identity();
+        if identity.size().get() > state.max_nar_bytes
+            || representation.encoded_size().get() > state.max_encoded_nar_bytes
+        {
+            mdns_failed = true;
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            continue;
+        }
+        let Ok(upstream_url) = cache
+            .cache
+            .origin
+            .url()
+            .resolve_trusted_cache_resource(&download_url)
+        else {
+            mdns_failed = true;
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            continue;
+        };
+        let route_id = format!(
+            "narjar-{:016x}.nar",
+            state.next_route.fetch_add(1, Ordering::Relaxed)
+        );
+        let local_path = format!("/nar/{route_id}");
+        let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
+            mdns_failed = true;
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            continue;
+        };
+        locked(&state.routes).insert(
+            local_path,
+            MeshNarRoute {
+                provider: NarProvider::Mdns(cache.clone()),
+                upstream_url: upstream_url.as_str().to_owned(),
+                identity,
+                representation,
+            },
+            Instant::now(),
+        );
+        state.metrics.peer_substituter_lookup(
+            crate::cache::metrics::PeerSubstituterSource::Mdns,
+            crate::cache::metrics::PeerSubstituterOutcome::Hit,
+        );
+        return Some(normalized);
+    }
+    if mdns_attempted {
+        state.metrics.peer_substituter_lookup(
+            crate::cache::metrics::PeerSubstituterSource::Mdns,
+            if mdns_failed {
+                crate::cache::metrics::PeerSubstituterOutcome::Failure
+            } else {
+                crate::cache::metrics::PeerSubstituterOutcome::Miss
+            },
+        );
+    }
+    for provider in &state.peer_providers {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let source = provider.source();
+        let hit = match tokio::time::timeout_at(deadline, provider.lookup(hash)).await {
+            Ok(Ok(Some(hit))) => hit,
+            Ok(Ok(None)) => {
                 state.metrics.peer_substituter_lookup(
                     source,
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                    crate::cache::metrics::PeerSubstituterOutcome::Miss,
                 );
                 continue;
-            };
-            let identity = claims.identity();
-            if identity.size().get() > state.max_nar_bytes {
+            }
+            Ok(Err(_)) | Err(_) => {
                 state.metrics.peer_substituter_lookup(
                     source,
                     crate::cache::metrics::PeerSubstituterOutcome::Failure,
                 );
                 continue;
             }
-            let route_id = format!(
-                "narjar-{:016x}.nar",
-                state.next_route.fetch_add(1, Ordering::Relaxed)
-            );
-            let local_path = format!("/nar/{route_id}");
-            let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
-                state.metrics.peer_substituter_lookup(
-                    source,
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
-                );
-                continue;
-            };
-            locked(&state.routes).insert(
-                local_path,
-                MeshNarRoute {
-                    provider: NarProvider::External(hit.fetcher),
-                    upstream_url: String::new(),
-                    identity,
-                    representation: NarRepresentation::Raw(identity),
-                },
-                Instant::now(),
-            );
+        };
+        let Ok(claims) = NarInfoClaims::parse_external_logical_claims(hash, &hit.narinfo) else {
             state.metrics.peer_substituter_lookup(
                 source,
-                crate::cache::metrics::PeerSubstituterOutcome::Hit,
+                crate::cache::metrics::PeerSubstituterOutcome::Failure,
             );
-            return write_fixed_with_body(
-                stream,
-                200,
-                "OK",
-                "text/x-nix-narinfo",
-                &normalized,
-                include_body,
-            )
-            .await;
+            continue;
+        };
+        let identity = claims.identity();
+        if identity.size().get() > state.max_nar_bytes {
+            state.metrics.peer_substituter_lookup(
+                source,
+                crate::cache::metrics::PeerSubstituterOutcome::Failure,
+            );
+            continue;
         }
-        write_fixed(stream, 404, "Not Found", "text/plain", b"").await
-    })
-    .await;
-    drop(fetch_permit);
-    match lookup {
-        Ok(result) => result,
-        Err(_) => {
-            if !state.hosts.is_empty() && !mesh_outcome_recorded {
-                state.metrics.peer_substituter_lookup(
-                    crate::cache::metrics::PeerSubstituterSource::Mesh,
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
-                );
-            }
-            if !mdns_candidates.is_empty() {
-                state.metrics.peer_substituter_lookup(
-                    crate::cache::metrics::PeerSubstituterSource::Mdns,
-                    crate::cache::metrics::PeerSubstituterOutcome::Failure,
-                );
-            }
-            write_fixed(stream, 404, "Not Found", "text/plain", b"").await
-        }
+        let route_id = format!(
+            "narjar-{:016x}.nar",
+            state.next_route.fetch_add(1, Ordering::Relaxed)
+        );
+        let local_path = format!("/nar/{route_id}");
+        let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
+            state.metrics.peer_substituter_lookup(
+                source,
+                crate::cache::metrics::PeerSubstituterOutcome::Failure,
+            );
+            continue;
+        };
+        locked(&state.routes).insert(
+            local_path,
+            MeshNarRoute {
+                provider: NarProvider::External(hit.fetcher),
+                upstream_url: String::new(),
+                identity,
+                representation: NarRepresentation::Raw(identity),
+            },
+            Instant::now(),
+        );
+        state
+            .metrics
+            .peer_substituter_lookup(source, crate::cache::metrics::PeerSubstituterOutcome::Hit);
+        return Some(normalized);
     }
+    None
 }
 
 async fn substituter_nar(
@@ -2095,7 +2123,7 @@ async fn substituter_nar(
     }
     match &route.provider {
         NarProvider::Mesh(host) => {
-            let mut opened = match http2_open(host, &route.upstream_url, state.stall).await {
+            let mut opened = match http2_open(state, host, &route.upstream_url).await {
                 Ok(opened) if opened.status == 200 => opened,
                 _ => {
                     invalidate_mesh_route(state, path, host);
@@ -2138,7 +2166,7 @@ async fn substituter_nar(
                 max_nar_bytes: state.max_nar_bytes,
                 max_encoded_nar_bytes: state.max_encoded_nar_bytes,
                 max_decoder_memory_bytes: state.max_decoder_memory_bytes,
-                blocking_fetches: Arc::clone(&state.mdns_blocking_fetches),
+                blocking_fetches: Arc::clone(&state.blocking_peer_io),
                 decoders: Arc::clone(&state.mdns_decoders),
                 fetch_permit,
                 timeout: state.stall,
@@ -2159,10 +2187,10 @@ async fn substituter_nar(
                 stream,
             )
             .await;
-            if result.is_err() {
+            if !matches!(result, Ok(true)) {
                 invalidate_route(&state.routes, path);
             }
-            result
+            result.map(|_| ())
         }
         NarProvider::Local => unreachable!("local route returned before peer dispatch"),
     }
@@ -2173,8 +2201,8 @@ async fn write_verified_provider_nar(
     identity: NarIdentity,
     timeout: Duration,
     stream: &mut TcpStream,
-) -> Result<(), String> {
-    write_nar_headers(stream, identity.size().get()).await?;
+) -> Result<bool, String> {
+    let mut headers_started = false;
     let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 2);
     let mut transfer =
         tokio::spawn(async move { fetcher.fetch(identity, &mut sender, timeout).await });
@@ -2199,6 +2227,10 @@ async fn write_verified_provider_nar(
                 &chunk[..count],
                 identity.size().get(),
             )?;
+            if !headers_started {
+                headers_started = true;
+                write_nar_headers(stream, identity.size().get()).await?;
+            }
             if send_length > 0 {
                 tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
                     .await
@@ -2216,6 +2248,10 @@ async fn write_verified_provider_nar(
         {
             return Err("peer NAR does not match its advertised identity".to_owned());
         }
+        if !headers_started {
+            headers_started = true;
+            write_nar_headers(stream, identity.size().get()).await?;
+        }
         tokio::time::timeout(timeout, stream.write_all(&withheld))
             .await
             .map_err(|_| "loopback NAR write stalled".to_owned())?
@@ -2225,8 +2261,12 @@ async fn write_verified_provider_nar(
     .await;
     if result.is_err() {
         abort.abort();
+        if !headers_started {
+            write_fixed(stream, 404, "Not Found", "text/plain", b"").await?;
+            return Ok(false);
+        }
     }
-    result
+    result.map(|()| true)
 }
 
 async fn write_verified_local_nar(
@@ -2579,7 +2619,7 @@ async fn fetch_bytes(
 ) -> Result<Option<Vec<u8>>, String> {
     match &state.fetch {
         FetchMode::Http => {
-            let mut opened = http2_open(host, path, state.stall).await?;
+            let mut opened = http2_open(state, host, path).await?;
             if opened.status == 404 {
                 return Ok(None);
             }
@@ -2611,9 +2651,9 @@ struct H2Response {
     flow: h2::FlowControl,
 }
 
-async fn http2_open(host: &MeshHost, path: &str, stall: Duration) -> Result<H2Response, String> {
-    let stream = connect_host(host, stall).await?;
-    http2_exchange(stream, path, stall).await
+async fn http2_open(state: &MeshState, host: &MeshHost, path: &str) -> Result<H2Response, String> {
+    let stream = connect_host(host, state.stall, &state.blocking_peer_io).await?;
+    http2_exchange(stream, path, state.stall).await
 }
 
 async fn http2_exchange(
@@ -3079,6 +3119,55 @@ mod tests {
                 .contains(&format!("content-length: {}", expected.len()))
         );
         assert!(body.len() < expected.len());
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        assert!(
+            !write_verified_provider_nar(
+                Arc::new(TestPeerFetcher(Vec::new())),
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+            )
+            .await
+            .expect("empty provider transfer returns a miss")
+        );
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn registered_provider_alone_enables_the_substituter() {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let settings = MeshSettings {
+            hosts: Vec::new(),
+            listen: None,
+            mdns_enabled: false,
+            stall_timeout: Duration::from_secs(1),
+            substituter: address,
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            max_encoded_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            max_decoder_memory_bytes: DEFAULT_MAX_NAR_BYTES,
+        };
+        let mesh = StoreMesh::start_with_mdns_identity(
+            &settings,
+            None,
+            StoreMeshServices {
+                listener: address,
+                public_origin: None,
+                self_names: Arc::new(Mutex::new(BTreeSet::new())),
+                local_storage: None,
+                metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+                peer_providers: vec![Arc::new(TestPeerProvider {
+                    narinfo: Vec::new(),
+                    fetcher: Arc::new(TestPeerFetcher(Vec::new())),
+                })],
+            },
+        )
+        .unwrap();
+        assert!(mesh.substituter_addr().is_some());
+        assert!(mesh.listen_addr().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3120,7 +3209,7 @@ mod tests {
             next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
-            mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+            blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: Arc::new(MdnsCatalog::new(
                 Arc::new(Mutex::new(BTreeSet::new())),
@@ -3396,7 +3485,7 @@ mod tests {
             next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(1)),
             peer_fetches: Arc::new(Semaphore::new(0)),
-            mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+            blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: Arc::new(MdnsCatalog::new(
                 self_names,
@@ -3642,7 +3731,7 @@ mod tests {
             next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
-            mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+            blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: catalog,
             peer_providers: Vec::new(),
@@ -3733,8 +3822,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mdns_authentication_failures_return_misses_and_back_off_the_provider() {
-        for status in [401, 403] {
+    async fn mdns_authentication_failures_and_stalls_back_off_the_provider() {
+        for status in [Some(401), Some(403), None] {
             let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
             let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let provider_addr = provider.local_addr().unwrap();
@@ -3742,7 +3831,7 @@ mod tests {
                 format!("http://cache.local:{}", provider_addr.port())
                     .parse()
                     .unwrap();
-            let fullname = format!("auth-{status}._http._tcp.local.");
+            let fullname = "peer._http._tcp.local.".to_owned();
             let catalog = Arc::new(MdnsCatalog::new(
                 Arc::new(Mutex::new(BTreeSet::new())),
                 None,
@@ -3772,6 +3861,13 @@ mod tests {
                 let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
                 assert!(request.contains("accept-encoding: identity"));
                 assert!(!request.contains("authorization:"));
+                let Some(status) = status else {
+                    tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer))
+                        .await
+                        .expect("timed-out request closes the connection")
+                        .unwrap();
+                    return;
+                };
                 let reason = if status == 401 {
                     "Unauthorized"
                 } else {
@@ -3801,7 +3897,7 @@ mod tests {
                 next_route: AtomicU64::new(0),
                 substituter_connections: Arc::new(Semaphore::new(1)),
                 peer_fetches: Arc::new(Semaphore::new(1)),
-                mdns_blocking_fetches: Arc::new(Semaphore::new(MAX_MDNS_BLOCKING_FETCHES)),
+                blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
                 mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
                 mdns_catalog: Arc::clone(&catalog),
                 peer_providers: Vec::new(),
@@ -3838,7 +3934,10 @@ mod tests {
                     .is_some_and(|until| { *until > Instant::now() })
             );
             assert!(catalog.candidates(Instant::now()).is_empty());
-            provider_task.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), provider_task)
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 

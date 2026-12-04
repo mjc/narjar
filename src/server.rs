@@ -778,12 +778,12 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     let self_mdns_names = Arc::new(Mutex::new(
         config.hosting.initial_mdns_fullname().into_iter().collect(),
     ));
+    #[cfg(unix)]
     let local_peer_storage = match (authorizer.read_visibility(), source.as_ref()) {
         (
             crate::cache::auth::ReadVisibility::Public,
             ReadSource::FlatCache | ReadSource::ReadThrough(_),
         ) => Some(Arc::clone(&storage)),
-        #[cfg(unix)]
         (_, ReadSource::NativeStore(_)) => None,
         (crate::cache::auth::ReadVisibility::Private, _) => None,
     };
