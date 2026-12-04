@@ -389,6 +389,7 @@
       "--peerix-endpoint-stall-seconds"
       (toString cfg.peerixEndpoint.stallSeconds)
     ]
+    ++ lib.optionals cfg.peerSubstituter.mdns ["--peer-substituter-mdns"]
     ++ lib.optionals (cfg.peerixEndpoint.stateDir != null) [
       "--peerix-endpoint-state-dir"
       cfg.peerixEndpoint.stateDir
@@ -686,6 +687,10 @@ in {
         default = 60;
         description = "Seconds a stalled peerix stream may sit before it is aborted.";
       };
+    };
+
+    peerSubstituter = {
+      mdns = lib.mkEnableOption "mDNS cache peers for the local Nix substituter";
     };
 
     storeMesh = {
@@ -1090,7 +1095,7 @@ in {
               "AF_INET"
               "AF_INET6"
             ]
-            ++ lib.optional cfg.discovery.enable "AF_NETLINK";
+            ++ lib.optional (cfg.discovery.enable || cfg.peerSubstituter.mdns) "AF_NETLINK";
           RestrictNamespaces = true;
           RestrictRealtime = true;
           SystemCallArchitectures = "native";

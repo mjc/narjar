@@ -1231,6 +1231,11 @@ mod tests {
         assert!(mesh_on.store_mesh.is_some());
         assert!(format!("{:?}", mesh_on.hosting).contains("advertisement: None"));
 
+        let mdns_on = serve_config(&["serve", "--data-dir", data_dir, "--peer-substituter-mdns"]);
+        assert!(mdns_on.store_mesh.as_ref().is_some_and(|mesh| {
+            mesh.mdns_enabled && mesh.hosts.is_empty() && mesh.listen.is_none()
+        }));
+
         fn serve_config(args: &[&str]) -> ServeConfig {
             let matches = ServeArgs::augment_args(Command::new("serve"))
                 .try_get_matches_from(args)

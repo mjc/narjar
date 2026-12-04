@@ -54,6 +54,7 @@ enum HostTarget {
 pub(crate) struct MeshSettings {
     pub(crate) hosts: Vec<MeshHost>,
     pub(crate) listen: Option<SocketAddr>,
+    pub(crate) mdns_enabled: bool,
     pub(crate) stall_timeout: Duration,
     pub(crate) substituter: SocketAddr,
 }
@@ -82,9 +83,10 @@ impl MeshHost {
 pub(crate) fn settings_from_cli(
     hosts: &[String],
     listen: Option<&str>,
+    mdns_enabled: bool,
     stall_timeout: Duration,
 ) -> Result<Option<MeshSettings>, String> {
-    if hosts.is_empty() && listen.is_none() {
+    if hosts.is_empty() && listen.is_none() && !mdns_enabled {
         return Ok(None);
     }
     if stall_timeout.is_zero() {
@@ -103,6 +105,7 @@ pub(crate) fn settings_from_cli(
     Ok(Some(MeshSettings {
         hosts: parsed,
         listen,
+        mdns_enabled,
         stall_timeout,
         substituter: substituter_socket(),
     }))
@@ -282,7 +285,7 @@ struct MeshState {
 pub(crate) struct StoreMesh {
     runtime: Option<tokio::runtime::Runtime>,
     shutdown: Option<watch::Sender<bool>>,
-    substituter_addr: SocketAddr,
+    substituter_addr: Option<SocketAddr>,
     listen_addr: Option<SocketAddr>,
 }
 
@@ -302,7 +305,7 @@ impl StoreMesh {
         Self::spawn(&settings, None, FetchMode::Script(script))
     }
 
-    pub(crate) fn substituter_addr(&self) -> SocketAddr {
+    pub(crate) fn substituter_addr(&self) -> Option<SocketAddr> {
         self.substituter_addr
     }
 
@@ -324,8 +327,13 @@ impl StoreMesh {
             .map_err(|error| format!("cannot start store mesh runtime: {error}"))?;
         let (substituter, listen, allow) = runtime.block_on(bind_listeners(settings))?;
         let substituter_addr = substituter
-            .local_addr()
-            .map_err(|error| format!("cannot inspect store mesh substituter: {error}"))?;
+            .as_ref()
+            .map(|substituter| {
+                substituter
+                    .local_addr()
+                    .map_err(|error| format!("cannot inspect store mesh substituter: {error}"))
+            })
+            .transpose()?;
         let listen_addr = listen
             .as_ref()
             .map(|listener| listener.local_addr())
@@ -342,11 +350,13 @@ impl StoreMesh {
             stall: settings.stall_timeout,
             index: share,
         });
-        runtime.spawn(serve_substituter(
-            substituter,
-            Arc::clone(&state),
-            watch_rx.clone(),
-        ));
+        if let Some(substituter) = substituter {
+            runtime.spawn(serve_substituter(
+                substituter,
+                Arc::clone(&state),
+                watch_rx.clone(),
+            ));
+        }
         if let Some(listener) = listen {
             runtime.spawn(serve_listener(listener, Arc::clone(&state), watch_rx));
         }
@@ -356,7 +366,9 @@ impl StoreMesh {
             substituter_addr,
             listen_addr,
         };
-        eprintln!("{}", substituter_line(mesh.substituter_addr()));
+        if let Some(addr) = mesh.substituter_addr() {
+            eprintln!("{}", substituter_line(addr));
+        }
         if let Some(addr) = mesh.listen_addr() {
             eprintln!("narjar: store mesh listening {addr}");
         }
@@ -377,10 +389,19 @@ impl Drop for StoreMesh {
 
 async fn bind_listeners(
     settings: &MeshSettings,
-) -> Result<(TcpListener, Option<TcpListener>, NameAllow), String> {
-    let substituter = TcpListener::bind(settings.substituter)
-        .await
-        .map_err(|error| format!("cannot listen for the store mesh substituter: {error}"))?;
+) -> Result<(Option<TcpListener>, Option<TcpListener>, NameAllow), String> {
+    let substituter_enabled = !settings.hosts.is_empty() || settings.mdns_enabled;
+    let substituter = if substituter_enabled {
+        Some(
+            TcpListener::bind(settings.substituter)
+                .await
+                .map_err(|error| {
+                    format!("cannot listen for the store mesh substituter: {error}")
+                })?,
+        )
+    } else {
+        None
+    };
     let listen = match settings.listen {
         Some(addr) => Some(
             TcpListener::bind(addr)
@@ -1303,13 +1324,19 @@ mod tests {
         assert!(parse_host("other=").is_err());
         assert!(parse_host("other=fd7a:115c:a1e0::8").is_err());
         assert!(
-            settings_from_cli(&[], None, Duration::from_secs(1))
+            settings_from_cli(&[], None, false, Duration::from_secs(1))
                 .unwrap()
                 .is_none()
         );
+        let mdns = settings_from_cli(&[], None, true, Duration::from_secs(1))
+            .expect("mDNS settings")
+            .expect("mDNS enables peer service");
+        assert!(mdns.mdns_enabled);
+        assert!(mdns.hosts.is_empty());
         let settings = settings_from_cli(
             &["self=100.64.0.1".to_owned(), "other=100.64.0.2".to_owned()],
             Some("100.64.0.1:9722"),
+            false,
             Duration::from_secs(5),
         )
         .expect("settings");
@@ -1327,10 +1354,34 @@ mod tests {
             settings_from_cli(
                 &["other=100.64.0.2".to_owned(), "other=100.64.0.3".to_owned()],
                 None,
+                false,
                 Duration::from_secs(1),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn mesh_listen_alone_does_not_bind_the_loopback_substituter() {
+        let settings = settings_from_cli(&[], Some("127.0.0.1:0"), false, Duration::from_secs(1))
+            .expect("mesh listener settings")
+            .expect("listener enables mesh service");
+        let mesh = StoreMesh::start(&settings, None).expect("mesh listener");
+        assert!(mesh.substituter_addr().is_none());
+        assert!(mesh.listen_addr().is_some());
+    }
+
+    #[test]
+    fn mdns_source_binds_the_unified_substituter_without_a_mesh_host() {
+        let settings = settings_from_cli(&[], None, true, Duration::from_secs(1))
+            .expect("mDNS settings")
+            .expect("mDNS enables peer service");
+        let mesh = StoreMesh::start(&settings, None).expect("peer substituter");
+        assert_eq!(
+            mesh.substituter_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert!(mesh.listen_addr().is_none());
     }
 
     #[test]
@@ -1501,13 +1552,14 @@ Sig: cache.example:AAAA\n";
         let mut settings = settings_from_cli(
             &["miss=100.64.0.9".to_owned(), "hit=100.64.0.8".to_owned()],
             None,
+            false,
             Duration::from_secs(2),
         )
         .expect("settings")
         .expect("on");
         settings.substituter = "127.0.0.1:0".parse().unwrap();
         let mesh = StoreMesh::start_scripted(settings, script).expect("mesh");
-        let line = substituter_line(mesh.substituter_addr());
+        let line = substituter_line(mesh.substituter_addr().expect("substituter"));
         assert!(line.starts_with("narjar: store mesh substituter http://127.0.0.1:"));
         assert!(!line.contains("trusted"));
         let info = http1(
@@ -1548,7 +1600,9 @@ Sig: cache.example:AAAA\n";
     }
 
     fn http1(mesh: &StoreMesh, request: &str) -> String {
-        let mut stream = std::net::TcpStream::connect(mesh.substituter_addr()).expect("connect");
+        let mut stream =
+            std::net::TcpStream::connect(mesh.substituter_addr().expect("substituter"))
+                .expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -1848,6 +1902,7 @@ Sig: cache.example:AAAA\n";
         let mut settings = settings_from_cli(
             &["other=100.64.0.2".to_owned()],
             Some("127.0.0.1:0"),
+            false,
             Duration::from_secs(2),
         )
         .unwrap()

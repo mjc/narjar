@@ -421,6 +421,9 @@ pub(crate) struct ServeArgs {
         env = "NARJAR_STORE_MESH_LISTEN"
     )]
     store_mesh_listen: Option<String>,
+    /// Browse LAN cache advertisements and use them as peer substituters.
+    #[arg(long, env = "NARJAR_PEER_SUBSTITUTER_MDNS")]
+    peer_substituter_mdns: bool,
     #[arg(
         long,
         env = "NARJAR_STATS_INVENTORY_INTERVAL_SECONDS",
@@ -533,7 +536,10 @@ impl TryFrom<ServeArgs> for ServeConfig {
             return Err("peerix endpoint requires a unix host".to_owned());
         }
         #[cfg(not(unix))]
-        if !args.store_mesh_host.is_empty() || args.store_mesh_listen.is_some() {
+        if !args.store_mesh_host.is_empty()
+            || args.store_mesh_listen.is_some()
+            || args.peer_substituter_mdns
+        {
             return Err("store mesh requires a unix host".to_owned());
         }
         #[cfg(unix)]
@@ -578,6 +584,7 @@ fn store_mesh_settings(
     crate::store_mesh::settings_from_cli(
         &args.store_mesh_host,
         args.store_mesh_listen.as_deref(),
+        args.peer_substituter_mdns,
         std::time::Duration::from_secs(args.io_timeout_seconds.get()),
     )
 }
