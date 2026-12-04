@@ -1260,15 +1260,16 @@ fn reserve_blocking_peer_io(
 
 async fn connect_host(
     host: &MeshHost,
-    stall: Duration,
+    deadline: tokio::time::Instant,
     blocking_peer_io: &Arc<Semaphore>,
 ) -> Result<TcpStream, String> {
-    let deadline = tokio::time::Instant::now()
-        .checked_add(stall)
-        .ok_or_else(|| "mesh connect deadline is out of range".to_owned())?;
-    let addrs = resolve_host(host, stall, blocking_peer_io).await?;
-    let dial_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if dial_timeout.is_zero() {
+    let resolve_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if resolve_timeout.is_zero() {
+        return Err(format!("mesh connect deadline expired for {}", host.name()));
+    }
+    let addrs = resolve_host(host, resolve_timeout, blocking_peer_io).await?;
+    let dial_deadline = deadline.into_std();
+    if dial_deadline <= std::time::Instant::now() {
         return Err(format!("mesh resolve stalled for {}", host.name()));
     }
     let permit = reserve_blocking_peer_io(blocking_peer_io)?;
@@ -1277,6 +1278,10 @@ async fn connect_host(
     let std_stream = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         dial_resolved(&addrs, |addr| {
+            let dial_timeout = dial_deadline.saturating_duration_since(std::time::Instant::now());
+            if dial_timeout.is_zero() {
+                return Err(format!("mesh dial stalled for {dial_name}"));
+            }
             std::net::TcpStream::connect_timeout(&addr, dial_timeout)
                 .map_err(|error| format!("cannot dial {dial_name}: {error}"))
         })
@@ -1918,11 +1923,9 @@ async fn lookup_peer_narinfo(
         }
         let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
         attempts_remaining = attempts_remaining.saturating_sub(1);
-        let attempt_timeout =
-            attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
         let attempt = tokio::time::timeout_at(attempt_deadline, async {
-            ensure_usable(state, host, attempt_timeout).await?;
-            fetch_bytes(state, host, path, narinfo_limit(), attempt_timeout).await
+            ensure_usable(state, host, attempt_deadline).await?;
+            fetch_bytes(state, host, path, narinfo_limit(), attempt_deadline).await
         })
         .await;
         match attempt {
@@ -2302,7 +2305,10 @@ async fn substituter_nar(
     }
     match &route.provider {
         NarProvider::Mesh(host) => {
-            let mut opened = match http2_open(state, host, &route.upstream_url, state.stall).await {
+            let deadline = tokio::time::Instant::now()
+                .checked_add(state.stall)
+                .ok_or_else(|| "mesh NAR deadline is out of range".to_owned())?;
+            let mut opened = match http2_open(state, host, &route.upstream_url, deadline).await {
                 Ok(opened) if opened.status == 200 => opened,
                 _ => {
                     invalidate_mesh_route(state, path, host);
@@ -2793,12 +2799,12 @@ fn mdns_agent(cache: &MdnsCache, listener: SocketAddr, timeout: Duration) -> Age
 async fn ensure_usable(
     state: &MeshState,
     host: &MeshHost,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     if locked(&state.usable).contains(host.name()) {
         return Ok(());
     }
-    match fetch_bytes(state, host, "/nix-cache-info", 64 * 1024, timeout).await? {
+    match fetch_bytes(state, host, "/nix-cache-info", 64 * 1024, deadline).await? {
         Some(_) => {
             locked(&state.usable).insert(host.name().to_owned());
             locked(&state.peer_backoff).remove(host.name());
@@ -2833,11 +2839,11 @@ async fn fetch_bytes(
     host: &MeshHost,
     path: &str,
     limit: usize,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<Vec<u8>>, String> {
     match &state.fetch {
         FetchMode::Http => {
-            let mut opened = http2_open(state, host, path, timeout).await?;
+            let mut opened = http2_open(state, host, path, deadline).await?;
             if opened.status == 404 {
                 return Ok(None);
             }
@@ -2848,7 +2854,7 @@ async fn fetch_bytes(
                     opened.status
                 ));
             }
-            let body = read_limited(&mut opened, limit, timeout).await?;
+            let body = read_limited(&mut opened, limit, deadline).await?;
             Ok(Some(body))
         }
         #[cfg(test)]
@@ -2873,25 +2879,25 @@ async fn http2_open(
     state: &MeshState,
     host: &MeshHost,
     path: &str,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<H2Response, String> {
-    let stream = connect_host(host, timeout, &state.blocking_peer_io).await?;
-    http2_exchange(stream, path, timeout).await
+    let stream = connect_host(host, deadline, &state.blocking_peer_io).await?;
+    http2_exchange(stream, path, deadline).await
 }
 
 async fn http2_exchange(
     stream: TcpStream,
     path: &str,
-    stall: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<H2Response, String> {
-    let (client, connection) = tokio::time::timeout(stall, h2::client::handshake(stream))
+    let (client, connection) = tokio::time::timeout_at(deadline, h2::client::handshake(stream))
         .await
         .map_err(|_| "mesh handshake stalled".to_owned())?
         .map_err(|error| error.to_string())?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let mut client = tokio::time::timeout(stall, client.ready())
+    let mut client = tokio::time::timeout_at(deadline, client.ready())
         .await
         .map_err(|_| "mesh request stalled".to_owned())?
         .map_err(|error| error.to_string())?;
@@ -2904,7 +2910,7 @@ async fn http2_exchange(
     let (response, _send) = client
         .send_request(request, true)
         .map_err(|error| error.to_string())?;
-    let response = tokio::time::timeout(stall, response)
+    let response = tokio::time::timeout_at(deadline, response)
         .await
         .map_err(|_| "mesh response stalled".to_owned())?
         .map_err(|error| error.to_string())?;
@@ -2931,7 +2937,7 @@ fn mesh_uri(path: &str) -> Result<http::Uri, String> {
 async fn read_limited(
     got: &mut H2Response,
     limit: usize,
-    stall: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<Vec<u8>, String> {
     if got
         .content_length
@@ -2941,7 +2947,7 @@ async fn read_limited(
     }
     let mut out = Vec::new();
     loop {
-        let next = tokio::time::timeout(stall, got.body.data())
+        let next = tokio::time::timeout_at(deadline, got.body.data())
             .await
             .map_err(|_| "mesh body stalled".to_owned())?;
         let Some(chunk) = next else {
@@ -3725,6 +3731,20 @@ mod tests {
         let first = peer_attempt_deadline(deadline, 3);
         assert!(first.duration_since(now) < Duration::from_secs(4));
         assert_eq!(peer_attempt_deadline(deadline, 1), deadline);
+    }
+
+    #[tokio::test]
+    async fn expired_mesh_connect_does_not_start_blocking_name_resolution() {
+        let host = host("peer=cache.example:9722");
+        let blocking_peer_io = Arc::new(Semaphore::new(1));
+        let deadline = tokio::time::Instant::now();
+
+        assert!(
+            connect_host(&host, deadline, &blocking_peer_io)
+                .await
+                .is_err()
+        );
+        assert_eq!(blocking_peer_io.available_permits(), 1);
     }
 
     #[test]
@@ -4846,8 +4866,11 @@ mod tests {
     }
 
     async fn read_exchange(stream: TcpStream, path: &str, stall: Duration) -> (u16, Vec<u8>) {
-        let mut opened = http2_exchange(stream, path, stall).await.expect("exchange");
-        let body = read_limited(&mut opened, 1024 * 1024, stall)
+        let deadline = tokio::time::Instant::now() + stall;
+        let mut opened = http2_exchange(stream, path, deadline)
+            .await
+            .expect("exchange");
+        let body = read_limited(&mut opened, 1024 * 1024, deadline)
             .await
             .expect("body");
         (opened.status, body)
@@ -4859,6 +4882,7 @@ mod tests {
         stall: Duration,
         window: u32,
     ) -> (u16, Vec<u8>) {
+        let deadline = tokio::time::Instant::now() + stall;
         let (client, connection) = h2::client::Builder::new()
             .initial_window_size(window)
             .initial_connection_window_size(window)
@@ -4885,7 +4909,7 @@ mod tests {
             body,
             flow,
         };
-        let body = read_limited(&mut opened, 1024 * 1024, stall)
+        let body = read_limited(&mut opened, 1024 * 1024, deadline)
             .await
             .expect("body");
         (opened.status, body)
