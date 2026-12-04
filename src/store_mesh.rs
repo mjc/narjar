@@ -1480,6 +1480,13 @@ fn peer_attempt_deadline(
         .min(total_deadline)
 }
 
+fn attempt_share_expired(
+    attempt_deadline: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+) -> bool {
+    attempt_deadline < total_deadline
+}
+
 async fn acquire_decoder_permit(
     decoders: &Arc<Semaphore>,
     timeout: Duration,
@@ -2014,7 +2021,11 @@ async fn lookup_peer_narinfo(
                 mesh_failed = true;
                 back_off_mesh_peer(state, host, Instant::now());
             }
-            Err(_) => {}
+            Err(_) if attempt_share_expired(attempt_deadline, deadline) => {}
+            Err(_) => {
+                mesh_failed = true;
+                back_off_mesh_peer(state, host, Instant::now());
+            }
         }
     }
     if !state.hosts.is_empty() {
@@ -2055,7 +2066,13 @@ async fn lookup_peer_narinfo(
                 state.mdns_catalog.back_off(&cache.fullname, Instant::now());
                 continue;
             }
-            Ok(Err(MdnsFetchError::LocalCapacity)) | Err(_) => continue,
+            Ok(Err(MdnsFetchError::LocalCapacity)) => continue,
+            Err(_) if attempt_share_expired(attempt_deadline, deadline) => continue,
+            Err(_) => {
+                mdns_failed = true;
+                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+                continue;
+            }
         };
         if matches!(response.status, 401 | 403) {
             state.mdns_catalog.back_off(&cache.fullname, Instant::now());
@@ -3828,6 +3845,8 @@ mod tests {
         let first = peer_attempt_deadline(deadline, 3);
         assert!(first.duration_since(now) < Duration::from_secs(4));
         assert_eq!(peer_attempt_deadline(deadline, 1), deadline);
+        assert!(attempt_share_expired(first, deadline));
+        assert!(!attempt_share_expired(deadline, deadline));
 
         let crowded_deadline = now + Duration::from_secs(2);
         let first_mesh_share = peer_attempt_deadline(crowded_deadline, 40);
