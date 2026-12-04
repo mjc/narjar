@@ -1182,6 +1182,7 @@ async fn resolve_names(
         };
         let result = resolve_name(name, *port, stall, blocking_peer_io)
             .await
+            .map_err(|error| error.to_string())
             .map(|addrs| addrs.into_iter().map(|addr| addr.ip()).collect::<Vec<_>>());
         if let Err(error) = &result {
             eprintln!(
@@ -1228,7 +1229,7 @@ async fn resolve_name(
     port: u16,
     stall: Duration,
     blocking_peer_io: &Arc<Semaphore>,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, MeshFetchError> {
     let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let label = host.to_owned();
     let lookup = label.clone();
@@ -1243,42 +1244,64 @@ async fn resolve_name(
         }),
     )
     .await
-    .map_err(|_| format!("mesh resolve stalled for {label}"))?
-    .map_err(|_| format!("mesh resolve failed for {label}"))?
+    .map_err(|_| MeshFetchError::Peer(format!("mesh resolve stalled for {label}")))?
+    .map_err(|_| MeshFetchError::Peer(format!("mesh resolve failed for {label}")))?
+    .map_err(MeshFetchError::Peer)
 }
 
 async fn resolve_host(
     host: &MeshHost,
     stall: Duration,
     blocking_peer_io: &Arc<Semaphore>,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Vec<SocketAddr>, MeshFetchError> {
     match &host.target {
         HostTarget::Socket(addr) => Ok(vec![*addr]),
         HostTarget::Name { host, port } => resolve_name(host, *port, stall, blocking_peer_io).await,
     }
 }
 
+#[derive(Debug)]
+enum MeshFetchError {
+    LocalCapacity,
+    Peer(String),
+}
+
+impl std::fmt::Display for MeshFetchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LocalCapacity => formatter.write_str("blocking peer I/O capacity is full"),
+            Self::Peer(message) => formatter.write_str(message),
+        }
+    }
+}
+
 fn reserve_blocking_peer_io(
     capacity: &Arc<Semaphore>,
-) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+) -> Result<tokio::sync::OwnedSemaphorePermit, MeshFetchError> {
     Arc::clone(capacity)
         .try_acquire_owned()
-        .map_err(|_| "blocking peer I/O capacity is full".to_owned())
+        .map_err(|_| MeshFetchError::LocalCapacity)
 }
 
 async fn connect_host(
     host: &MeshHost,
     deadline: tokio::time::Instant,
     blocking_peer_io: &Arc<Semaphore>,
-) -> Result<TcpStream, String> {
+) -> Result<TcpStream, MeshFetchError> {
     let resolve_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     if resolve_timeout.is_zero() {
-        return Err(format!("mesh connect deadline expired for {}", host.name()));
+        return Err(MeshFetchError::Peer(format!(
+            "mesh connect deadline expired for {}",
+            host.name()
+        )));
     }
     let addrs = resolve_host(host, resolve_timeout, blocking_peer_io).await?;
     let dial_deadline = deadline.into_std();
     if dial_deadline <= std::time::Instant::now() {
-        return Err(format!("mesh resolve stalled for {}", host.name()));
+        return Err(MeshFetchError::Peer(format!(
+            "mesh resolve stalled for {}",
+            host.name()
+        )));
     }
     let permit = reserve_blocking_peer_io(blocking_peer_io)?;
     let name = host.name().to_owned();
@@ -1295,11 +1318,13 @@ async fn connect_host(
         })
     })
     .await
-    .map_err(|_| format!("cannot dial {name}"))??;
+    .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))?
+    .map_err(MeshFetchError::Peer)?;
     std_stream
         .set_nonblocking(true)
-        .map_err(|error| error.to_string())?;
-    let stream = TcpStream::from_std(std_stream).map_err(|error| error.to_string())?;
+        .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
+    let stream =
+        TcpStream::from_std(std_stream).map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
 }
@@ -1987,9 +2012,12 @@ async fn lookup_peer_narinfo(
                     back_off_mesh_peer(state, host, Instant::now());
                     continue;
                 };
-                if identity.size().get() == 0 || identity.size().get() > state.max_nar_bytes {
+                if identity.size().get() == 0 {
                     mesh_failed = true;
                     back_off_mesh_peer(state, host, Instant::now());
+                    continue;
+                }
+                if identity.size().get() > state.max_nar_bytes {
                     continue;
                 }
                 let route_id = nar_route_id(hash, identity);
@@ -2017,7 +2045,8 @@ async fn lookup_peer_narinfo(
                 return Some(normalized);
             }
             Ok(Ok(None)) => {}
-            Ok(Err(_)) => {
+            Ok(Err(MeshFetchError::LocalCapacity)) => {}
+            Ok(Err(MeshFetchError::Peer(_))) => {
                 mesh_failed = true;
                 back_off_mesh_peer(state, host, Instant::now());
             }
@@ -2101,12 +2130,14 @@ async fn lookup_peer_narinfo(
         if expected_identity.is_some_and(|expected| expected != identity) {
             continue;
         }
-        if identity.size().get() == 0
-            || identity.size().get() > state.max_nar_bytes
-            || representation.encoded_size().get() > state.max_encoded_nar_bytes
-        {
+        if identity.size().get() == 0 {
             mdns_failed = true;
             state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            continue;
+        }
+        if identity.size().get() > state.max_nar_bytes
+            || representation.encoded_size().get() > state.max_encoded_nar_bytes
+        {
             continue;
         }
         let Ok(upstream_url) = cache
@@ -2230,7 +2261,7 @@ async fn substituter_nar(
     let cached_route = locked(&state.routes).get(path, Instant::now());
     let route = match cached_route {
         Some(route) => route,
-        None if include_body => {
+        None => {
             let Some((store_hash, identity)) = parse_nar_route(path) else {
                 return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
             };
@@ -2297,7 +2328,6 @@ async fn substituter_nar(
             };
             route
         }
-        None => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
     };
     if !include_body {
         return write_nar_headers(stream, route.identity.size().get()).await;
@@ -2365,6 +2395,9 @@ async fn substituter_nar(
                 .ok_or_else(|| "mesh NAR deadline is out of range".to_owned())?;
             let mut opened = match http2_open(state, host, &route.upstream_url, deadline).await {
                 Ok(opened) if opened.status == 200 => opened,
+                Err(MeshFetchError::LocalCapacity) => {
+                    return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+                }
                 _ => {
                     invalidate_mesh_route(state, path, host);
                     return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
@@ -2862,7 +2895,7 @@ async fn ensure_usable(
     state: &MeshState,
     host: &MeshHost,
     deadline: tokio::time::Instant,
-) -> Result<(), String> {
+) -> Result<(), MeshFetchError> {
     if locked(&state.usable).contains(host.name()) {
         return Ok(());
     }
@@ -2872,7 +2905,10 @@ async fn ensure_usable(
             locked(&state.peer_backoff).remove(host.name());
             Ok(())
         }
-        None => Err(format!("mesh host {} has no cache info", host.name())),
+        None => Err(MeshFetchError::Peer(format!(
+            "mesh host {} has no cache info",
+            host.name()
+        ))),
     }
 }
 
@@ -2902,7 +2938,7 @@ async fn fetch_bytes(
     path: &str,
     limit: usize,
     deadline: tokio::time::Instant,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<Vec<u8>>, MeshFetchError> {
     match &state.fetch {
         FetchMode::Http => {
             let mut opened = http2_open(state, host, path, deadline).await?;
@@ -2910,21 +2946,23 @@ async fn fetch_bytes(
                 return Ok(None);
             }
             if opened.status != 200 {
-                return Err(format!(
+                return Err(MeshFetchError::Peer(format!(
                     "mesh host {} returned {} for {path}",
                     host.name(),
                     opened.status
-                ));
+                )));
             }
-            let body = read_limited(&mut opened, limit, deadline).await?;
+            let body = read_limited(&mut opened, limit, deadline)
+                .await
+                .map_err(MeshFetchError::Peer)?;
             Ok(Some(body))
         }
         #[cfg(test)]
-        FetchMode::Script(script) => match script(host, path)? {
+        FetchMode::Script(script) => match script(host, path).map_err(MeshFetchError::Peer)? {
             ScriptReply::Miss => Ok(None),
-            ScriptReply::Body(body) if body.len() > limit => {
-                Err("mesh response is too large".to_owned())
-            }
+            ScriptReply::Body(body) if body.len() > limit => Err(MeshFetchError::Peer(
+                "mesh response is too large".to_owned(),
+            )),
             ScriptReply::Body(body) => Ok(Some(body)),
         },
     }
@@ -2942,9 +2980,11 @@ async fn http2_open(
     host: &MeshHost,
     path: &str,
     deadline: tokio::time::Instant,
-) -> Result<H2Response, String> {
+) -> Result<H2Response, MeshFetchError> {
     let stream = connect_host(host, deadline, &state.blocking_peer_io).await?;
-    http2_exchange(stream, path, deadline).await
+    http2_exchange(stream, path, deadline)
+        .await
+        .map_err(MeshFetchError::Peer)
 }
 
 async fn http2_exchange(
@@ -3281,6 +3321,44 @@ mod tests {
 
     fn host(spec: &str) -> MeshHost {
         parse_host(spec).expect("host")
+    }
+
+    fn scripted_state(
+        hosts: Vec<MeshHost>,
+        fetch: FetchMode,
+        blocking_peer_io: Arc<Semaphore>,
+        max_nar_bytes: u64,
+    ) -> MeshState {
+        MeshState {
+            hosts,
+            own: own_hostname(),
+            allow: Mutex::new(NameAllow {
+                by_host: BTreeMap::new(),
+                refreshed: Instant::now(),
+                retry_soon: false,
+            }),
+            usable: Mutex::new(BTreeSet::new()),
+            peer_backoff: Mutex::new(BTreeMap::new()),
+            routes: Mutex::new(MeshRoutes::default()),
+            substituter_connections: Arc::new(Semaphore::new(1)),
+            peer_fetches: Arc::new(Semaphore::new(1)),
+            blocking_peer_io,
+            mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
+            mdns_catalog: Arc::new(MdnsCatalog::new(
+                Arc::new(Mutex::new(BTreeSet::new())),
+                None,
+                "127.0.0.1:9740".parse().unwrap(),
+            )),
+            peer_providers: Vec::new(),
+            fetch,
+            stall: Duration::from_secs(2),
+            max_nar_bytes,
+            max_encoded_nar_bytes: max_nar_bytes,
+            max_decoder_memory_bytes: 1024 * 1024,
+            local_storage: None,
+            metrics: Arc::new(crate::cache::metrics::Metrics::default()),
+            index: None,
+        }
     }
 
     #[test]
@@ -3855,6 +3933,145 @@ mod tests {
                 >= MIN_PEER_ATTEMPT_WINDOW - Duration::from_millis(10)
         );
         assert!(first_mesh_share < crowded_deadline);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_blocking_capacity_does_not_back_off_or_evict_mesh_route() {
+        let peer = host("peer=100.64.0.2");
+        let state = scripted_state(
+            vec![peer.clone()],
+            FetchMode::Http,
+            Arc::new(Semaphore::new(0)),
+            1024,
+        );
+        let identity = NarIdentity::new(NarHash::from_digest([7; 32]), NarSize::new(32));
+        let path = format!(
+            "/nar/{}",
+            nar_route_id(
+                &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
+                identity
+            )
+        );
+        locked(&state.routes).insert(
+            path.clone(),
+            MeshNarRoute {
+                provider: NarProvider::Mesh(peer.clone()),
+                upstream_url: "/nar/archive.nar".to_owned(),
+                identity,
+                representation: NarRepresentation::Raw(identity),
+            },
+            Instant::now(),
+        );
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &state, &path, true)
+            .await
+            .expect("return a miss while local I/O capacity is full");
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 404"));
+        assert!(locked(&state.routes).get(&path, Instant::now()).is_some());
+        assert!(!locked(&state.peer_backoff).contains_key(peer.name()));
+    }
+
+    #[tokio::test]
+    async fn oversized_mesh_narinfo_does_not_back_off_healthy_peer() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let identity = NarIdentity::new(NarHash::from_digest([8; 32]), NarSize::new(101));
+        let narinfo = crate::cache::narinfo::NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let narinfo_path = format!("/{}.narinfo", store.as_str());
+        let script_body = narinfo.clone();
+        let script: HostScript = Arc::new(move |_, path| {
+            Ok(ScriptReply::Body(if path == "/nix-cache-info" {
+                b"StoreDir: /nix/store\n".to_vec()
+            } else {
+                script_body.clone()
+            }))
+        });
+        let peer = host("peer=100.64.0.2");
+        let state = scripted_state(
+            vec![peer.clone()],
+            FetchMode::Script(script),
+            Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            100,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+
+        let result = lookup_peer_narinfo(&state, &store, &narinfo_path, None, deadline).await;
+
+        assert!(result.is_none());
+        assert!(locked(&state.peer_backoff).is_empty());
+        assert!(locked(&state.usable).contains(peer.name()));
+    }
+
+    #[tokio::test]
+    async fn head_recovers_evicted_mesh_route_without_fetching_nar() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let nar_bytes = b"the advertised NAR bytes";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(nar_bytes).into()),
+            NarSize::new(nar_bytes.len() as u64),
+        );
+        let narinfo = crate::cache::narinfo::NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let path = format!("/nar/{}", nar_route_id(&store, identity));
+        let narinfo_path = format!("/{}.narinfo", store.as_str());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let script_calls = Arc::clone(&calls);
+        let script_narinfo = narinfo.clone();
+        let script: HostScript = Arc::new(move |_, request_path| {
+            locked(&script_calls).push(request_path.to_owned());
+            match request_path {
+                "/nix-cache-info" => Ok(ScriptReply::Body(b"StoreDir: /nix/store\n".to_vec())),
+                path if path == narinfo_path => Ok(ScriptReply::Body(script_narinfo.clone())),
+                _ => Ok(ScriptReply::Miss),
+            }
+        });
+        let state = scripted_state(
+            vec![host("peer=100.64.0.2")],
+            FetchMode::Script(script),
+            Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            1024,
+        );
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &state, &path, false)
+            .await
+            .expect("recover route for HEAD");
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.ends_with(b"\r\n\r\n"));
+        assert_eq!(
+            *locked(&calls),
+            vec![
+                "/nix-cache-info".to_owned(),
+                format!("/{}.narinfo", store.as_str())
+            ]
+        );
     }
 
     #[tokio::test]
