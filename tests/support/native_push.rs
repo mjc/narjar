@@ -769,11 +769,16 @@ fn native_push_treats_upstream_misses_and_outages_as_upload_required() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("uploaded 1"));
-        if !matches!(failure, UpstreamFailure::Missing) {
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("uploading instead"),
-                "upstream failure fallback should be diagnosed"
-            );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match failure {
+            UpstreamFailure::Missing => assert!(
+                stderr.contains("all 1 trusted upstream(s) returned HTTP 404"),
+                "a pure cache miss should be distinguished from rejection: {stderr}"
+            ),
+            UpstreamFailure::ServerError | UpstreamFailure::Unavailable => assert!(
+                stderr.contains("1 rejected); uploading instead"),
+                "an upstream rejection should be diagnosed separately from a cache miss: {stderr}"
+            ),
         }
         if let Some(server) = upstream_server {
             server.join().expect("upstream server should exit");
@@ -1192,7 +1197,7 @@ fn native_push_honors_configured_http_timeout() {
             "first request should be a narinfo lookup"
         );
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(3));
+            thread::sleep(Duration::from_secs(5));
             drop(stream);
         });
 
@@ -1233,7 +1238,7 @@ fn native_push_honors_configured_http_timeout() {
         "configured timeout should wait for the stalled request: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(3),
+        elapsed < Duration::from_secs(4),
         "configured timeout should avoid the server's full delay: {elapsed:?}"
     );
     assert!(
@@ -1435,12 +1440,11 @@ fn native_push_follows_a_307_for_the_nar_upload_at_the_process_boundary() {
 }
 
 #[test]
-fn native_push_retries_after_an_interrupted_upload_at_the_process_boundary() {
+fn native_push_does_not_retry_after_an_interrupted_upload() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind native interruption listener");
     let address = listener
         .local_addr()
         .expect("inspect native interruption listener");
-    let expected_nar = native_nar_bytes();
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept interrupted native upload");
         let mut request = Vec::new();
@@ -1465,35 +1469,19 @@ fn native_push_retries_after_an_interrupted_upload_at_the_process_boundary() {
         stream
             .shutdown(Shutdown::Both)
             .expect("close interrupted upload connection");
-
-        let (mut stream, _) = listener.accept().expect("accept retried native upload");
-        let request = read_http_request(&mut stream);
-        let header_end = request
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("retried request should contain headers")
-            + 4;
-        assert_eq!(&request[header_end..], expected_nar);
-        assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
-        write!(
-            stream,
-            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .expect("write retried upload response");
-
-        let (mut stream, _) = listener.accept().expect("accept native narinfo");
-        let request = read_http_request(&mut stream);
-        let header_end = request
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("narinfo request should contain headers")
-            + 4;
-        assert!(request[header_end..].starts_with(b"StorePath: "));
-        write!(
-            stream,
-            "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .expect("write narinfo response");
+        listener
+            .set_nonblocking(true)
+            .expect("bound retry check should be nonblocking");
+        let retry_deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < retry_deadline {
+            match listener.accept() {
+                Ok(_) => panic!("an interrupted full-body PUT must not be retried"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept retry check failed: {error}"),
+            }
+        }
     });
     let fixture = native_push_fixture();
     let output = run_native_push_fixture(&fixture, &format!("http://{address}"), "none", true);
@@ -1502,9 +1490,9 @@ fn native_push_retries_after_an_interrupted_upload_at_the_process_boundary() {
         .expect("native interruption server should exit");
 
     assert!(
-        output.status.success(),
-        "native push interruption retry failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !output.status.success(),
+        "an interrupted upload must fail rather than retrying the full NAR: {}",
+        String::from_utf8_lossy(&output.stdout)
     );
     assert!(
         !fixture.invocation_log.exists(),

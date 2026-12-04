@@ -33,6 +33,10 @@ pub(crate) struct Push {
     #[arg(long, env = "NARJAR_PUSH_TIMEOUT_SECONDS", default_value_t = NonZeroU64::new(30).unwrap())]
     pub(super) timeout_seconds: NonZeroU64,
 
+    /// Maximum wait for the destination to return PUT response headers, in seconds.
+    #[arg(long, env = "NARJAR_PUSH_RESPONSE_TIMEOUT_SECONDS", default_value_t = NonZeroU64::new(600).unwrap())]
+    pub(super) response_timeout_seconds: NonZeroU64,
+
     /// Netrc file used for HTTP authentication.
     #[arg(long)]
     pub(super) netrc_file: Option<PathBuf>,

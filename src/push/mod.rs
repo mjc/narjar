@@ -159,6 +159,7 @@ struct NativeCopyOptions {
     ignore_conflicts: bool,
     compression: WireEncoding,
     timeout_seconds: NonZeroU64,
+    response_timeout_seconds: NonZeroU64,
     trusted_upstreams: TrustedUpstreams,
 }
 
@@ -177,6 +178,7 @@ impl NativeCopyOptions {
             ignore_conflicts: args.ignore_conflicts,
             compression: args.compression,
             timeout_seconds: args.timeout_seconds,
+            response_timeout_seconds: args.response_timeout_seconds,
             trusted_upstreams,
         })
     }
@@ -323,17 +325,24 @@ fn native_copy_paths(
 struct DestinationClient {
     base_url: HttpUrl,
     agent: Agent,
+    upload_agent: Agent,
+    response_timeout: Duration,
     authorization: Option<String>,
 }
 
 impl DestinationClient {
     fn new(options: &NativeCopyOptions) -> Result<Self, PushError> {
         let authorization = authorization_for_destination(options)?;
-        let agent =
-            crate::http_client::idle_agent(Duration::from_secs(options.timeout_seconds.get()));
+        let io_timeout = Duration::from_secs(options.timeout_seconds.get());
+        let response_timeout = Duration::from_secs(options.response_timeout_seconds.get());
+        let agent = crate::http_client::idle_agent(io_timeout);
+        let upload_agent =
+            crate::http_client::idle_agent_with_response_timeout(io_timeout, response_timeout);
         Ok(Self {
             base_url: options.target.clone(),
             agent,
+            upload_agent,
+            response_timeout,
             authorization,
         })
     }
@@ -348,22 +357,24 @@ impl DestinationClient {
         let nar_name = payload.file_name().to_string();
         let nar_url = self.base_url.endpoint(&["nar", &nar_name]);
         let nar_status = put(
-            &self.agent,
+            &self.upload_agent,
             &nar_url,
             payload.encoded_size().get(),
             "application/x-nix-nar",
             self.authorization.as_deref(),
+            self.response_timeout,
             || open_upload_reader(payload, info).map(ureq::SendBody::from_owned_reader),
         )?;
         self.accept_upload_response(UploadArtifact::Nar, info, nar_status)?;
 
         let narinfo = info.serialize(payload).map_err(|error| error.to_string())?;
         let narinfo_status = put(
-            &self.agent,
+            &self.upload_agent,
             &narinfo_url,
             narinfo.len() as u64,
             "text/x-nix-narinfo",
             self.authorization.as_deref(),
+            self.response_timeout,
             || Ok(narinfo.as_slice()),
         )?;
         self.accept_upload_response(UploadArtifact::Narinfo, info, narinfo_status)
@@ -514,9 +525,15 @@ mod tests {
         crate::http_client::tests::assert_redirect_retry_and_new_connections_keep_idle_timeouts(
             |agent| {
                 let url = "https://cache.example/nar".parse().unwrap();
-                super::transfer::put(agent, &url, 3, "application/x-nix-nar", None, || {
-                    Ok(b"nar".as_slice())
-                })
+                super::transfer::put(
+                    agent,
+                    &url,
+                    3,
+                    "application/x-nix-nar",
+                    None,
+                    Duration::from_secs(30),
+                    || Ok(b"nar".as_slice()),
+                )
                 .unwrap()
             },
         );
@@ -650,6 +667,7 @@ mod tests {
                     ignore_conflicts,
                     compression,
                     timeout_seconds: NonZeroU64::new(5).unwrap(),
+                    response_timeout_seconds: NonZeroU64::new(600).unwrap(),
                     trusted_upstreams: TrustedUpstreams::from_configuration(&[], &[]).unwrap(),
                 };
                 let client = DestinationClient {
@@ -659,6 +677,11 @@ mod tests {
                         .http_status_as_error(false)
                         .build()
                         .into(),
+                    upload_agent: crate::http_client::idle_agent_with_response_timeout(
+                        Duration::from_secs(5),
+                        Duration::from_secs(600),
+                    ),
+                    response_timeout: Duration::from_secs(600),
                     authorization: None,
                 };
                 let lookup = CacheLookup::new(
@@ -760,6 +783,11 @@ mod tests {
         let client = DestinationClient {
             base_url: http_url(format!("http://{address}")),
             agent,
+            upload_agent: crate::http_client::idle_agent_with_response_timeout(
+                Duration::from_secs(30),
+                Duration::from_secs(600),
+            ),
+            response_timeout: Duration::from_secs(600),
             authorization: None,
         };
         let result = client.accept_upload_response(
@@ -813,6 +841,11 @@ mod tests {
                 .http_status_as_error(false)
                 .build()
                 .into(),
+            upload_agent: crate::http_client::idle_agent_with_response_timeout(
+                Duration::from_secs(30),
+                Duration::from_secs(600),
+            ),
+            response_timeout: Duration::from_secs(600),
             authorization: None,
         };
 
@@ -949,6 +982,11 @@ mod tests {
                     .timeout_global(Some(Duration::from_secs(5)))
                     .build()
                     .into(),
+                upload_agent: crate::http_client::idle_agent_with_response_timeout(
+                    Duration::from_secs(5),
+                    Duration::from_secs(600),
+                ),
+                response_timeout: Duration::from_secs(600),
                 authorization: Some("dGVzdDp0b2tlbg==".to_owned()),
             };
             let upstreams = TrustedUpstreams::from_configuration(&[], &[]).unwrap();
@@ -1024,6 +1062,11 @@ mod tests {
                 .timeout_global(Some(Duration::from_secs(5)))
                 .build()
                 .into(),
+            upload_agent: crate::http_client::idle_agent_with_response_timeout(
+                Duration::from_secs(5),
+                Duration::from_secs(600),
+            ),
+            response_timeout: Duration::from_secs(600),
             authorization: None,
         };
         let lookup = CacheLookup::new(&client, DestinationNarinfoPolicy::ReuseExisting, &upstreams);
@@ -1331,6 +1374,7 @@ mod tests {
                 payload_size,
                 "application/x-nix-nar",
                 None,
+                Duration::from_secs(30),
                 || {
                     std::fs::File::open(payload.path())
                         .map(ureq::SendBody::from_owned_reader)
@@ -1432,6 +1476,7 @@ mod tests {
                 payload.as_file().metadata().unwrap().len(),
                 "application/x-nix-nar",
                 None,
+                Duration::from_secs(30),
                 || std::fs::File::open(payload.path())
                     .map_err(|error| super::PushError::new(error.to_string()))
             )
@@ -1520,6 +1565,7 @@ mod tests {
                 payload.as_file().metadata().unwrap().len(),
                 "application/x-nix-nar",
                 None,
+                Duration::from_secs(30),
                 || std::fs::File::open(payload.path())
                     .map_err(|error| super::PushError::new(error.to_string()))
             )
@@ -1533,6 +1579,7 @@ mod tests {
                 b"StorePath: /nix/store/test\n".len() as u64,
                 "text/x-nix-narinfo",
                 None,
+                Duration::from_secs(30),
                 || Ok(b"StorePath: /nix/store/test\n".as_slice())
             )
             .expect("narinfo content-type upload should succeed"),
@@ -1554,6 +1601,7 @@ mod tests {
         let push = Push::from_arg_matches(&matches).expect("push arguments should parse");
 
         assert_eq!(push.jobs.get(), 1);
+        assert_eq!(push.response_timeout_seconds.get(), 600);
     }
 
     #[test]
@@ -1587,6 +1635,26 @@ mod tests {
         let push = Push::from_arg_matches(&matches).expect("push arguments should parse");
 
         assert_eq!(push.timeout_seconds.get(), 7);
+    }
+
+    #[test]
+    fn push_accepts_a_distinct_response_timeout() {
+        let matches = Push::augment_args(Command::new("push"))
+            .try_get_matches_from([
+                "push",
+                "--to",
+                "https://cache.example",
+                "--timeout-seconds",
+                "30",
+                "--response-timeout-seconds",
+                "600",
+                "/run/current-system",
+            ])
+            .expect("push response timeout should parse");
+        let push = Push::from_arg_matches(&matches).expect("push arguments should parse");
+
+        assert_eq!(push.timeout_seconds.get(), 30);
+        assert_eq!(push.response_timeout_seconds.get(), 600);
     }
 
     #[test]

@@ -180,7 +180,10 @@ for native-store access and rooting.
 Netrc credentials are sent over HTTPS unless `--insecure-http` is supplied.
 That flag is needed for the local HTTP example above. Native HTTP requests have
 a 30-second DNS/connect and network inactivity timeout by default; change it
-with `--timeout-seconds`. Transfers can take longer while making progress.
+with `--timeout-seconds`. After sending each PUT, the client waits up to ten
+minutes for response headers by default; set `--response-timeout-seconds` or
+`NARJAR_PUSH_RESPONSE_TIMEOUT_SECONDS` to change that budget. The response
+wait is independent of the transfer timeout.
 
 Valid publications for the same full store path are skipped, even when a local
 build has a different NAR hash, size, or references. The first valid publication

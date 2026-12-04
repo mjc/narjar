@@ -39,7 +39,7 @@ impl RetryState {
         let (status, gateway, transport) = match kind {
             RequestKind::Get(LookupPurpose::Destination) => (2, 7, 2),
             RequestKind::Get(LookupPurpose::UpstreamProbe) => (0, 0, 0),
-            RequestKind::Put => (2, 2, 2),
+            RequestKind::Put => (2, 2, 0),
         };
         Self {
             status: 0..status,
@@ -190,7 +190,7 @@ pub(super) fn get_bounded(
 ) -> Result<GetResponse, PushError> {
     let (request_url, response) =
         send_with_retries(RequestKind::Get(purpose), url, |request_url| {
-            configure_request(agent.get(request_url.as_str()), authorization)
+            configure_request(agent.get(request_url.as_str()), authorization, None)
                 .call()
                 .map_err(|error| format!("GET {request_url} failed: {error}").into())
         })?;
@@ -252,12 +252,16 @@ fn resolve_response_redirect(
 fn configure_request<State>(
     request: RequestBuilder<State>,
     authorization: Option<&str>,
+    response_timeout: Option<Duration>,
 ) -> RequestBuilder<State> {
-    let request = request
+    let mut config = request
         .config()
         .max_redirects(0)
-        .http_status_as_error(false)
-        .build();
+        .http_status_as_error(false);
+    if let Some(timeout) = response_timeout {
+        config = config.timeout_recv_response(Some(timeout));
+    }
+    let request = config.build();
     match authorization {
         Some(authorization) => request.header("Authorization", format!("Basic {authorization}")),
         None => request,
@@ -270,15 +274,20 @@ pub(super) fn put<Body: AsSendBody>(
     content_length: u64,
     content_type: &str,
     authorization: Option<&str>,
+    response_timeout: Duration,
     mut open: impl FnMut() -> Result<Body, PushError>,
 ) -> Result<StatusCode, PushError> {
     let (url, response) = send_with_retries(RequestKind::Put, url, |upload_url| {
         let body = open()?;
-        configure_request(agent.put(upload_url.as_str()), authorization)
-            .header("Content-Type", content_type)
-            .header("Content-Length", content_length.to_string())
-            .send(body)
-            .map_err(|error| PushError::new(format!("PUT {upload_url} failed: {error}")))
+        configure_request(
+            agent.put(upload_url.as_str()),
+            authorization,
+            Some(response_timeout),
+        )
+        .header("Content-Type", content_type)
+        .header("Content-Length", content_length.to_string())
+        .send(body)
+        .map_err(|error| PushError::new(format!("PUT {upload_url} failed: {error}")))
     })?;
     finish_upload_response(&url, response)
 }
@@ -323,6 +332,156 @@ mod tests {
             None,
             "an optional probe must not wait for Retry-After"
         );
+    }
+
+    #[test]
+    fn put_open_and_transport_failures_are_not_retried() {
+        let url: HttpUrl = "http://cache.example/nar".parse().unwrap();
+        let mut opens = 0;
+        let error = put(
+            &Agent::new_with_defaults(),
+            &url,
+            3,
+            "application/x-nix-nar",
+            None,
+            Duration::from_secs(1),
+            || {
+                opens += 1;
+                Err::<&[u8], _>(PushError::new("local upload source disappeared"))
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(opens, 1);
+        assert!(error.contains("local upload source disappeared"));
+
+        let mut requests = 0;
+        let error = send_with_retries(RequestKind::Put, &url, |_| {
+            requests += 1;
+            Err(PushError::new("response was lost after upload"))
+        })
+        .unwrap_err();
+        assert_eq!(requests, 1);
+        assert!(error.contains("response was lost after upload"));
+    }
+
+    #[test]
+    fn put_response_headers_use_a_separate_total_budget() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+            time::Instant,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(body, b"nar");
+            thread::sleep(Duration::from_millis(250));
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        });
+
+        let agent = crate::http_client::idle_agent_with_response_timeout(
+            Duration::from_millis(100),
+            Duration::from_secs(1),
+        );
+        let started = Instant::now();
+        let status = put(
+            &agent,
+            &format!("http://{address}/nar").parse().unwrap(),
+            3,
+            "application/x-nix-nar",
+            None,
+            Duration::from_secs(1),
+            || Ok(b"nar".as_slice()),
+        )
+        .expect("response arriving after idle timeout should succeed");
+
+        server.join().unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(started.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[test]
+    fn put_response_header_budget_expires_without_retrying_the_upload() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            thread::sleep(Duration::from_millis(250));
+            let _ = reader.get_mut().write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+
+        let agent = crate::http_client::idle_agent_with_response_timeout(
+            Duration::from_secs(1),
+            Duration::from_millis(100),
+        );
+        let error = put(
+            &agent,
+            &format!("http://{address}/nar").parse().unwrap(),
+            3,
+            "application/x-nix-nar",
+            None,
+            Duration::from_millis(100),
+            || Ok(b"nar".as_slice()),
+        )
+        .expect_err("a response beyond the configured response budget should fail");
+
+        server.join().unwrap();
+        assert!(error.contains("receive response"), "{error}");
     }
 
     #[test]
