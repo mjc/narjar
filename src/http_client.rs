@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::{
     Agent, Timeout,
@@ -58,6 +58,7 @@ impl Connector<Box<dyn Transport>> for IdleConnector {
         Ok(chained.map(|inner| IdleTransport {
             inner,
             timeout: self.timeout,
+            response_deadline: None,
         }))
     }
 }
@@ -66,6 +67,7 @@ impl Connector<Box<dyn Transport>> for IdleConnector {
 struct IdleTransport {
     inner: Box<dyn Transport>,
     timeout: Duration,
+    response_deadline: Option<Instant>,
 }
 
 impl Transport for IdleTransport {
@@ -74,6 +76,9 @@ impl Transport for IdleTransport {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if timeout.reason != Timeout::RecvResponse {
+            self.response_deadline = None;
+        }
         self.inner.transmit_output(
             amount,
             idle_timeout(timeout, self.timeout, Timeout::SendBody),
@@ -81,6 +86,7 @@ impl Transport for IdleTransport {
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let timeout = self.response_timeout(timeout)?;
         self.inner
             .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody))
     }
@@ -91,6 +97,38 @@ impl Transport for IdleTransport {
 
     fn is_tls(&self) -> bool {
         self.inner.is_tls()
+    }
+}
+
+impl IdleTransport {
+    fn response_timeout(&mut self, supplied: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        if supplied.reason != Timeout::RecvResponse {
+            self.response_deadline = None;
+            return Ok(supplied);
+        }
+
+        let TransportDuration::Exact(after) = supplied.after else {
+            return Ok(supplied);
+        };
+        let deadline = match self.response_deadline {
+            Some(deadline) => deadline,
+            None => {
+                let Some(deadline) = Instant::now().checked_add(after) else {
+                    return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+                };
+                self.response_deadline = Some(deadline);
+                deadline
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
+
+        Ok(NextTimeout {
+            after: remaining.min(after).into(),
+            reason: Timeout::RecvResponse,
+        })
     }
 }
 

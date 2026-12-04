@@ -1281,13 +1281,27 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /nar/"));
             thread::sleep(Duration::from_millis(1500));
-            write!(
+            let _ = write!(
                 stream,
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .expect("write delayed NAR response");
+            );
 
-            let (mut stream, _) = listener.accept().expect("accept narinfo upload");
+            listener
+                .set_nonblocking(true)
+                .expect("make narinfo accept nonblocking");
+            let accept_deadline = Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            return Err("timed out waiting for narinfo upload".to_owned());
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => return Err(format!("accept narinfo upload: {error}")),
+                }
+            };
             let request = read_http_request(&mut stream);
             assert!(String::from_utf8_lossy(&request).starts_with("PUT /"));
             write!(
@@ -1295,6 +1309,7 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
                 "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .expect("write narinfo response");
+            Ok::<(), String>(())
         });
 
         let fixture = native_push_fixture();
@@ -1309,12 +1324,13 @@ fn native_push_uses_put_response_timeout_from_cli_and_environment() {
                 ..NativePushRunOptions::default()
             },
         );
-        server.join().expect("response timeout server should exit");
+        let server_result = server.join().expect("response timeout server should exit");
         assert!(
             output.status.success(),
             "the dedicated response timeout should permit a delayed PUT response: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        server_result.expect("response timeout server should receive the follow-up request");
     }
 }
 

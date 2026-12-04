@@ -58,6 +58,7 @@ struct RecordedTransport {
     tls: bool,
     open: bool,
     stall_send: bool,
+    receive_delay: Duration,
 }
 
 impl RecordedTransport {
@@ -69,6 +70,7 @@ impl RecordedTransport {
             tls: true,
             open: false,
             stall_send: false,
+            receive_delay: Duration::ZERO,
         }
     }
 }
@@ -92,6 +94,7 @@ impl Transport for RecordedTransport {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         self.calls.lock().unwrap().push(IoCall::Receive(timeout));
+        thread::sleep(self.receive_delay);
         if self.response.is_empty() {
             assert!(!timeout.after.is_not_happening());
             return Err(ureq::Error::Timeout(timeout.reason));
@@ -114,6 +117,60 @@ impl Transport for RecordedTransport {
 }
 
 #[test]
+fn tls_reads_share_one_absolute_response_header_deadline() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut inner = RecordedTransport::new(b"response", Arc::clone(&calls));
+    inner.receive_delay = Duration::from_millis(20);
+    let mut transport = IdleTransport {
+        inner: Box::new(inner),
+        timeout: IDLE,
+        response_deadline: None,
+    };
+    let supplied = NextTimeout {
+        after: Duration::from_millis(300).into(),
+        reason: Timeout::RecvResponse,
+    };
+
+    transport.await_input(supplied).expect("first TLS read");
+    transport.await_input(supplied).expect("second TLS read");
+
+    let calls = calls.lock().unwrap();
+    let [IoCall::Receive(first), IoCall::Receive(second)] = calls.as_slice() else {
+        panic!("expected two reads from one TLS operation, got {calls:?}");
+    };
+    assert_eq!(first.reason, Timeout::RecvResponse);
+    assert_eq!(second.reason, Timeout::RecvResponse);
+    assert!(
+        second.after < first.after,
+        "each TLS socket read must consume the same response deadline: {first:?} then {second:?}"
+    );
+}
+
+#[test]
+fn tls_reads_fail_after_the_response_header_deadline() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut transport = IdleTransport {
+        inner: Box::new(RecordedTransport::new(b"response", Arc::clone(&calls))),
+        timeout: IDLE,
+        response_deadline: Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .expect("one second ago is representable"),
+        ),
+    };
+    let supplied = NextTimeout {
+        after: Duration::from_millis(20).into(),
+        reason: Timeout::RecvResponse,
+    };
+
+    assert!(matches!(
+        transport.await_input(supplied),
+        Err(ureq::Error::Timeout(Timeout::RecvResponse))
+    ));
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn connection_deadlines_do_not_limit_transfer_phases() {
     let agent = idle_agent(IDLE);
     let timeouts = agent.config().timeouts();
@@ -131,6 +188,7 @@ fn every_io_gets_a_fresh_idle_budget_without_relaxing_stricter_deadlines() {
     let mut transport = IdleTransport {
         inner: Box::new(RecordedTransport::new(b"abcdef", calls.clone())),
         timeout: IDLE,
+        response_deadline: None,
     };
     let supplied = [
         NO_DEADLINE,
@@ -196,6 +254,7 @@ fn transport_keeps_tls_and_pool_liveness_flags() {
             let mut transport = IdleTransport {
                 inner: Box::new(inner),
                 timeout: IDLE,
+                response_deadline: None,
             };
             assert_eq!(transport.is_tls(), tls);
             assert_eq!(transport.is_open(), open);
@@ -210,6 +269,7 @@ fn stalled_writes_and_reads_propagate_timeout_errors() {
     let mut transport = IdleTransport {
         inner: Box::new(inner),
         timeout: IDLE,
+        response_deadline: None,
     };
     assert!(matches!(
         transport.transmit_output(0, NO_DEADLINE),
