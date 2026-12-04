@@ -3455,6 +3455,7 @@ mod tests {
             discovery::advertisement::{AdvertisedCache, CacheOrigin, SetupPage},
         };
         use narjar::nar_encode::{Encoder, Event};
+        use narjar::object::CompressionCodec;
 
         let mut encoder = Encoder::new(Vec::new()).expect("NAR encoder");
         encoder
@@ -3472,6 +3473,13 @@ mod tests {
             NarHash::from_digest(summary.raw_sha256),
             summary.raw_size.into(),
         );
+        let mut encoded = Vec::new();
+        let encoded_identity = crate::cache::nar_compression::encode_and_measure_nar(
+            CompressionCodec::Zstd,
+            &mut encoded,
+            |writer| writer.write_all(&raw),
+        )
+        .expect("compress NAR");
         let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").expect("store hash");
         let metadata = NarInfoMetadata::from_store_metadata(
             format!("/nix/store/{}-package", store.as_str()),
@@ -3483,8 +3491,26 @@ mod tests {
         )
         .expect("narinfo metadata");
         let narinfo = metadata
-            .serialize(NarRepresentation::Raw(identity))
+            .serialize(NarRepresentation::compressed(encoded_identity, identity))
             .expect("serialize narinfo");
+        let mismatched_store =
+            StoreHash::parse("1123456789abcdfghijklmnpqrsvwxyz").expect("mismatched store hash");
+        let mismatched_identity =
+            NarIdentity::new(identity.hash(), (identity.size().get() - 1).into());
+        let mismatched_narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", mismatched_store.as_str()),
+            None,
+            None,
+            mismatched_identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("mismatched narinfo metadata")
+        .serialize(NarRepresentation::compressed(
+            encoded_identity,
+            mismatched_identity,
+        ))
+        .expect("mismatched narinfo");
 
         let provider = TcpListener::bind("127.0.0.1:0").await.expect("provider");
         let provider_addr = provider.local_addr().expect("provider address");
@@ -3509,9 +3535,17 @@ mod tests {
             },
         );
 
-        let provider_raw = raw.clone();
+        let provider_encoded = encoded.clone();
         let provider_task = tokio::spawn(async move {
-            for (index, body) in [narinfo, provider_raw].into_iter().enumerate() {
+            for (index, body) in [
+                narinfo,
+                provider_encoded.clone(),
+                mismatched_narinfo,
+                provider_encoded,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let (mut stream, _) = provider.accept().await.expect("accept provider request");
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
@@ -3520,7 +3554,7 @@ mod tests {
                     assert_ne!(count, 0, "request headers must complete");
                     request.extend_from_slice(&buffer[..count]);
                 }
-                let header = if index == 1 {
+                let header = if matches!(index, 1 | 3) {
                     "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n".to_owned()
                 } else {
                     format!(
@@ -3558,7 +3592,7 @@ mod tests {
             stall: Duration::from_secs(2),
             max_nar_bytes: 1024 * 1024,
             max_encoded_nar_bytes: 1024 * 1024,
-            max_decoder_memory_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 64 * 1024 * 1024,
             local_storage: None,
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
@@ -3597,6 +3631,46 @@ mod tests {
         let (headers, served) = split_http_response(&response);
         assert!(headers.starts_with(b"HTTP/1.1 200"));
         assert_eq!(served, raw);
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_narinfo(
+            &mut server,
+            &state,
+            &format!("/{}.narinfo", mismatched_store.as_str()),
+            true,
+        )
+        .await
+        .expect("serve compressed narinfo with wrong logical size");
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read narinfo");
+        let (_, normalized) = split_http_response(&response);
+        let route = std::str::from_utf8(normalized)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: nar/"))
+            .expect("opaque route");
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &state, &format!("/nar/{route}"), true)
+            .await
+            .expect("serve mismatched NAR");
+        drop(server);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("read short NAR");
+        let (headers, served) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert!(std::str::from_utf8(headers).unwrap().contains(&format!(
+            "content-length: {}",
+            mismatched_identity.size().get()
+        )));
+        assert!(served.len() < mismatched_identity.size().get() as usize);
         provider_task.await.expect("provider task");
     }
 
