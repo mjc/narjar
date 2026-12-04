@@ -595,6 +595,7 @@ fn run_with_capacity_measurement(
     report.physical_space = physical.report(after);
     if mode == GcMode::Apply {
         retention::record_pressure_cycle(&storage.root, thresholds, &report.physical_space);
+        storage.expire_elapsed_publication_records(SystemTime::now())?;
     }
     report.target_met = target_bytes.is_none_or(|target| report.after_bytes <= target)
         && report.physical_space.target_met()

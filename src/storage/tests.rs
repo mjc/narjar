@@ -4936,6 +4936,155 @@ fn concurrent_publication_records_create_private_indexes_and_serialize_updates()
 }
 
 #[test]
+fn publication_records_do_not_block_independent_stores_during_publication() {
+    use std::sync::mpsc;
+
+    let (_directory, storage) = flat_storage_fixture();
+    let store_a = StoreHash::parse(&"1".repeat(32)).unwrap();
+    let store_b = StoreHash::parse(&"2".repeat(32)).unwrap();
+    let store_c = StoreHash::parse(&"3".repeat(32)).unwrap();
+    let now = SystemTime::now();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (read_tx, read_rx) = mpsc::channel();
+    let (write_tx, write_rx) = mpsc::channel();
+
+    let result = std::thread::scope(|scope| {
+        let storage = &storage;
+        let publisher = scope.spawn(move || {
+            storage.remember_publication_with_checkpoint(
+                &store_a,
+                &format!("/nix/store/{}-first", store_a.as_str()),
+                None,
+                None,
+                now,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                },
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("publisher reached checkpoint");
+
+        scope.spawn(move || {
+            let outcome = storage.publication_record(&store_b, now);
+            let _ = read_tx.send(outcome);
+        });
+        scope.spawn(move || {
+            let outcome = storage.remember_publication(
+                &store_c,
+                &format!("/nix/store/{}-third", store_c.as_str()),
+                None,
+                None,
+                now,
+            );
+            let _ = write_tx.send(outcome);
+        });
+
+        let read_outcome = read_rx.recv_timeout(Duration::from_secs(2));
+        let write_outcome = write_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let publish_outcome = publisher.join().unwrap();
+        (read_outcome, write_outcome, publish_outcome)
+    });
+
+    assert!(
+        result
+            .0
+            .expect("unrelated record lookup did not block")
+            .unwrap()
+            .is_none()
+    );
+    result
+        .1
+        .expect("unrelated record publication did not block")
+        .expect("unrelated publication succeeded");
+    result.2.expect("paused publication succeeded");
+}
+
+#[test]
+fn remember_and_remove_publication_ignore_unrelated_records_while_gc_expires_them() {
+    let (directory, storage) = flat_storage_fixture();
+    let now = SystemTime::now();
+    let eight_days = Duration::from_secs(8 * 24 * 60 * 60);
+    let expired_store = StoreHash::parse(&"4".repeat(32)).unwrap();
+    let active_store = StoreHash::parse(&"5".repeat(32)).unwrap();
+    let expired_nar = NarFileName::raw(NarHash::from_digest([9; 32]));
+    let records_dir = directory.path().join(super::publication_record::DIRECTORY);
+
+    storage
+        .remember_publication(
+            &expired_store,
+            &format!("/nix/store/{}-expired", expired_store.as_str()),
+            None,
+            Some(expired_nar),
+            now - eight_days,
+        )
+        .unwrap();
+    storage
+        .note_publication_removed(&expired_store, now - eight_days)
+        .unwrap();
+
+    // An unrelated malformed record must not affect O(1) publication of active_store.
+    let corrupt_store = StoreHash::parse(&"6".repeat(32)).unwrap();
+    let corrupt_path = records_dir.join(corrupt_store.as_str());
+    private_file(&corrupt_path, b"corrupt\n").unwrap();
+
+    storage
+        .remember_publication(
+            &active_store,
+            &format!("/nix/store/{}-active", active_store.as_str()),
+            None,
+            None,
+            now,
+        )
+        .expect("remember_publication must not scan unrelated records");
+    storage
+        .note_publication_removed(&active_store, now)
+        .expect("note_publication_removed must not scan unrelated records");
+
+    assert!(
+        records_dir.join(expired_store.as_str()).is_file(),
+        "remember_publication and removal must not scan and unlink unrelated records"
+    );
+
+    std::fs::remove_file(&corrupt_path).unwrap();
+    let trusted =
+        crate::cache::narinfo::TrustedPublicKeys::load(&Directory::open(directory.path()).unwrap())
+            .unwrap();
+    let options = super::gc::GcOptions {
+        retention: Default::default(),
+        max_bytes: None,
+        target_bytes: Some(0),
+        max_age: None,
+        min_age: Duration::ZERO,
+        protected_roots: Default::default(),
+        mode: super::gc::GcMode::Apply,
+        backend: StorageBackend::Flat,
+    };
+    super::gc::run_online(options, &storage, &trusted).unwrap();
+
+    assert!(
+        !records_dir.join(expired_store.as_str()).exists(),
+        "GC apply must sweep elapsed publication records"
+    );
+    assert!(
+        !directory
+            .path()
+            .join(super::publication_record::NAR_NAMES)
+            .join(expired_nar.to_string())
+            .exists(),
+        "GC apply must sweep expired nar name index entries"
+    );
+    assert!(
+        records_dir.join(active_store.as_str()).is_file(),
+        "GC apply must keep non-expired removed publication records"
+    );
+}
+
+#[test]
 fn recent_fetch_failures_keep_seven_days_and_a_bounded_private_log() {
     use std::time::UNIX_EPOCH;
 

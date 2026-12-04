@@ -5,7 +5,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use super::{NarFileName, Storage, StorageError, StoreHash};
+use super::{NarFileName, Storage, StorageError, StoreHash, state::publication_lock_for_key};
 use crate::cache::{
     filesystem::{
         FilePrivacy, PreparedFile, create_private_directory_at, open_directory_at, open_regular_at,
@@ -37,14 +37,39 @@ impl Storage {
         nar_file: Option<NarFileName>,
         now: SystemTime,
     ) -> Result<(), StorageError> {
+        self.remember_publication_inner(store, store_path, writer, nar_file, now, || ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn remember_publication_with_checkpoint(
+        &self,
+        store: &StoreHash,
+        store_path: &str,
+        writer: Option<&str>,
+        nar_file: Option<NarFileName>,
+        now: SystemTime,
+        before_write: impl FnOnce(),
+    ) -> Result<(), StorageError> {
+        self.remember_publication_inner(store, store_path, writer, nar_file, now, before_write)
+    }
+
+    fn remember_publication_inner(
+        &self,
+        store: &StoreHash,
+        store_path: &str,
+        writer: Option<&str>,
+        nar_file: Option<NarFileName>,
+        now: SystemTime,
+        before_write: impl FnOnce(),
+    ) -> Result<(), StorageError> {
         if !single_line(store_path) {
             return Err(invalid("publication store path is not a single line"));
         }
-        let _guard = self
-            .publication_records
+        let store_lock = publication_lock_for_key(&self.publication_record_locks, *store);
+        let _store_guard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.expire_elapsed_records_locked(now)?;
+        before_write();
         let existing = self.publication_record_at(store)?;
         let writer = match writer {
             Some(label) if valid_label(label) => Some(label.to_owned()),
@@ -69,10 +94,16 @@ impl Storage {
         let Some(name) = nar_file else {
             return Ok(());
         };
-        let name = name.to_string();
-        write_nar_name(self, &name, store)?;
-        if let Some(previous) = previous_name.filter(|previous| previous != &name) {
-            unlink_nar_name_if_owner(self, &previous, store)?;
+        let name_str = name.to_string();
+        {
+            let nar_lock = publication_lock_for_key(&self.publication_nar_name_locks, name);
+            let _nar_guard = nar_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            write_nar_name(self, &name_str, store)?;
+        }
+        if let Some(previous) = previous_name.filter(|previous| previous != &name_str) {
+            self.unlink_nar_name_if_owner_locked(&previous, store)?;
         }
         Ok(())
     }
@@ -82,27 +113,34 @@ impl Storage {
         name: NarFileName,
         now: SystemTime,
     ) -> Result<Option<(StoreHash, PublicationRecord)>, StorageError> {
-        let _guard = self
-            .publication_records
+        let name_str = name.to_string();
+        let store = {
+            let nar_lock = publication_lock_for_key(&self.publication_nar_name_locks, name);
+            let _nar_guard = nar_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(directory) = open_private_directory(&self.root_directory()?, NAR_NAMES)?
+            else {
+                return Ok(None);
+            };
+            let file = match open_regular_at(&directory, OsStr::new(&name_str)) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            validate_private_file(&file)?;
+            read_nar_owner(&file)?
+        };
+        let store_lock = publication_lock_for_key(&self.publication_record_locks, store);
+        let _store_guard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = name.to_string();
-        let Some(directory) = open_private_directory(&self.root_directory()?, NAR_NAMES)? else {
-            return Ok(None);
-        };
-        let file = match open_regular_at(&directory, OsStr::new(&name)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        validate_private_file(&file)?;
-        let store = read_nar_owner(&file)?;
         let Some(record) = self.publication_record_locked(&store, now)? else {
-            unlink_nar_name_if_owner(self, &name, &store)?;
+            self.unlink_nar_name_if_owner_locked(&name_str, &store)?;
             return Ok(None);
         };
-        if record.nar_file.as_deref() != Some(name.as_str()) {
-            unlink_nar_name_if_owner(self, &name, &store)?;
+        if record.nar_file.as_deref() != Some(name_str.as_str()) {
+            self.unlink_nar_name_if_owner_locked(&name_str, &store)?;
             return Ok(None);
         }
         Ok(Some((store, record)))
@@ -113,11 +151,10 @@ impl Storage {
         store: &StoreHash,
         now: SystemTime,
     ) -> Result<(), StorageError> {
-        let _guard = self
-            .publication_records
+        let store_lock = publication_lock_for_key(&self.publication_record_locks, *store);
+        let _store_guard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.expire_elapsed_records_locked(now)?;
         let Some(mut record) = self.publication_record_at(store)? else {
             return Ok(());
         };
@@ -133,8 +170,8 @@ impl Storage {
         store: &StoreHash,
         now: SystemTime,
     ) -> Result<Option<PublicationRecord>, StorageError> {
-        let _guard = self
-            .publication_records
+        let store_lock = publication_lock_for_key(&self.publication_record_locks, *store);
+        let _store_guard = store_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.publication_record_locked(store, now)
@@ -162,12 +199,15 @@ impl Storage {
             }
         }
         if let Some(name) = &record.nar_file {
-            unlink_nar_name_if_owner(self, name, store)?;
+            self.unlink_nar_name_if_owner_locked(name, store)?;
         }
         Ok(None)
     }
 
-    fn expire_elapsed_records_locked(&self, now: SystemTime) -> Result<(), StorageError> {
+    pub(super) fn expire_elapsed_publication_records(
+        &self,
+        now: SystemTime,
+    ) -> Result<(), StorageError> {
         let Some(directory) = open_private_directory(&self.root_directory()?, DIRECTORY)? else {
             return Ok(());
         };
@@ -178,7 +218,24 @@ impl Storage {
             let Ok(store) = StoreHash::parse(name) else {
                 continue;
             };
-            self.publication_record_locked(&store, now)?;
+            self.publication_record(&store, now)?;
+        }
+        Ok(())
+    }
+
+    fn unlink_nar_name_if_owner_locked(
+        &self,
+        name: &str,
+        store: &StoreHash,
+    ) -> Result<(), StorageError> {
+        if let Ok(parsed) = NarFileName::parse(name) {
+            let nar_lock = publication_lock_for_key(&self.publication_nar_name_locks, parsed);
+            let _nar_guard = nar_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            unlink_nar_name_if_owner(self, name, store)?;
+        } else {
+            unlink_nar_name_if_owner(self, name, store)?;
         }
         Ok(())
     }
@@ -216,6 +273,13 @@ impl Storage {
 
 fn ensure_private_directory(storage: &Storage, name: &str) -> Result<File, StorageError> {
     let root = storage.root_directory()?;
+    if let Some(directory) = open_private_directory(&root, name)? {
+        return Ok(directory);
+    }
+    let _guard = storage
+        .publication_record_dirs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(directory) = open_private_directory(&root, name)? {
         return Ok(directory);
     }
