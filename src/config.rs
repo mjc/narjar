@@ -540,7 +540,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
             || args.store_mesh_listen.is_some()
             || args.peer_substituter_mdns
         {
-            return Err("store mesh requires a unix host".to_owned());
+            return Err("the peer substituter requires a unix host".to_owned());
         }
         #[cfg(unix)]
         let peer_share = peer_share_settings(&args)?;

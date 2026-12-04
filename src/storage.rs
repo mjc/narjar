@@ -16,6 +16,7 @@ pub(crate) mod chunk_store;
 pub(crate) mod chunked;
 #[path = "storage/collection.rs"]
 mod collection;
+pub(crate) use collection::ONLINE_GC_GRACE;
 #[path = "storage/compression.rs"]
 mod compression;
 #[path = "storage/directory.rs"]
@@ -115,7 +116,7 @@ pub(crate) fn receive_peer_nar<R: std::io::Read, W: std::io::Write>(
         source,
         representation.file_name(),
         representation.encoded_size().get(),
-        max_nar_bytes,
+        max_nar_bytes.min(representation.identity().size().get()),
         publication::DecoderMemoryLimit::new(max_decoder_memory_bytes),
         destination,
     )?;

@@ -503,6 +503,9 @@ impl<'text> NarInfoDocument<'text> {
         unknown_fields: UnknownFieldHandling,
     ) -> Result<Self, NarInfoError> {
         let (name, value) = line.split_once(':').ok_or(NarInfoError)?;
+        if matches!(&unknown_fields, UnknownFieldHandling::Reject) && !value.starts_with(' ') {
+            return Err(NarInfoError);
+        }
         let value = value.strip_prefix(' ').unwrap_or(value);
         let Some(field) = NarInfoLineField::parse(name) else {
             return match unknown_fields {
@@ -537,6 +540,9 @@ impl<'text> NarInfoDocument<'text> {
     }
 
     fn named_signatures(&self) -> Result<Vec<NamedSignature>, NarInfoError> {
+        if self.signature_values.is_empty() {
+            return Err(NarInfoError);
+        }
         self.signature_values
             .iter()
             .copied()
@@ -1148,6 +1154,7 @@ mod tests {
         let text = "StorePath: /nix/store/example\nX-Cache-Extension: stable\n";
         assert!(NarInfoDocument::parse(text).is_err());
         assert!(NarInfoDocument::parse_external(text).is_ok());
+        assert!(NarInfoDocument::parse("StorePath:/nix/store/example\n").is_err());
 
         let duplicate = "StorePath: /nix/store/first\nStorePath: /nix/store/second\n";
         assert!(NarInfoDocument::parse_external(duplicate).is_err());
@@ -1203,7 +1210,7 @@ mod tests {
             .expect("empty optional metadata fields are absent");
         assert!(metadata.deriver.is_none());
         assert!(metadata.content_address.is_none());
-        assert!(document.named_signatures().unwrap().is_empty());
+        assert!(document.named_signatures().is_err());
 
         let signature = BASE64.encode(&[0; 64]);
         let with_signatures = format!("{base}Sig: first:{signature}\nSig: second:{signature}\n");
