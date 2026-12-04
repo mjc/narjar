@@ -87,8 +87,17 @@ impl Transport for IdleTransport {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
         let timeout = self.response_timeout(timeout)?;
-        self.inner
-            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody))
+        let result = self
+            .inner
+            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody));
+        if timeout.reason == Timeout::RecvResponse
+            && self
+                .response_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
+        result
     }
 
     fn is_open(&mut self) -> bool {

@@ -171,6 +171,28 @@ fn tls_reads_fail_after_the_response_header_deadline() {
 }
 
 #[test]
+fn tls_reads_that_finish_after_the_response_header_deadline_return_timeout() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut inner = RecordedTransport::new(b"response", Arc::clone(&calls));
+    inner.receive_delay = Duration::from_millis(20);
+    let mut transport = IdleTransport {
+        inner: Box::new(inner),
+        timeout: IDLE,
+        response_deadline: None,
+    };
+    let supplied = NextTimeout {
+        after: Duration::from_millis(5).into(),
+        reason: Timeout::RecvResponse,
+    };
+
+    assert!(matches!(
+        transport.await_input(supplied),
+        Err(ureq::Error::Timeout(Timeout::RecvResponse))
+    ));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn connection_deadlines_do_not_limit_transfer_phases() {
     let agent = idle_agent(IDLE);
     let timeouts = agent.config().timeouts();
