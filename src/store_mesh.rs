@@ -13,23 +13,36 @@ use std::{
     future::poll_fn,
     io::{self, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
 
-use crate::{cache::narinfo::MAX_NARINFO_BYTES, cache::storage::StoreHash, peer_share::ShareIndex};
+use crate::{
+    cache::{
+        narinfo::{MAX_NARINFO_BYTES, NarInfoClaims},
+        object::{NarHash, NarIdentity},
+        storage::StoreHash,
+    },
+    peer_share::ShareIndex,
+};
 
 pub(crate) const DEFAULT_PORT: u16 = 9722;
 pub(crate) const SUBSTITUTER_PORT: u16 = 9740;
 const NAR_CHUNK: usize = 16 * 1024;
-const CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
+const SUBSTITUTER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 35\n";
+const MESH_LISTENER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
+const NAR_TAIL_BYTES: usize = 64 * 1024;
 const OUTSIDE_TAILSCALE: &str = "mesh address is outside the tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
@@ -276,10 +289,18 @@ struct MeshState {
     own: Vec<u8>,
     allow: Mutex<NameAllow>,
     usable: Mutex<BTreeSet<String>>,
-    routes: Mutex<BTreeMap<String, MeshHost>>,
+    routes: Mutex<BTreeMap<String, MeshNarRoute>>,
+    next_route: AtomicU64,
     fetch: FetchMode,
     stall: Duration,
     index: Option<Arc<ShareIndex>>,
+}
+
+#[derive(Clone)]
+struct MeshNarRoute {
+    host: MeshHost,
+    upstream_path: String,
+    identity: NarIdentity,
 }
 
 pub(crate) struct StoreMesh {
@@ -346,6 +367,7 @@ impl StoreMesh {
             allow: Mutex::new(allow),
             usable: Mutex::new(BTreeSet::new()),
             routes: Mutex::new(BTreeMap::new()),
+            next_route: AtomicU64::new(0),
             fetch,
             stall: settings.stall_timeout,
             index: share,
@@ -611,7 +633,7 @@ async fn handle_request(
             &mut respond,
             http::StatusCode::OK,
             "text/x-nix-cache-info",
-            CACHE_INFO,
+            MESH_LISTENER_CACHE_INFO,
             stall,
         )
         .await;
@@ -893,8 +915,8 @@ async fn serve_substituter(
 }
 
 async fn handle_substituter(mut stream: TcpStream, state: &MeshState) -> Result<(), String> {
-    let asked = match read_substituter_path(&mut stream, state.stall).await {
-        Ok(path) => path,
+    let request = match read_substituter_request(&mut stream, state.stall).await {
+        Ok(request) => request,
         Err(error) => {
             let _ = write_fixed(
                 &mut stream,
@@ -907,19 +929,40 @@ async fn handle_substituter(mut stream: TcpStream, state: &MeshState) -> Result<
             return Ok(());
         }
     };
-    if asked == "/nix-cache-info" {
-        return write_fixed(&mut stream, 200, "OK", "text/x-nix-cache-info", CACHE_INFO).await;
+    let include_body = match request.method.as_str() {
+        "GET" => true,
+        "HEAD" => false,
+        _ => return write_method_not_allowed(&mut stream).await,
+    };
+    if request.path == "/nix-cache-info" {
+        return write_fixed_with_body(
+            &mut stream,
+            200,
+            "OK",
+            "text/x-nix-cache-info",
+            SUBSTITUTER_CACHE_INFO,
+            include_body,
+        )
+        .await;
     }
-    if narinfo_hash(&asked).is_some() {
-        return substituter_narinfo(&mut stream, state, &asked).await;
+    if narinfo_hash(&request.path).is_some() {
+        return substituter_narinfo(&mut stream, state, &request.path, include_body).await;
     }
-    if asked.starts_with("/nar/") {
-        return substituter_nar(&mut stream, state, &asked).await;
+    if request.path.starts_with("/nar/") {
+        return substituter_nar(&mut stream, state, &request.path, include_body).await;
     }
     write_fixed(&mut stream, 404, "Not Found", "text/plain", b"").await
 }
 
-async fn read_substituter_path(stream: &mut TcpStream, stall: Duration) -> Result<String, String> {
+struct SubstituterRequest {
+    method: String,
+    path: String,
+}
+
+async fn read_substituter_request(
+    stream: &mut TcpStream,
+    stall: Duration,
+) -> Result<SubstituterRequest, String> {
     let mut buf = vec![0_u8; 4096];
     let mut filled = 0usize;
     loop {
@@ -935,14 +978,18 @@ async fn read_substituter_path(stream: &mut TcpStream, stall: Duration) -> Resul
         let mut request = httparse::Request::new(&mut headers);
         match request.parse(&buf[..filled]) {
             Ok(httparse::Status::Complete(_)) => {
-                if request.method != Some("GET") {
-                    return Err("mesh substituter method is not GET".to_owned());
-                }
                 let path = request.path.unwrap_or("");
                 if path.is_empty() || path.contains('?') {
                     return Err("mesh substituter path is invalid".to_owned());
                 }
-                return Ok(path.to_owned());
+                let method = request.method.unwrap_or("");
+                if method.is_empty() {
+                    return Err("mesh substituter method is missing".to_owned());
+                }
+                return Ok(SubstituterRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                });
             }
             Ok(httparse::Status::Partial) if filled == buf.len() => {
                 return Err("mesh substituter request is too large".to_owned());
@@ -957,98 +1004,102 @@ async fn substituter_narinfo(
     stream: &mut TcpStream,
     state: &MeshState,
     path: &str,
+    include_body: bool,
 ) -> Result<(), String> {
-    let mut saw_miss = false;
-    let mut last_error = None;
+    let hash = narinfo_hash(path).expect("caller validated narinfo path");
     for host in fetch_targets(&state.hosts, &state.own) {
-        if let Err(error) = ensure_usable(state, host).await {
-            last_error = Some(error);
+        if ensure_usable(state, host).await.is_err() {
             continue;
         }
         match fetch_bytes(state, host, path, narinfo_limit()).await {
             Ok(Some(body)) => {
-                if let Some(nar_path) = nar_request_path(&body) {
-                    locked(&state.routes).insert(nar_path, (*host).clone());
-                }
-                return write_fixed(stream, 200, "OK", "text/x-nix-narinfo", &body).await;
+                let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body) else {
+                    continue;
+                };
+                let Some(upstream_path) = nar_request_path(&body) else {
+                    continue;
+                };
+                let identity = claims.identity();
+                let route_id = format!(
+                    "narjar-{:016x}.nar",
+                    state.next_route.fetch_add(1, Ordering::Relaxed)
+                );
+                let local_path = format!("/nar/{route_id}");
+                let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
+                    continue;
+                };
+                locked(&state.routes).insert(
+                    local_path,
+                    MeshNarRoute {
+                        host: (*host).clone(),
+                        upstream_path,
+                        identity,
+                    },
+                );
+                return write_fixed_with_body(
+                    stream,
+                    200,
+                    "OK",
+                    "text/x-nix-narinfo",
+                    &normalized,
+                    include_body,
+                )
+                .await;
             }
-            Ok(None) => saw_miss = true,
-            Err(error) => last_error = Some(error),
+            Ok(None) | Err(_) => {}
         }
     }
-    if saw_miss {
-        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
-    }
-    let message = last_error.unwrap_or_else(|| "store mesh has no hosts to ask".to_owned());
-    eprintln!("narjar: store mesh narinfo failed: {message}");
-    write_fixed(stream, 500, "Internal Server Error", "text/plain", b"").await
+    write_fixed(stream, 404, "Not Found", "text/plain", b"").await
 }
 
 async fn substituter_nar(
     stream: &mut TcpStream,
     state: &MeshState,
     path: &str,
+    include_body: bool,
 ) -> Result<(), String> {
-    let Some(host) = locked(&state.routes).get(path).cloned() else {
+    let Some(route) = locked(&state.routes).get(path).cloned() else {
         return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
     };
-    match proxy_nar(state, &host, path, stream).await {
-        Ok(Proxied::Missing) => write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
-        Ok(Proxied::Sent) => Ok(()),
-        Ok(Proxied::Failed(error)) => {
-            eprintln!("narjar: store mesh nar failed: {error}");
-            Ok(())
-        }
-        Err(error) => {
-            eprintln!("narjar: store mesh nar failed: {error}");
-            write_fixed(stream, 500, "Internal Server Error", "text/plain", b"").await
-        }
+    if !include_body {
+        return write_nar_headers(stream, route.identity.size().get()).await;
     }
-}
-
-enum Proxied {
-    Missing,
-    Sent,
-    Failed(String),
-}
-
-async fn proxy_nar(
-    state: &MeshState,
-    host: &MeshHost,
-    path: &str,
-    stream: &mut TcpStream,
-) -> Result<Proxied, String> {
-    match &state.fetch {
-        FetchMode::Http => {
-            let mut opened = http2_open(host, path, state.stall).await?;
-            if opened.status == 404 {
-                return Ok(Proxied::Missing);
+    #[cfg(test)]
+    if let FetchMode::Script(script) = &state.fetch {
+        let body = match script(&route.host, &route.upstream_path)? {
+            ScriptReply::Body(body) => body,
+            ScriptReply::Miss => {
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
             }
-            if opened.status != 200 {
-                return Err(format!(
-                    "mesh host {} returned {} for {path}",
-                    host.name(),
-                    opened.status
-                ));
-            }
-            write_chunked_headers(stream).await?;
-            if let Err(error) = write_h2_body(&mut opened, stream, state.stall).await {
-                return Ok(Proxied::Failed(error));
-            }
-            if let Err(error) = write_chunk_end(stream).await {
-                return Ok(Proxied::Failed(error));
-            }
-            Ok(Proxied::Sent)
+        };
+        if body.len() as u64 != route.identity.size().get()
+            || NarHash::from_digest(Sha256::digest(&body).into()) != route.identity.hash()
+        {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
         }
-        #[cfg(test)]
-        FetchMode::Script(script) => match script(host, path)? {
-            ScriptReply::Miss => Ok(Proxied::Missing),
-            ScriptReply::Body(body) => {
-                write_fixed(stream, 200, "OK", "application/x-nix-nar", &body).await?;
-                Ok(Proxied::Sent)
-            }
-        },
+        write_nar_headers(stream, route.identity.size().get()).await?;
+        return stream
+            .write_all(&body)
+            .await
+            .map_err(|error| error.to_string());
     }
+    let mut opened = match http2_open(&route.host, &route.upstream_path, state.stall).await {
+        Ok(opened) if opened.status == 200 => opened,
+        _ => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
+    };
+    if opened
+        .content_length
+        .is_some_and(|length| length != route.identity.size().get())
+    {
+        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    }
+    write_nar_headers(stream, route.identity.size().get()).await?;
+    if let Err(error) =
+        write_verified_h2_nar(&mut opened, stream, route.identity, state.stall).await
+    {
+        eprintln!("narjar: store mesh nar stream failed: {error}");
+    }
+    Ok(())
 }
 
 async fn ensure_usable(state: &MeshState, host: &MeshHost) -> Result<(), String> {
@@ -1099,6 +1150,7 @@ async fn fetch_bytes(
 
 struct H2Response {
     status: u16,
+    content_length: Option<u64>,
     body: h2::RecvStream,
     flow: h2::FlowControl,
 }
@@ -1139,8 +1191,14 @@ async fn http2_exchange(
         .map_err(|error| error.to_string())?;
     let (parts, mut body) = response.into_parts();
     let flow = body.flow_control().clone();
+    let content_length = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
     Ok(H2Response {
         status: parts.status.as_u16(),
+        content_length,
         body,
         flow,
     })
@@ -1180,11 +1238,15 @@ async fn read_limited(
     Ok(out)
 }
 
-async fn write_h2_body(
+async fn write_verified_h2_nar(
     got: &mut H2Response,
     sink: &mut TcpStream,
+    expected: NarIdentity,
     stall: Duration,
 ) -> Result<(), String> {
+    let mut received = 0u64;
+    let mut hasher = Sha256::new();
+    let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
     loop {
         let next = tokio::time::timeout(stall, got.body.data())
             .await
@@ -1193,25 +1255,100 @@ async fn write_h2_body(
             break;
         };
         let chunk = chunk.map_err(|error| error.to_string())?;
-        write_http_chunk(sink, &chunk).await?;
+        received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| "mesh NAR size overflow".to_owned())?;
+        if received > expected.size().get() {
+            return Err("mesh NAR exceeds its narinfo size".to_owned());
+        }
+        hasher.update(&chunk);
+        withheld.extend_from_slice(&chunk);
+        let send_length = withheld.len().saturating_sub(NAR_TAIL_BYTES);
+        if send_length > 0 {
+            tokio::time::timeout(stall, sink.write_all(&withheld[..send_length]))
+                .await
+                .map_err(|_| "loopback NAR write stalled".to_owned())?
+                .map_err(|error| error.to_string())?;
+            withheld.drain(..send_length);
+        }
         got.flow
             .release_capacity(chunk.len())
             .map_err(|error| error.to_string())?;
     }
+    let hash = NarHash::from_digest(hasher.finalize().into());
+    if received != expected.size().get() || hash != expected.hash() {
+        return Err("mesh NAR does not match its narinfo identity".to_owned());
+    }
+    tokio::time::timeout(stall, sink.write_all(&withheld))
+        .await
+        .map_err(|_| "loopback NAR write stalled".to_owned())?
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
 fn nar_request_path(narinfo: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(narinfo).ok()?;
-    let url = text.lines().find_map(|line| {
-        let value = line.strip_prefix("URL:")?.trim();
-        (!value.is_empty()).then_some(value)
-    })?;
+    let mut urls = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("URL:").map(str::trim));
+    let url = urls.next()?;
+    if urls.next().is_some() {
+        return None;
+    }
     let rest = url.strip_prefix("nar/")?;
-    if rest.is_empty() || rest.contains('?') || rest.contains(' ') {
+    if rest.is_empty()
+        || rest.split('/').any(|segment| {
+            segment.is_empty()
+                || segment == "."
+                || segment == ".."
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        })
+    {
         return None;
     }
     Some(format!("/nar/{rest}"))
+}
+
+fn normalize_mesh_narinfo(
+    original: &[u8],
+    claims: &NarInfoClaims,
+    route_id: &str,
+) -> Result<Vec<u8>, String> {
+    let text = std::str::from_utf8(original).map_err(|error| error.to_string())?;
+    let mut output = String::with_capacity(text.len() + route_id.len());
+    let mut transport_written = false;
+    for line in text.lines() {
+        if ["URL:", "Compression:", "FileHash:", "FileSize:"]
+            .iter()
+            .any(|name| line.starts_with(name))
+        {
+            continue;
+        }
+        if !transport_written && line.starts_with("Sig:") {
+            write_raw_transport_fields(&mut output, claims, route_id);
+            transport_written = true;
+        }
+        output.push_str(line);
+        output.push('\n');
+    }
+    if !transport_written {
+        write_raw_transport_fields(&mut output, claims, route_id);
+    }
+    if output.len() > narinfo_limit() {
+        return Err("normalized mesh narinfo exceeds the configured limit".to_owned());
+    }
+    Ok(output.into_bytes())
+}
+
+fn write_raw_transport_fields(output: &mut String, claims: &NarInfoClaims, route_id: &str) {
+    use std::fmt::Write as _;
+    let identity = claims.identity();
+    let _ = writeln!(output, "URL: nar/{route_id}");
+    let _ = writeln!(output, "Compression: none");
+    let _ = writeln!(output, "FileHash: sha256:{}", identity.hash());
+    let _ = writeln!(output, "FileSize: {}", identity.size());
 }
 
 fn narinfo_limit() -> usize {
@@ -1229,6 +1366,17 @@ async fn write_fixed(
     content_type: &str,
     body: &[u8],
 ) -> Result<(), String> {
+    write_fixed_with_body(stream, status, reason, content_type, body, true).await
+}
+
+async fn write_fixed_with_body(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    include_body: bool,
+) -> Result<(), String> {
     let header = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
@@ -1237,41 +1385,30 @@ async fn write_fixed(
         .write_all(header.as_bytes())
         .await
         .map_err(|error| error.to_string())?;
-    stream
-        .write_all(body)
-        .await
-        .map_err(|error| error.to_string())?;
+    if include_body {
+        stream
+            .write_all(body)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
-async fn write_chunked_headers(stream: &mut TcpStream) -> Result<(), String> {
+async fn write_method_not_allowed(stream: &mut TcpStream) -> Result<(), String> {
     stream
         .write_all(
-            b"HTTP/1.1 200 OK\r\ncontent-type: application/x-nix-nar\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+            b"HTTP/1.1 405 Method Not Allowed\r\nallow: GET, HEAD\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
         )
         .await
         .map_err(|error| error.to_string())
 }
 
-async fn write_http_chunk(stream: &mut TcpStream, chunk: &[u8]) -> Result<(), String> {
-    let header = format!("{:x}\r\n", chunk.len());
+async fn write_nar_headers(stream: &mut TcpStream, length: u64) -> Result<(), String> {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/x-nix-nar\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+    );
     stream
         .write_all(header.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
-    stream
-        .write_all(chunk)
-        .await
-        .map_err(|error| error.to_string())?;
-    stream
-        .write_all(b"\r\n")
-        .await
-        .map_err(|error| error.to_string())
-}
-
-async fn write_chunk_end(stream: &mut TcpStream) -> Result<(), String> {
-    stream
-        .write_all(b"0\r\n\r\n")
         .await
         .map_err(|error| error.to_string())
 }
@@ -1525,27 +1662,40 @@ mod tests {
     fn a_fake_host_returns_narinfo_and_nar_to_the_substituter() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&calls);
-        let narinfo = b"\
-StorePath: /nix/store/0123456789abcdfghijklmnpqrsvwxyz-package\n\
-URL: nar/abc.nar\n\
-Compression: none\n\
-Sig: cache.example:AAAA\n";
+        let store_hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let raw = b"nar-bytes".to_vec();
+        let hash = NarHash::from_digest(Sha256::digest(&raw).into());
+        let narinfo = format!(
+            "StorePath: /nix/store/{store_hash}-package\n\
+             URL: nar/original.nar.xz\n\
+             Compression: xz\n\
+             FileHash: sha256:{}\n\
+             FileSize: 3\n\
+             NarHash: sha256:{hash}\n\
+             NarSize: {}\n\
+             References:\n\
+             Sig: cache.example:AAAA\n",
+            "11111111111111111111111111111111",
+            raw.len()
+        )
+        .into_bytes();
+        let upstream_nar = raw.clone();
         let script = Arc::new(move |host: &MeshHost, path: &str| {
             recorded
                 .lock()
                 .expect("calls")
                 .push((host.name().to_owned(), path.to_owned()));
             if path == "/nix-cache-info" {
-                return Ok(ScriptReply::Body(CACHE_INFO.to_vec()));
+                return Ok(ScriptReply::Body(MESH_LISTENER_CACHE_INFO.to_vec()));
             }
             if host.name() == "miss" {
                 return Ok(ScriptReply::Miss);
             }
             if path.ends_with(".narinfo") {
-                return Ok(ScriptReply::Body(narinfo.to_vec()));
+                return Ok(ScriptReply::Body(narinfo.clone()));
             }
-            if path == "/nar/abc.nar" && host.name() == "hit" {
-                return Ok(ScriptReply::Body(b"nar-bytes".to_vec()));
+            if path == "/nar/original.nar.xz" && host.name() == "hit" {
+                return Ok(ScriptReply::Body(upstream_nar.clone()));
             }
             Err(format!("unexpected {} {path}", host.name()))
         });
@@ -1567,20 +1717,47 @@ Sig: cache.example:AAAA\n";
             "GET /nix-cache-info HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
         assert!(info.starts_with("HTTP/1.1 200"));
-        assert!(info.contains("Priority: 50"));
+        assert!(info.contains("WantMassQuery: 0"));
+        assert!(info.contains("Priority: 35"));
         let body = http1(
             &mesh,
-            "GET /0123456789abcdfghijklmnpqrsvwxyz.narinfo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!(
+                "GET /{store_hash}.narinfo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
         );
         assert!(body.starts_with("HTTP/1.1 200"));
         assert!(body.contains("Sig: cache.example:AAAA"));
-        assert!(body.contains("URL: nar/abc.nar"));
+        assert!(body.contains("URL: nar/"));
+        assert!(body.contains("Compression: none"));
+        assert!(body.contains(&format!("FileHash: sha256:{hash}")));
+        assert!(body.contains(&format!("FileSize: {}", raw.len())));
+        assert!(!body.contains("original.nar.xz"));
+        let route = body
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: nar/"))
+            .expect("opaque URL")
+            .to_owned();
+        let route_path = format!("/nar/{route}");
+        let head = http1(
+            &mesh,
+            &format!("HEAD {route_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(head.contains(&format!("content-length: {}", raw.len())));
+        assert!(head.ends_with("\r\n\r\n"));
         let nar = http1(
             &mesh,
-            "GET /nar/abc.nar HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!("GET {route_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
         );
         assert!(nar.starts_with("HTTP/1.1 200"));
-        assert!(nar.contains("nar-bytes"));
+        assert!(nar.contains("content-length: 9"));
+        assert!(nar.ends_with("nar-bytes"));
+        let post = http1(
+            &mesh,
+            &format!("POST {route_path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert!(post.starts_with("HTTP/1.1 405"));
+        assert!(post.contains("allow: GET, HEAD"));
         let log = http1(
             &mesh,
             "GET /log/abc HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1589,7 +1766,7 @@ Sig: cache.example:AAAA\n";
         let seen = calls.lock().expect("calls");
         assert!(
             seen.iter()
-                .any(|(name, path)| name == "hit" && path == "/nar/abc.nar")
+                .any(|(name, path)| name == "hit" && path == "/nar/original.nar.xz")
         );
         assert!(
             !seen
@@ -1768,7 +1945,7 @@ Sig: cache.example:AAAA\n";
         )
         .await;
         assert_eq!(status, 200);
-        assert_eq!(info, CACHE_INFO);
+        assert_eq!(info, MESH_LISTENER_CACHE_INFO);
         let (status, info) = read_exchange(
             TcpStream::connect(addr).await.unwrap(),
             &format!("/{}.narinfo", hash.as_str()),
@@ -1852,6 +2029,7 @@ Sig: cache.example:AAAA\n";
         let flow = body.flow_control().clone();
         let mut opened = H2Response {
             status: parts.status.as_u16(),
+            content_length: None,
             body,
             flow,
         };
