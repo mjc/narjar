@@ -61,6 +61,7 @@ const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
 const MAX_PEER_FETCHES: usize = 16;
 const MAX_BLOCKING_PEER_IO: usize = 16;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
+const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const MAX_NAR_ROUTES: usize = 4096;
 const NAR_ROUTE_TTL: Duration = crate::cache::storage::ONLINE_GC_GRACE;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -587,10 +588,16 @@ impl Resolver for MdnsResolver {
     }
 }
 
+#[derive(Debug)]
 struct MdnsHttpResponse {
     status: u16,
     content_length: Option<u64>,
     body: Vec<u8>,
+}
+
+enum MdnsFetchError {
+    LocalCapacity,
+    Peer,
 }
 
 fn parse_content_length(headers: &http::HeaderMap) -> Result<Option<u64>, String> {
@@ -616,10 +623,10 @@ async fn fetch_mdns_bytes(
     timeout: Duration,
     blocking_fetches: &Arc<Semaphore>,
     listener: SocketAddr,
-) -> Result<MdnsHttpResponse, String> {
+) -> Result<MdnsHttpResponse, MdnsFetchError> {
     let blocking_permit = Arc::clone(blocking_fetches)
         .try_acquire_owned()
-        .map_err(|_| "mDNS blocking fetch capacity is full".to_owned())?;
+        .map_err(|_| MdnsFetchError::LocalCapacity)?;
     tokio::task::spawn_blocking(move || {
         let _blocking_permit = blocking_permit;
         let agent = Agent::with_parts(
@@ -663,7 +670,8 @@ async fn fetch_mdns_bytes(
         })
     })
     .await
-    .map_err(|error| format!("mDNS cache request task failed: {error}"))?
+    .map_err(|_| MdnsFetchError::Peer)?
+    .map_err(|_| MdnsFetchError::Peer)
 }
 
 impl MdnsCatalog {
@@ -1467,7 +1475,7 @@ fn peer_attempt_deadline(
     let now = tokio::time::Instant::now();
     let remaining = total_deadline.saturating_duration_since(now);
     let divisor = u32::try_from(attempts_remaining.max(1)).unwrap_or(u32::MAX);
-    now.checked_add(remaining / divisor)
+    now.checked_add((remaining / divisor).max(MIN_PEER_ATTEMPT_WINDOW.min(remaining)))
         .unwrap_or(total_deadline)
         .min(total_deadline)
 }
@@ -1480,6 +1488,26 @@ async fn acquire_decoder_permit(
         .await
         .ok()?
         .ok()
+}
+
+async fn acquire_mdns_transfer_permits(
+    fetch_permit: tokio::sync::OwnedSemaphorePermit,
+    peer_fetches: &Arc<Semaphore>,
+    decoders: &Arc<Semaphore>,
+    needs_decoder: bool,
+    timeout: Duration,
+) -> Option<(
+    tokio::sync::OwnedSemaphorePermit,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+)> {
+    drop(fetch_permit);
+    let decoder_permit = if needs_decoder {
+        Some(acquire_decoder_permit(decoders, timeout).await?)
+    } else {
+        None
+    };
+    let fetch_permit = Arc::clone(peer_fetches).try_acquire_owned().ok()?;
+    Some((fetch_permit, decoder_permit))
 }
 
 fn offered_nar_query(path: &str) -> Option<String> {
@@ -1755,6 +1783,17 @@ async fn handle_substituter(mut stream: TcpStream, state: &MeshState) -> Result<
         "HEAD" => false,
         _ => return write_method_not_allowed(&mut stream).await,
     };
+    if request.path.is_empty() || request.path.contains('?') {
+        return write_fixed_with_body(
+            &mut stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            b"mesh substituter path is invalid",
+            include_body,
+        )
+        .await;
+    }
     if request.path == "/nix-cache-info" {
         return write_fixed_with_body(
             &mut stream,
@@ -1800,9 +1839,6 @@ async fn read_substituter_request(
         match request.parse(&buf[..filled]) {
             Ok(httparse::Status::Complete(_)) => {
                 let path = request.path.unwrap_or("");
-                if path.is_empty() || path.contains('?') {
-                    return Err("mesh substituter path is invalid".to_owned());
-                }
                 let method = request.method.unwrap_or("");
                 if method.is_empty() {
                     return Err("mesh substituter method is missing".to_owned());
@@ -1974,10 +2010,11 @@ async fn lookup_peer_narinfo(
                 return Some(normalized);
             }
             Ok(Ok(None)) => {}
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(_)) => {
                 mesh_failed = true;
                 back_off_mesh_peer(state, host, Instant::now());
             }
+            Err(_) => {}
         }
     }
     if !state.hosts.is_empty() {
@@ -2013,11 +2050,12 @@ async fn lookup_peer_narinfo(
         .await;
         let response = match attempt {
             Ok(Ok(response)) => response,
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(MdnsFetchError::Peer)) => {
                 mdns_failed = true;
                 state.mdns_catalog.back_off(&cache.fullname, Instant::now());
                 continue;
             }
+            Ok(Err(MdnsFetchError::LocalCapacity)) | Err(_) => continue,
         };
         if matches!(response.status, 401 | 403) {
             state.mdns_catalog.back_off(&cache.fullname, Instant::now());
@@ -2355,6 +2393,7 @@ async fn substituter_nar(
                 max_decoder_memory_bytes: state.max_decoder_memory_bytes,
                 blocking_fetches: Arc::clone(&state.blocking_peer_io),
                 decoders: Arc::clone(&state.mdns_decoders),
+                peer_fetches: Arc::clone(&state.peer_fetches),
                 fetch_permit,
                 timeout: state.stall,
             }
@@ -2538,6 +2577,7 @@ struct MdnsNarTransfer<'a> {
     max_decoder_memory_bytes: u64,
     blocking_fetches: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
+    peer_fetches: Arc<Semaphore>,
     fetch_permit: tokio::sync::OwnedSemaphorePermit,
     timeout: Duration,
 }
@@ -2557,6 +2597,7 @@ impl MdnsNarTransfer<'_> {
             max_decoder_memory_bytes,
             blocking_fetches,
             decoders,
+            peer_fetches,
             fetch_permit,
             timeout,
         } = self;
@@ -2565,18 +2606,22 @@ impl MdnsNarTransfer<'_> {
                 .await
                 .map_err(PeerTransferFailure::Downstream);
         }
-        let decoder_permit = if matches!(
+        let needs_decoder = matches!(
             representation.file_name().encoding(),
             WireEncoding::Compressed(_)
-        ) {
-            let Some(permit) = acquire_decoder_permit(&decoders, timeout).await else {
-                return write_fixed(stream, 404, "Not Found", "text/plain", b"")
-                    .await
-                    .map_err(PeerTransferFailure::Downstream);
-            };
-            Some(permit)
-        } else {
-            None
+        );
+        let Some((fetch_permit, decoder_permit)) = acquire_mdns_transfer_permits(
+            fetch_permit,
+            &peer_fetches,
+            &decoders,
+            needs_decoder,
+            timeout,
+        )
+        .await
+        else {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream);
         };
         let Ok(blocking_permit) = blocking_fetches.try_acquire_owned() else {
             return write_fixed(stream, 404, "Not Found", "text/plain", b"")
@@ -3402,6 +3447,58 @@ mod tests {
         drop(held);
     }
 
+    #[tokio::test]
+    async fn mdns_decoder_wait_does_not_hold_a_peer_fetch_slot() {
+        let peer_fetches = Arc::new(Semaphore::new(1));
+        let decoders = Arc::new(Semaphore::new(1));
+        let fetch_permit = peer_fetches.clone().acquire_owned().await.unwrap();
+        let decoder_permit = decoders.clone().acquire_owned().await.unwrap();
+        let peer_fetches_for_waiter = Arc::clone(&peer_fetches);
+        let decoders_for_waiter = Arc::clone(&decoders);
+        let waiter = tokio::spawn(async move {
+            acquire_mdns_transfer_permits(
+                fetch_permit,
+                &peer_fetches_for_waiter,
+                &decoders_for_waiter,
+                true,
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(peer_fetches.available_permits(), 1);
+        drop(decoder_permit);
+        let (fetch_permit, decoder_permit) = waiter.await.unwrap().expect("permits acquired");
+        assert_eq!(peer_fetches.available_permits(), 0);
+        assert!(decoder_permit.is_some());
+        drop((fetch_permit, decoder_permit));
+    }
+
+    #[tokio::test]
+    async fn mdns_blocking_capacity_exhaustion_is_local_and_does_not_contact_cache() {
+        let cache = MdnsCache {
+            fullname: "cache._http._tcp.local.".to_owned(),
+            cache: crate::discovery::advertisement::AdvertisedCache {
+                origin: "http://cache.local".parse().unwrap(),
+                setup: crate::discovery::advertisement::SetupPage::NotAdvertised,
+                addresses: vec!["192.0.2.10:80".parse().unwrap()],
+            },
+            allow_loopback_for_test: false,
+        };
+        let blocking_fetches = Arc::new(Semaphore::new(0));
+        let error = fetch_mdns_bytes(
+            cache,
+            "http://cache.local/test.narinfo".parse().unwrap(),
+            1024,
+            Duration::from_secs(1),
+            &blocking_fetches,
+            "127.0.0.1:9740".parse().unwrap(),
+        )
+        .await
+        .expect_err("local capacity is exhausted");
+        assert!(matches!(error, MdnsFetchError::LocalCapacity));
+    }
+
     #[test]
     fn registered_provider_alone_enables_the_substituter() {
         let address = "127.0.0.1:0".parse().unwrap();
@@ -3731,6 +3828,14 @@ mod tests {
         let first = peer_attempt_deadline(deadline, 3);
         assert!(first.duration_since(now) < Duration::from_secs(4));
         assert_eq!(peer_attempt_deadline(deadline, 1), deadline);
+
+        let crowded_deadline = now + Duration::from_secs(2);
+        let first_mesh_share = peer_attempt_deadline(crowded_deadline, 40);
+        assert!(
+            first_mesh_share.duration_since(now)
+                >= MIN_PEER_ATTEMPT_WINDOW - Duration::from_millis(10)
+        );
+        assert!(first_mesh_share < crowded_deadline);
     }
 
     #[tokio::test]
@@ -4571,6 +4676,18 @@ mod tests {
         assert!(head_info.starts_with("HTTP/1.1 200"));
         assert!(head_info.contains(&format!("content-length: {}", SUBSTITUTER_CACHE_INFO.len())));
         assert!(head_info.ends_with("\r\n\r\n"));
+        let head_invalid_target = http1(
+            &mesh,
+            "HEAD /nix-cache-info?x=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(head_invalid_target.starts_with("HTTP/1.1 400"));
+        assert!(head_invalid_target.ends_with("\r\n\r\n"));
+        let get_invalid_target = http1(
+            &mesh,
+            "GET /nix-cache-info?x=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(get_invalid_target.starts_with("HTTP/1.1 400"));
+        assert!(get_invalid_target.ends_with("mesh substituter path is invalid"));
         let head_info_route = http1(
             &mesh,
             &format!(
