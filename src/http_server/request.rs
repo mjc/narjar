@@ -21,11 +21,19 @@ use crate::cache::storage::{PublicationAbortReason, PublicationControl};
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
 
+#[cfg(test)]
+struct BodyReadBoundary {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RequestIo {
     deadline: Instant,
     io_timeout: Duration,
     cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    body_read_boundary: Option<Arc<BodyReadBoundary>>,
 }
 
 impl RequestIo {
@@ -44,7 +52,14 @@ impl RequestIo {
             deadline,
             io_timeout,
             cancelled,
+            #[cfg(test)]
+            body_read_boundary: None,
         })
+    }
+
+    #[cfg(test)]
+    fn set_body_read_boundary(&mut self, boundary: Arc<BodyReadBoundary>) {
+        self.body_read_boundary = Some(boundary);
     }
 
     pub(crate) fn configure_read(&self, stream: &TcpStream) -> io::Result<bool> {
@@ -811,6 +826,15 @@ impl Read for BodyReader<'_> {
                 },
                 None => false,
             };
+            #[cfg(test)]
+            if let Some(boundary) = self.io.and_then(|io| io.body_read_boundary.as_ref()) {
+                let _ = boundary.entered.send(());
+                let _ = boundary
+                    .release
+                    .lock()
+                    .expect("body read boundary lock")
+                    .recv_timeout(Duration::from_secs(5));
+            }
             match self.stream.read(&mut output[..output_length]) {
                 Ok(count) => break count,
                 Err(error) => {
@@ -1142,20 +1166,47 @@ mod tests {
             .write_all(b"PUT /nar/example.nar HTTP/1.1\r\nContent-Length: 4\r\n\r\n")
             .expect("write request headers");
         let (stream, _) = listener.accept().expect("accept test request");
-        let request_io = super::RequestIo::new(
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set fallback read timeout");
+        let (entered, entered_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release) = std::sync::mpsc::channel();
+        let boundary = Arc::new(super::BodyReadBoundary {
+            entered,
+            release: std::sync::Mutex::new(release),
+        });
+        let mut request_io = super::RequestIo::new(
             Duration::from_secs(1),
             Duration::from_secs(1),
             Arc::clone(&cancelled),
         )
         .expect("request timeout is representable");
+        request_io.set_body_read_boundary(Arc::clone(&boundary));
         let mut request = Request::read_with_io(stream, request_io).expect("read request headers");
+        let reader = thread::spawn(move || {
+            request
+                .as_reader()
+                .expect("body is available")
+                .read_exact(&mut [0; 4])
+        });
+
+        // Hold the reader after its active-state check and socket setup. Shut down
+        // the socket before releasing it into TcpStream::read to exercise EOF after
+        // cancellation without relying on a scheduling delay.
+        let reached_read_boundary = entered_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .is_ok();
         cancelled.store(true, Ordering::Release);
-        let error = request
-            .as_reader()
-            .expect("body is available")
-            .read_exact(&mut [0; 4])
+        client
+            .shutdown(std::net::Shutdown::Both)
+            .expect("shut down client socket");
+        let _ = release_sender.send(());
+        let error = reader
+            .join()
+            .expect("body reader should exit after socket shutdown")
             .expect_err("cancelled body read must not look like a clean EOF");
 
+        assert!(reached_read_boundary, "body reader reached socket read");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
     }
 
