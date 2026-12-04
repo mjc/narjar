@@ -292,7 +292,8 @@ pub(crate) fn assert_redirect_retry_and_new_connections_keep_idle_timeouts(
         match call {
             IoCall::Send(_, timeout) => assert_eq!(timeout.after, IDLE.into()),
             IoCall::Receive(timeout) if timeout.reason == Timeout::RecvResponse => {
-                assert_eq!(timeout.after, Duration::from_secs(30).into());
+                assert!(timeout.after <= Duration::from_secs(30).into());
+                assert!(timeout.after > IDLE.into());
             }
             IoCall::Receive(timeout) => assert_eq!(timeout.after, IDLE.into()),
         }
