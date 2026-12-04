@@ -14,11 +14,7 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -43,7 +39,7 @@ use ureq::{
 use crate::{
     cache::{
         narinfo::{MAX_NARINFO_BYTES, NarInfoClaims},
-        object::{NarFileName, NarHash, NarIdentity, NarRepresentation, WireEncoding},
+        object::{NarFileName, NarHash, NarIdentity, NarRepresentation, NarSize, WireEncoding},
         storage::{Storage, StoreHash},
     },
     discovery::{
@@ -345,7 +341,6 @@ struct MeshState {
     usable: Mutex<BTreeSet<String>>,
     peer_backoff: Mutex<BTreeMap<String, Instant>>,
     routes: Mutex<MeshRoutes>,
-    next_route: AtomicU64,
     substituter_connections: Arc<Semaphore>,
     peer_fetches: Arc<Semaphore>,
     blocking_peer_io: Arc<Semaphore>,
@@ -376,6 +371,36 @@ enum NarProvider {
     Mdns(MdnsCache),
     External(Arc<dyn PeerNarFetcher>),
     Local,
+}
+
+#[derive(Debug)]
+enum PeerTransferFailure {
+    Peer(String),
+    Downstream(String),
+}
+
+impl PeerTransferFailure {
+    fn is_peer_failure(&self) -> bool {
+        matches!(self, Self::Peer(_))
+    }
+}
+
+fn should_invalidate_peer_route(error: &PeerTransferFailure) -> bool {
+    error.is_peer_failure()
+}
+
+impl std::fmt::Display for PeerTransferFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Peer(error) | Self::Downstream(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl From<String> for PeerTransferFailure {
+    fn from(error: String) -> Self {
+        Self::Peer(error)
+    }
 }
 
 pub(crate) type PeerProviderFuture<'a, T> =
@@ -1027,7 +1052,6 @@ impl StoreMesh {
             usable: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
-            next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
             peer_fetches: Arc::new(Semaphore::new(MAX_PEER_FETCHES)),
             blocking_peer_io,
@@ -1378,6 +1402,50 @@ async fn handle_request(
 fn narinfo_hash(path: &str) -> Option<StoreHash> {
     let name = path.strip_prefix('/')?.strip_suffix(".narinfo")?;
     StoreHash::parse(name).ok()
+}
+
+fn nar_route_id(store_hash: &StoreHash, identity: NarIdentity) -> String {
+    format!(
+        "narjar-{}-{}-{}.nar",
+        store_hash.as_str(),
+        identity.hash(),
+        identity.size()
+    )
+}
+
+fn parse_nar_route(path: &str) -> Option<(StoreHash, NarIdentity)> {
+    let name = path.strip_prefix("/nar/narjar-")?.strip_suffix(".nar")?;
+    let (prefix, size) = name.rsplit_once('-')?;
+    let (store_hash, nar_hash) = prefix.split_once('-')?;
+    let store_hash = StoreHash::parse(store_hash).ok()?;
+    let nar_hash = NarHash::parse(nar_hash).ok()?;
+    let size = size.parse::<u64>().ok()?;
+    if size.to_string() != name.rsplit_once('-')?.1 {
+        return None;
+    }
+    Some((store_hash, NarIdentity::new(nar_hash, NarSize::new(size))))
+}
+
+fn peer_attempt_deadline(
+    total_deadline: tokio::time::Instant,
+    attempts_remaining: usize,
+) -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    let remaining = total_deadline.saturating_duration_since(now);
+    let divisor = u32::try_from(attempts_remaining.max(1)).unwrap_or(u32::MAX);
+    now.checked_add(remaining / divisor)
+        .unwrap_or(total_deadline)
+        .min(total_deadline)
+}
+
+async fn acquire_decoder_permit(
+    decoders: &Arc<Semaphore>,
+    timeout: Duration,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    tokio::time::timeout(timeout, Arc::clone(decoders).acquire_owned())
+        .await
+        .ok()?
+        .ok()
 }
 
 fn offered_nar_query(path: &str) -> Option<String> {
@@ -1740,10 +1808,7 @@ async fn substituter_narinfo(
             .flatten()
             .is_some_and(|opened| opened.identity() == identity);
             if available {
-                let route_id = format!(
-                    "narjar-{:016x}.nar",
-                    state.next_route.fetch_add(1, Ordering::Relaxed)
-                );
+                let route_id = nar_route_id(&hash, identity);
                 let local_path = format!("/nar/{route_id}");
                 if let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) {
                     locked(&state.routes).insert_until(
@@ -1806,16 +1871,21 @@ async fn lookup_peer_narinfo(
     let mut mesh_failed = false;
     let mut mdns_failed = false;
     let mut mdns_attempted = false;
+    let mesh_hosts = fetch_targets(&state.hosts, &state.own);
     let mdns_candidates = state.mdns_catalog.candidates(Instant::now());
-    for host in fetch_targets(&state.hosts, &state.own) {
+    let mut attempts_remaining =
+        mesh_hosts.len() + mdns_candidates.len() + state.peer_providers.len();
+    for host in mesh_hosts {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
+        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        attempts_remaining = attempts_remaining.saturating_sub(1);
         if mesh_peer_is_backed_off(state, host, Instant::now()) {
             mesh_failed = true;
             continue;
         }
-        let attempt = tokio::time::timeout_at(deadline, async {
+        let attempt = tokio::time::timeout_at(attempt_deadline, async {
             ensure_usable(state, host).await?;
             fetch_bytes(state, host, path, narinfo_limit()).await
         })
@@ -1827,21 +1897,14 @@ async fn lookup_peer_narinfo(
                     back_off_mesh_peer(state, host, Instant::now());
                     continue;
                 };
-                let Some(upstream_path) = nar_request_path(&body) else {
-                    mesh_failed = true;
-                    back_off_mesh_peer(state, host, Instant::now());
-                    continue;
-                };
                 let identity = claims.identity();
+                let upstream_path = format!("/nar/{}.nar", identity.hash());
                 if identity.size().get() > state.max_nar_bytes {
                     mesh_failed = true;
                     back_off_mesh_peer(state, host, Instant::now());
                     continue;
                 }
-                let route_id = format!(
-                    "narjar-{:016x}.nar",
-                    state.next_route.fetch_add(1, Ordering::Relaxed)
-                );
+                let route_id = nar_route_id(hash, identity);
                 let local_path = format!("/nar/{route_id}");
                 let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
                     mesh_failed = true;
@@ -1886,16 +1949,18 @@ async fn lookup_peer_narinfo(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
+        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        attempts_remaining = attempts_remaining.saturating_sub(1);
         mdns_attempted = true;
         let name = format!("{}.narinfo", hash.as_str());
         let info_url = cache.cache.origin.url().endpoint(&[&name]);
         let attempt = tokio::time::timeout_at(
-            deadline,
+            attempt_deadline,
             fetch_mdns_bytes(
                 cache.clone(),
                 info_url,
                 narinfo_limit(),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                attempt_deadline.saturating_duration_since(tokio::time::Instant::now()),
                 &state.blocking_peer_io,
                 state.mdns_catalog.listener,
             ),
@@ -1950,10 +2015,7 @@ async fn lookup_peer_narinfo(
             state.mdns_catalog.back_off(&cache.fullname, Instant::now());
             continue;
         };
-        let route_id = format!(
-            "narjar-{:016x}.nar",
-            state.next_route.fetch_add(1, Ordering::Relaxed)
-        );
+        let route_id = nar_route_id(hash, identity);
         let local_path = format!("/nar/{route_id}");
         let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
             mdns_failed = true;
@@ -1990,8 +2052,10 @@ async fn lookup_peer_narinfo(
         if tokio::time::Instant::now() >= deadline {
             break;
         }
+        let attempt_deadline = peer_attempt_deadline(deadline, attempts_remaining);
+        attempts_remaining = attempts_remaining.saturating_sub(1);
         let source = provider.source();
-        let hit = match tokio::time::timeout_at(deadline, provider.lookup(hash)).await {
+        let hit = match tokio::time::timeout_at(attempt_deadline, provider.lookup(hash)).await {
             Ok(Ok(Some(hit))) => hit,
             Ok(Ok(None)) => {
                 state.metrics.peer_substituter_lookup(
@@ -2023,10 +2087,7 @@ async fn lookup_peer_narinfo(
             );
             continue;
         }
-        let route_id = format!(
-            "narjar-{:016x}.nar",
-            state.next_route.fetch_add(1, Ordering::Relaxed)
-        );
+        let route_id = nar_route_id(hash, identity);
         let local_path = format!("/nar/{route_id}");
         let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
             state.metrics.peer_substituter_lookup(
@@ -2059,8 +2120,67 @@ async fn substituter_nar(
     path: &str,
     include_body: bool,
 ) -> Result<(), String> {
-    let Some(route) = locked(&state.routes).get(path, Instant::now()) else {
-        return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+    let cached_route = locked(&state.routes).get(path, Instant::now());
+    let route = match cached_route {
+        Some(route) => route,
+        None if include_body => {
+            let Some((store_hash, identity)) = parse_nar_route(path) else {
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            };
+            if let Some(storage) = &state.local_storage {
+                let lease_started = Instant::now();
+                let local_narinfo =
+                    tokio::task::block_in_place(|| storage.read_peer_narinfo(&store_hash))
+                        .ok()
+                        .flatten();
+                if let Some(body) = local_narinfo
+                    && let Ok(claims) =
+                        NarInfoClaims::parse_external_logical_claims(&store_hash, &body)
+                    && claims.identity() == identity
+                {
+                    let available = tokio::task::block_in_place(|| {
+                        storage.open_nar_range(
+                            NarFileName::raw(identity.hash()),
+                            0..identity.size().get(),
+                        )
+                    })
+                    .ok()
+                    .flatten()
+                    .is_some_and(|opened| opened.identity() == identity);
+                    if available {
+                        locked(&state.routes).insert_until(
+                            path.to_owned(),
+                            MeshNarRoute {
+                                provider: NarProvider::Local,
+                                upstream_url: String::new(),
+                                identity,
+                                representation: NarRepresentation::Raw(identity),
+                            },
+                            Instant::now(),
+                            lease_started + NAR_ROUTE_TTL,
+                        );
+                    }
+                }
+            }
+            let local_route = locked(&state.routes).get(path, Instant::now());
+            if local_route.is_none() {
+                let Ok(lookup_permit) = Arc::clone(&state.peer_fetches).try_acquire_owned() else {
+                    return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+                };
+                let deadline = tokio::time::Instant::now()
+                    .checked_add(state.stall)
+                    .ok_or_else(|| "peer lookup deadline is out of range".to_owned())?;
+                let narinfo_path = format!("/{}.narinfo", store_hash.as_str());
+                let _ = lookup_peer_narinfo(state, &store_hash, &narinfo_path, deadline).await;
+                drop(lookup_permit);
+            }
+            let route = locked(&state.routes).get(path, Instant::now());
+            let Some(route) = route else {
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            };
+            route
+        }
+        None => return write_fixed(stream, 404, "Not Found", "text/plain", b"").await,
     };
     if !include_body {
         return write_nar_headers(stream, route.identity.size().get()).await;
@@ -2142,7 +2262,9 @@ async fn substituter_nar(
                 write_verified_h2_nar(&mut opened, stream, route.identity, state.stall).await
             {
                 eprintln!("narjar: store mesh nar stream failed: {error}");
-                invalidate_mesh_route(state, path, host);
+                if should_invalidate_peer_route(&error) {
+                    invalidate_mesh_route(state, path, host);
+                }
             }
             Ok(())
         }
@@ -2173,11 +2295,11 @@ async fn substituter_nar(
             }
             .stream(stream)
             .await;
-            if result.is_err() {
+            if result.as_ref().is_err_and(should_invalidate_peer_route) {
                 invalidate_route(&state.routes, path);
                 state.mdns_catalog.back_off(&cache.fullname, Instant::now());
             }
-            result
+            result.map_err(|error| error.to_string())
         }
         NarProvider::External(fetcher) => {
             let result = write_verified_provider_nar(
@@ -2187,10 +2309,14 @@ async fn substituter_nar(
                 stream,
             )
             .await;
-            if !matches!(result, Ok(true)) {
+            if match &result {
+                Ok(true) => false,
+                Err(error) => should_invalidate_peer_route(error),
+                Ok(false) => true,
+            } {
                 invalidate_route(&state.routes, path);
             }
-            result.map(|_| ())
+            result.map(|_| ()).map_err(|error| error.to_string())
         }
         NarProvider::Local => unreachable!("local route returned before peer dispatch"),
     }
@@ -2201,7 +2327,7 @@ async fn write_verified_provider_nar(
     identity: NarIdentity,
     timeout: Duration,
     stream: &mut TcpStream,
-) -> Result<bool, String> {
+) -> Result<bool, PeerTransferFailure> {
     let mut headers_started = false;
     let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 2);
     let mut transfer =
@@ -2215,8 +2341,8 @@ async fn write_verified_provider_nar(
         loop {
             let count = tokio::time::timeout(timeout, receiver.read(&mut chunk))
                 .await
-                .map_err(|_| "peer NAR transfer stalled".to_owned())?
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| PeerTransferFailure::Peer("peer NAR transfer stalled".to_owned()))?
+                .map_err(|error| PeerTransferFailure::Peer(error.to_string()))?;
             if count == 0 {
                 break;
             }
@@ -2229,40 +2355,52 @@ async fn write_verified_provider_nar(
             )?;
             if !headers_started {
                 headers_started = true;
-                write_nar_headers(stream, identity.size().get()).await?;
+                write_nar_headers(stream, identity.size().get())
+                    .await
+                    .map_err(PeerTransferFailure::Downstream)?;
             }
             if send_length > 0 {
                 tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
                     .await
-                    .map_err(|_| "loopback NAR write stalled".to_owned())?
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_| {
+                        PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                    })?
+                    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
                 withheld.drain(..send_length);
             }
         }
         tokio::time::timeout(timeout, &mut transfer)
             .await
-            .map_err(|_| "peer NAR verification stalled".to_owned())?
-            .map_err(|error| format!("peer NAR task failed: {error}"))??;
+            .map_err(|_| PeerTransferFailure::Peer("peer NAR verification stalled".to_owned()))?
+            .map_err(|error| {
+                PeerTransferFailure::Peer(format!("peer NAR task failed: {error}"))
+            })??;
         if received != identity.size().get()
             || NarHash::from_digest(hasher.finalize().into()) != identity.hash()
         {
-            return Err("peer NAR does not match its advertised identity".to_owned());
+            return Err(PeerTransferFailure::Peer(
+                "peer NAR does not match its advertised identity".to_owned(),
+            ));
         }
         if !headers_started {
             headers_started = true;
-            write_nar_headers(stream, identity.size().get()).await?;
+            write_nar_headers(stream, identity.size().get())
+                .await
+                .map_err(PeerTransferFailure::Downstream)?;
         }
         tokio::time::timeout(timeout, stream.write_all(&withheld))
             .await
-            .map_err(|_| "loopback NAR write stalled".to_owned())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
+            .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
         Ok(())
     }
     .await;
     if result.is_err() {
         abort.abort();
         if !headers_started {
-            write_fixed(stream, 404, "Not Found", "text/plain", b"").await?;
+            write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream)?;
             return Ok(false);
         }
     }
@@ -2342,7 +2480,7 @@ struct MdnsNarTransfer<'a> {
 }
 
 impl MdnsNarTransfer<'_> {
-    async fn stream(self, stream: &mut TcpStream) -> Result<(), String> {
+    async fn stream(self, stream: &mut TcpStream) -> Result<(), PeerTransferFailure> {
         let Self {
             cache,
             url,
@@ -2360,21 +2498,27 @@ impl MdnsNarTransfer<'_> {
             timeout,
         } = self;
         if representation.encoded_size().get() > max_encoded_nar_bytes {
-            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream);
         }
-        let Ok(blocking_permit) = blocking_fetches.try_acquire_owned() else {
-            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
-        };
         let decoder_permit = if matches!(
             representation.file_name().encoding(),
             WireEncoding::Compressed(_)
         ) {
-            let Ok(permit) = decoders.try_acquire_owned() else {
-                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            let Some(permit) = acquire_decoder_permit(&decoders, timeout).await else {
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                    .await
+                    .map_err(PeerTransferFailure::Downstream);
             };
             Some(permit)
         } else {
             None
+        };
+        let Ok(blocking_permit) = blocking_fetches.try_acquire_owned() else {
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream);
         };
         let (header_tx, header_rx) = tokio::sync::oneshot::channel();
         let (complete_tx, complete_rx) = tokio::sync::oneshot::channel();
@@ -2443,7 +2587,9 @@ impl MdnsNarTransfer<'_> {
                 if content_length
                     .is_some_and(|length| length != representation.encoded_size().get())
                 {
-                    return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+                    return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                        .await
+                        .map_err(PeerTransferFailure::Downstream);
                 }
                 status
             }
@@ -2455,7 +2601,9 @@ impl MdnsNarTransfer<'_> {
                     &route_path,
                     Instant::now(),
                 );
-                return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+                return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                    .await
+                    .map_err(PeerTransferFailure::Downstream);
             }
         };
         if status == 401 || status == 403 {
@@ -2466,7 +2614,9 @@ impl MdnsNarTransfer<'_> {
                 &route_path,
                 Instant::now(),
             );
-            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream);
         }
         if status != 200 {
             invalidate_mdns_route(
@@ -2476,9 +2626,13 @@ impl MdnsNarTransfer<'_> {
                 &route_path,
                 Instant::now(),
             );
-            return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
+            return write_fixed(stream, 404, "Not Found", "text/plain", b"")
+                .await
+                .map_err(PeerTransferFailure::Downstream);
         }
-        write_nar_headers(stream, identity.size().get()).await?;
+        write_nar_headers(stream, identity.size().get())
+            .await
+            .map_err(PeerTransferFailure::Downstream)?;
         let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
         let mut received = 0u64;
         while let Some(chunk) = tokio::time::timeout(timeout, body_rx.recv())
@@ -2507,8 +2661,10 @@ impl MdnsNarTransfer<'_> {
             if send_length > 0 {
                 tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
                     .await
-                    .map_err(|_| "loopback NAR write stalled".to_owned())?
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|_| {
+                        PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                    })?
+                    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
                 withheld.drain(..send_length);
             }
         }
@@ -2529,8 +2685,8 @@ impl MdnsNarTransfer<'_> {
         }
         tokio::time::timeout(timeout, stream.write_all(&withheld))
             .await
-            .map_err(|_| "loopback NAR write stalled".to_owned())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
+            .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
         worker
             .await
             .map_err(|error| format!("mDNS NAR task failed: {error}"))?;
@@ -2747,23 +2903,25 @@ async fn write_verified_h2_nar(
     sink: &mut TcpStream,
     expected: NarIdentity,
     stall: Duration,
-) -> Result<(), String> {
+) -> Result<(), PeerTransferFailure> {
     let mut received = 0u64;
     let mut hasher = Sha256::new();
     let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
     loop {
         let next = tokio::time::timeout(stall, got.body.data())
             .await
-            .map_err(|_| "mesh body stalled".to_owned())?;
+            .map_err(|_| PeerTransferFailure::Peer("mesh body stalled".to_owned()))?;
         let Some(chunk) = next else {
             break;
         };
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let chunk = chunk.map_err(|error| PeerTransferFailure::Peer(error.to_string()))?;
         received = received
             .checked_add(chunk.len() as u64)
-            .ok_or_else(|| "mesh NAR size overflow".to_owned())?;
+            .ok_or_else(|| PeerTransferFailure::Peer("mesh NAR size overflow".to_owned()))?;
         if received > expected.size().get() {
-            return Err("mesh NAR exceeds its narinfo size".to_owned());
+            return Err(PeerTransferFailure::Peer(
+                "mesh NAR exceeds its narinfo size".to_owned(),
+            ));
         }
         hasher.update(&chunk);
         withheld.extend_from_slice(&chunk);
@@ -2771,48 +2929,27 @@ async fn write_verified_h2_nar(
         if send_length > 0 {
             tokio::time::timeout(stall, sink.write_all(&withheld[..send_length]))
                 .await
-                .map_err(|_| "loopback NAR write stalled".to_owned())?
-                .map_err(|error| error.to_string())?;
+                .map_err(|_| {
+                    PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                })?
+                .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
             withheld.drain(..send_length);
         }
         got.flow
             .release_capacity(chunk.len())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| PeerTransferFailure::Peer(error.to_string()))?;
     }
     let hash = NarHash::from_digest(hasher.finalize().into());
     if received != expected.size().get() || hash != expected.hash() {
-        return Err("mesh NAR does not match its narinfo identity".to_owned());
+        return Err(PeerTransferFailure::Peer(
+            "mesh NAR does not match its narinfo identity".to_owned(),
+        ));
     }
     tokio::time::timeout(stall, sink.write_all(&withheld))
         .await
-        .map_err(|_| "loopback NAR write stalled".to_owned())?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
+        .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
     Ok(())
-}
-
-fn nar_request_path(narinfo: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(narinfo).ok()?;
-    let mut urls = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("URL:").map(str::trim));
-    let url = urls.next()?;
-    if urls.next().is_some() {
-        return None;
-    }
-    let rest = url.strip_prefix("nar/")?;
-    if rest.is_empty()
-        || rest.split('/').any(|segment| {
-            segment.is_empty()
-                || segment == "."
-                || segment == ".."
-                || !segment
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        })
-    {
-        return None;
-    }
-    Some(format!("/nar/{rest}"))
 }
 
 fn normalize_mesh_narinfo(
@@ -2824,18 +2961,31 @@ fn normalize_mesh_narinfo(
     let mut output = String::with_capacity(text.len() + route_id.len());
     let mut transport_written = false;
     for line in text.lines() {
-        if ["URL:", "Compression:", "FileHash:", "FileSize:"]
-            .iter()
-            .any(|name| line.starts_with(name))
-        {
+        let Some((key, raw_value)) = line.split_once(':') else {
+            output.push_str(line);
+            output.push('\n');
+            continue;
+        };
+        if ["URL", "Compression", "FileHash", "FileSize"].contains(&key) {
             continue;
         }
-        if !transport_written && line.starts_with("Sig:") {
-            write_raw_transport_fields(&mut output, claims, route_id);
-            transport_written = true;
+        let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+        if ["Deriver", "CA"].contains(&key) && value.trim().is_empty() {
+            continue;
         }
-        output.push_str(line);
-        output.push('\n');
+        if key == "Sig" {
+            if !transport_written {
+                write_raw_transport_fields(&mut output, claims, route_id);
+                transport_written = true;
+            }
+            output.push_str(line);
+            output.push('\n');
+        } else {
+            output.push_str(key);
+            output.push_str(": ");
+            output.push_str(value);
+            output.push('\n');
+        }
     }
     if !transport_written {
         write_raw_transport_fields(&mut output, claims, route_id);
@@ -2953,6 +3103,26 @@ mod tests {
     struct TestPeerProvider {
         narinfo: Vec<u8>,
         fetcher: Arc<dyn PeerNarFetcher>,
+    }
+
+    struct DelayedTestPeerProvider {
+        delay: Duration,
+    }
+
+    impl PeerProvider for DelayedTestPeerProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Ok(None)
+            })
+        }
     }
 
     impl PeerProvider for TestPeerProvider {
@@ -3104,7 +3274,7 @@ mod tests {
         )
         .await
         .expect_err("wrong hash must be rejected");
-        assert!(error.contains("advertised identity"));
+        assert!(error.to_string().contains("advertised identity"));
         drop(server);
         let mut response = Vec::new();
         client
@@ -3135,6 +3305,27 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 404"));
+    }
+
+    #[tokio::test]
+    async fn decoder_permit_wait_is_bounded_and_does_not_claim_missing_data() {
+        let decoders = Arc::new(Semaphore::new(1));
+        let held = decoders.clone().acquire_owned().await.unwrap();
+        let waiting_decoders = Arc::clone(&decoders);
+        let waiter = tokio::spawn(async move {
+            acquire_decoder_permit(&waiting_decoders, Duration::from_millis(200)).await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(held);
+        assert!(waiter.await.unwrap().is_some());
+
+        let held = decoders.clone().acquire_owned().await.unwrap();
+        assert!(
+            acquire_decoder_permit(&decoders, Duration::from_millis(10))
+                .await
+                .is_none()
+        );
+        drop(held);
     }
 
     #[test]
@@ -3206,7 +3397,6 @@ mod tests {
             usable: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
-            next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
@@ -3216,7 +3406,12 @@ mod tests {
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
             )),
-            peer_providers: vec![provider],
+            peer_providers: vec![
+                Arc::new(DelayedTestPeerProvider {
+                    delay: Duration::from_millis(750),
+                }),
+                provider,
+            ],
             fetch: FetchMode::Http,
             stall: Duration::from_secs(1),
             max_nar_bytes: 1024 * 1024,
@@ -3250,6 +3445,22 @@ mod tests {
             .find_map(|line| line.strip_prefix("URL: nar/"))
             .expect("opaque NAR route");
 
+        let wrong_identity =
+            NarIdentity::new(NarHash::from_digest([0xa5; 32]), (body.len() as u64).into());
+        let wrong_path = format!("/nar/{}", nar_route_id(&store, wrong_identity));
+        let (mut wrong_client, mut wrong_server) = loopback_stream_pair().await;
+        substituter_nar(&mut wrong_server, &state, &wrong_path, true)
+            .await
+            .expect("mismatched route is a clean miss");
+        drop(wrong_server);
+        let mut wrong_response = Vec::new();
+        wrong_client
+            .read_to_end(&mut wrong_response)
+            .await
+            .expect("read mismatched route response");
+        assert!(wrong_response.starts_with(b"HTTP/1.1 404"));
+
+        locked(&state.routes).remove(&format!("/nar/{route}"));
         let (mut client, mut server) = loopback_stream_pair().await;
         substituter_nar(&mut server, &state, &format!("/nar/{route}"), true)
             .await
@@ -3381,6 +3592,45 @@ mod tests {
     }
 
     #[test]
+    fn nar_route_identity_is_stable_and_binds_the_store_and_nar() {
+        let store_hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let identity = NarIdentity::new(NarHash::from_digest([7; 32]), NarSize::new(123));
+        let path = format!("/nar/{}", nar_route_id(&store_hash, identity));
+        assert_eq!(parse_nar_route(&path), Some((store_hash, identity)));
+        assert_eq!(
+            path,
+            format!("/nar/{}", nar_route_id(&store_hash, identity))
+        );
+        assert_ne!(
+            nar_route_id(&store_hash, identity),
+            nar_route_id(
+                &store_hash,
+                NarIdentity::new(NarHash::from_digest([8; 32]), NarSize::new(123))
+            )
+        );
+        assert!(parse_nar_route("/nar/narjar-0000000000000000.nar").is_none());
+    }
+
+    #[test]
+    fn peer_attempt_deadline_reserves_time_for_remaining_providers() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + Duration::from_secs(9);
+        let first = peer_attempt_deadline(deadline, 3);
+        assert!(first.duration_since(now) < Duration::from_secs(4));
+        assert_eq!(peer_attempt_deadline(deadline, 1), deadline);
+    }
+
+    #[test]
+    fn only_peer_failures_invalidate_reusable_routes() {
+        assert!(should_invalidate_peer_route(&PeerTransferFailure::Peer(
+            "upstream read failed".to_owned()
+        )));
+        assert!(!should_invalidate_peer_route(
+            &PeerTransferFailure::Downstream("client disconnected".to_owned())
+        ));
+    }
+
+    #[test]
     fn mesh_listen_alone_does_not_bind_the_loopback_substituter() {
         let settings = settings_from_cli(&[], Some("127.0.0.1:0"), false, Duration::from_secs(1))
             .expect("mesh listener settings")
@@ -3482,7 +3732,6 @@ mod tests {
             usable: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
-            next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(1)),
             peer_fetches: Arc::new(Semaphore::new(0)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
@@ -3728,7 +3977,6 @@ mod tests {
             usable: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
-            next_route: AtomicU64::new(0),
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
@@ -3894,7 +4142,6 @@ mod tests {
                 usable: Mutex::new(BTreeSet::new()),
                 peer_backoff: Mutex::new(BTreeMap::new()),
                 routes: Mutex::new(MeshRoutes::default()),
-                next_route: AtomicU64::new(0),
                 substituter_connections: Arc::new(Semaphore::new(1)),
                 peer_fetches: Arc::new(Semaphore::new(1)),
                 blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
@@ -4111,12 +4358,32 @@ mod tests {
              NarHash: sha256:{hash}\n\
              NarSize: {}\n\
              References:\n\
+             Deriver: \n\
+             CA:\n\
              Sig: cache.example:AAAA\n",
             "11111111111111111111111111111111",
             raw.len()
         )
         .into_bytes();
+        let store = StoreHash::parse(store_hash).expect("store hash");
+        let claims = NarInfoClaims::parse_external_logical_claims(&store, &narinfo)
+            .expect("logical claims with an empty optional deriver");
+        let valid_deriver = format!("{}-dependency.drv", store.as_str());
+        let valid_deriver_info = String::from_utf8(narinfo.clone())
+            .expect("narinfo utf-8")
+            .replace("Deriver: \n", &format!("Deriver: {valid_deriver}\n"))
+            .replace("CA:\n", "CA: fixed:sha256:0123456789abcdef\n");
+        let normalized_with_deriver = normalize_mesh_narinfo(
+            valid_deriver_info.as_bytes(),
+            &claims,
+            &nar_route_id(&store, claims.identity()),
+        )
+        .expect("normalize valid deriver");
+        let normalized_with_optional_fields = String::from_utf8(normalized_with_deriver).unwrap();
+        assert!(normalized_with_optional_fields.contains(&format!("Deriver: {valid_deriver}\n")));
+        assert!(normalized_with_optional_fields.contains("CA: fixed:sha256:0123456789abcdef\n"));
         let upstream_nar = raw.clone();
+        let raw_nar_path = format!("/nar/{hash}.nar");
         let script = Arc::new(move |host: &MeshHost, path: &str| {
             recorded
                 .lock()
@@ -4131,7 +4398,7 @@ mod tests {
             if path.ends_with(".narinfo") {
                 return Ok(ScriptReply::Body(narinfo.clone()));
             }
-            if path == "/nar/original.nar.xz" && host.name() == "hit" {
+            if path == raw_nar_path && host.name() == "hit" {
                 return Ok(ScriptReply::Body(upstream_nar.clone()));
             }
             Err(format!("unexpected {} {path}", host.name()))
@@ -4171,9 +4438,13 @@ mod tests {
         );
         assert!(head_info_route.starts_with("HTTP/1.1 200"));
         assert!(head_info_route.ends_with("\r\n\r\n"));
+        let expected_identity = NarIdentity::new(hash, (raw.len() as u64).into());
+        let stable_route = nar_route_id(&StoreHash::parse(store_hash).unwrap(), expected_identity);
         let head_registered_nar = http1(
             &mesh,
-            "HEAD /nar/narjar-0000000000000000.nar HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            &format!(
+                "HEAD /nar/{stable_route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
         );
         assert!(head_registered_nar.starts_with("HTTP/1.1 200"));
         let body = http1(
@@ -4188,6 +4459,9 @@ mod tests {
         assert!(body.contains("Compression: none"));
         assert!(body.contains(&format!("FileHash: sha256:{hash}")));
         assert!(body.contains(&format!("FileSize: {}", raw.len())));
+        assert!(body.contains("References: \n"));
+        assert!(!body.contains("Deriver:"));
+        assert!(!body.contains("CA:"));
         assert!(!body.contains("original.nar.xz"));
         let route = body
             .lines()
@@ -4223,7 +4497,7 @@ mod tests {
         let seen = calls.lock().expect("calls");
         assert!(
             seen.iter()
-                .any(|(name, path)| name == "hit" && path == "/nar/original.nar.xz")
+                .any(|(name, path)| name == "hit" && path == &format!("/nar/{hash}.nar"))
         );
         assert!(
             !seen
