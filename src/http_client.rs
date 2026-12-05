@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 
 use ureq::{
     Agent, ProxyProtocol, Timeout,
@@ -19,6 +22,31 @@ pub(crate) fn idle_agent(timeout: Duration) -> Agent {
 /// Like [`idle_agent`], but a 404 or other HTTP status stays on the response.
 pub(crate) fn idle_agent_allowing_status(timeout: Duration) -> Agent {
     idle_agent_with(timeout, false)
+}
+
+fn is_stale_connection_reset(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
+/// Issue one idempotent request and retry once if a pooled socket reset cleanly before headers.
+pub(crate) fn get_retrying_stale_reset(
+    mut call: impl FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+    match call() {
+        Ok(response) => Ok(response),
+        Err(error) if is_stale_connection_reset(&error) => call(),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn idle_agent_with_resolver(

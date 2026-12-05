@@ -181,36 +181,6 @@ pub(super) fn request_status(
     })
 }
 
-fn is_stale_connection_reset(error: &ureq::Error) -> bool {
-    matches!(
-        error,
-        ureq::Error::Io(io)
-            if matches!(
-                io.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::UnexpectedEof
-            )
-    )
-}
-
-fn call_get_retrying_stale_reset(
-    agent: &Agent,
-    url: &HttpUrl,
-    authorization: Option<&str>,
-) -> Result<Response, PushError> {
-    match configure_request(agent.get(url.as_str()), authorization, None).call() {
-        Ok(response) => Ok(response),
-        Err(error) if is_stale_connection_reset(&error) => {
-            configure_request(agent.get(url.as_str()), authorization, None)
-                .call()
-                .map_err(|retry_error| format!("GET {url} failed: {retry_error}").into())
-        }
-        Err(error) => Err(format!("GET {url} failed: {error}").into()),
-    }
-}
-
 pub(super) fn get_bounded(
     agent: &Agent,
     url: &HttpUrl,
@@ -220,7 +190,10 @@ pub(super) fn get_bounded(
 ) -> Result<GetResponse, PushError> {
     let (request_url, response) =
         send_with_retries(RequestKind::Get(purpose), url, |request_url| {
-            call_get_retrying_stale_reset(agent, request_url, authorization)
+            crate::http_client::get_retrying_stale_reset(|| {
+                configure_request(agent.get(request_url.as_str()), authorization, None).call()
+            })
+            .map_err(|error| format!("GET {request_url} failed: {error}").into())
         })?;
     match response.status() {
         StatusCode::OK => read_bounded_success_body(response, &request_url, max_body_bytes)

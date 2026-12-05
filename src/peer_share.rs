@@ -28,7 +28,7 @@ use sqlite::{Connection, ConnectionThreadSafe, OpenFlags, State};
 use crate::{
     cache::narinfo::{MAX_NARINFO_BYTES, NarInfoClaims, NarInfoMetadata, NixStorePath},
     cache::storage::StoreHash,
-    http_client::idle_agent_allowing_status,
+    http_client::{get_retrying_stale_reset, idle_agent_allowing_status},
     http_url::HttpUrl,
     narinfo_signing::NixSigningKey,
     push::hash_store_nar,
@@ -545,10 +545,7 @@ impl UpstreamNarinfo for HttpUpstream<'_> {
             self.upstream.as_str().trim_end_matches('/'),
             hash.as_str()
         );
-        let response = self
-            .agent
-            .get(&url)
-            .call()
+        let response = get_retrying_stale_reset(|| self.agent.get(&url).call())
             .map_err(|error| format!("GET {url} failed: {error}"))?;
         match response.status().as_u16() {
             200 => read_narinfo(response, &url).map(Some),
@@ -1157,5 +1154,68 @@ mod tests {
         assert!(error.contains("cannot read Nix store"));
         assert!(error.contains("missing"));
         ensure_store_readable(root.path()).unwrap();
+    }
+
+    #[test]
+    fn http_upstream_retries_once_when_reused_connection_resets_before_headers() {
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut first);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+
+            let mut next_request_byte = [0; 1];
+            reader.get_mut().read_exact(&mut next_request_byte).unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut second);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody")
+                .unwrap();
+        });
+
+        let upstream = HttpUpstream {
+            upstream: &format!("http://{address}").parse().unwrap(),
+            agent: idle_agent_allowing_status(Duration::from_secs(5)),
+        };
+        assert_eq!(
+            upstream.fetch(&StoreHash::parse(HASH).unwrap()).unwrap(),
+            None
+        );
+        let second = upstream.fetch(&StoreHash::parse(OTHER).unwrap()).unwrap();
+        server.join().unwrap();
+        assert_eq!(second.as_deref(), Some(b"body".as_slice()));
     }
 }

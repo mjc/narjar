@@ -1673,8 +1673,11 @@ async fn serve_nar(
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let writing = Arc::clone(&index);
     let joined = tokio::task::spawn_blocking(move || {
-        let writer = ChanWriter { tx };
-        writing.write_nar(&hash, writer)
+        let mut writer = ChanWriter::new(tx);
+        writing.write_nar(&hash, &mut writer)?;
+        writer
+            .flush_buffer()
+            .map_err(|error| crate::peer_share::ShareServeError::Failed(error.to_string()))
     });
     let mut forward_error = None;
     while let Some(chunk) = rx.recv().await {
@@ -1696,20 +1699,59 @@ async fn serve_nar(
 
 struct ChanWriter {
     tx: tokio::sync::mpsc::Sender<Bytes>,
+    buffer: Vec<u8>,
+}
+
+impl ChanWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Bytes>) -> Self {
+        Self {
+            tx,
+            buffer: Vec::with_capacity(NAR_CHUNK),
+        }
+    }
+
+    fn send_chunk(&self, chunk: &[u8]) -> io::Result<()> {
+        self.tx
+            .blocking_send(Bytes::copy_from_slice(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mesh client stopped"))
+    }
+
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
+        let chunk = Bytes::copy_from_slice(&self.buffer);
+        self.buffer.clear();
+        self.tx
+            .blocking_send(chunk)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mesh client stopped"))
+    }
 }
 
 impl Write for ChanWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        for chunk in buf.chunks(NAR_CHUNK) {
-            self.tx
-                .blocking_send(Bytes::copy_from_slice(chunk))
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mesh client stopped"))?;
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        let written = buf.len();
+        if !self.buffer.is_empty() {
+            let take = buf.len().min(NAR_CHUNK - self.buffer.len());
+            self.buffer.extend_from_slice(&buf[..take]);
+            buf = &buf[take..];
+            if self.buffer.len() == NAR_CHUNK {
+                self.flush_buffer()?;
+            }
         }
-        Ok(buf.len())
+        while buf.len() >= NAR_CHUNK {
+            let (chunk, rest) = buf.split_at(NAR_CHUNK);
+            self.send_chunk(chunk)?;
+            buf = rest;
+        }
+        if !buf.is_empty() {
+            self.buffer.extend_from_slice(buf);
+        }
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.flush_buffer()
     }
 }
 
@@ -5495,5 +5537,89 @@ mod tests {
         let read = client.read(&mut buf).expect("eof");
         assert_eq!(read, 0);
         drop(mesh);
+    }
+
+    #[test]
+    fn mesh_listener_coalesces_small_nar_writes_without_too_many_data_frames() {
+        let root = tempfile::tempdir().unwrap();
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let basename = format!("{hash}-small-files");
+        let dir = root.path().join(&basename);
+        std::fs::create_dir(&dir).unwrap();
+        for index in 0..600 {
+            std::fs::write(dir.join(format!("file-{index:04}")), b"hello").unwrap();
+        }
+        let (digest, nar_size) = crate::push::hash_store_nar(&dir).unwrap();
+        let identity = narjar::object::NarIdentity::new(
+            narjar::object::NarHash::from_digest(digest),
+            narjar::object::NarSize::new(nar_size),
+        );
+        let metadata = crate::cache::narinfo::NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{basename}"),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            vec!["cache.example:AAAA".to_owned()],
+        )
+        .unwrap();
+        let narinfo = metadata
+            .serialize(narjar::object::NarRepresentation::Raw(identity))
+            .unwrap();
+        let index = Arc::new(ShareIndex::new(crate::peer_share::PeerShareSettings {
+            store_root: root.path().to_path_buf(),
+            upstream: "https://cache.nixos.org".parse().unwrap(),
+            publish_all: false,
+            signing_key: None,
+            state_dir: None,
+            refresh_interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(1),
+        }));
+        let parsed = StoreHash::parse(hash).unwrap();
+        index.insert_offered_for_test(parsed, narinfo.clone());
+        let text = std::str::from_utf8(&narinfo).unwrap();
+        let url = text
+            .lines()
+            .find_map(|line| line.strip_prefix("URL:"))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let stall = Duration::from_secs(2);
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shared = Arc::clone(&index);
+            let (_shutdown, rx) = watch::channel(false);
+            tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                serve_connection(stream, Some(shared), stall, rx).await;
+            });
+            let deadline = tokio::time::Instant::now() + stall;
+            let mut opened = http2_exchange(
+                TcpStream::connect(addr).await.unwrap(),
+                &format!("/{url}"),
+                deadline,
+            )
+            .await
+            .expect("exchange");
+            assert_eq!(opened.status, 200);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let nar = read_limited(&mut opened, 1024 * 1024, deadline)
+                .await
+                .expect("body");
+            let mut direct = Vec::new();
+            index.write_nar(&parsed, &mut direct).unwrap();
+            assert_eq!(nar, direct);
+        });
+        drop(root);
     }
 }
