@@ -62,12 +62,13 @@ const MAX_PEER_FETCHES: usize = 16;
 const MAX_BLOCKING_PEER_IO: usize = 16;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
+const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_NAR_ROUTES: usize = 4096;
 const NAR_ROUTE_TTL: Duration = crate::cache::storage::ONLINE_GC_GRACE;
 #[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const MAX_MDNS_CACHES: usize = 64;
-const OUTSIDE_TAILSCALE: &str = "mesh address is outside the tailscale ranges";
+const OUTSIDE_MESH_RANGES: &str = "mesh address is outside the private LAN and tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
 
@@ -263,7 +264,7 @@ fn valid_token(value: &str) -> bool {
 }
 
 pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         IpAddr::V4(addr) => {
             let octets = addr.octets();
             octets[0] == 100 && (octets[1] & 0xc0) == 0x40
@@ -275,18 +276,36 @@ pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn is_lan_private(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(addr) => addr.is_private(),
+        IpAddr::V6(addr) => {
+            let segments = addr.segments();
+            let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            (is_ula && !is_tailscale(ip)) || is_link_local
+        }
+    }
+}
+
+pub(crate) fn is_mesh_addr(ip: IpAddr) -> bool {
+    is_lan_private(ip) || is_tailscale(ip)
+}
+
 pub(crate) fn choose_addr(addrs: &[SocketAddr]) -> Result<SocketAddr, String> {
     addrs
         .iter()
         .copied()
-        .find(|addr| is_tailscale(addr.ip()))
-        .ok_or_else(|| OUTSIDE_TAILSCALE.to_owned())
+        .find(|addr| is_lan_private(addr.ip()))
+        .or_else(|| addrs.iter().copied().find(|addr| is_tailscale(addr.ip())))
+        .ok_or_else(|| OUTSIDE_MESH_RANGES.to_owned())
 }
 
 /// Dial only after [`choose_addr`] accepts the address.
 ///
-/// The closure is the dial. An address outside the Tailscale ranges returns
-/// before the closure runs.
+/// The closure is the dial. Addresses outside the private LAN and Tailscale
+/// ranges return before the closure runs, and private LAN addresses are chosen
+/// before Tailscale addresses when both are present.
 #[cfg(test)]
 pub(crate) fn dial_resolved<T>(
     addrs: &[SocketAddr],
@@ -296,7 +315,11 @@ pub(crate) fn dial_resolved<T>(
 }
 
 pub(crate) fn source_allowed(ip: IpAddr, hosts: &[MeshHost]) -> bool {
-    is_tailscale(ip) && hosts.iter().any(|host| host.literal_ip() == Some(ip))
+    let canonical = ip.to_canonical();
+    is_mesh_addr(canonical)
+        && hosts
+            .iter()
+            .any(|host| host.literal_ip().map(|addr| addr.to_canonical()) == Some(canonical))
 }
 
 pub(crate) fn fetch_targets<'a>(hosts: &'a [MeshHost], own: &[u8]) -> Vec<&'a MeshHost> {
@@ -325,6 +348,7 @@ enum FetchMode {
 pub(crate) enum ScriptReply {
     Miss,
     Body(Vec<u8>),
+    Pending,
 }
 
 #[cfg(test)]
@@ -341,6 +365,7 @@ struct MeshState {
     own: Vec<u8>,
     allow: Mutex<NameAllow>,
     usable: Mutex<BTreeSet<String>>,
+    probing: Mutex<BTreeSet<String>>,
     peer_backoff: Mutex<BTreeMap<String, Instant>>,
     routes: Mutex<MeshRoutes>,
     substituter_connections: Arc<Semaphore>,
@@ -351,6 +376,7 @@ struct MeshState {
     peer_providers: Vec<Arc<dyn PeerProvider>>,
     fetch: FetchMode,
     stall: Duration,
+    connect_timeout: Duration,
     max_nar_bytes: u64,
     max_encoded_nar_bytes: u64,
     max_decoder_memory_bytes: u64,
@@ -602,8 +628,21 @@ enum MdnsFetchError {
     Peer,
 }
 
+fn bounded_connect_timeout(remaining: Duration, cap: Duration) -> (Duration, bool) {
+    if remaining > cap {
+        (cap, true)
+    } else {
+        (remaining, false)
+    }
+}
+
 fn mdns_ureq_error(error: UreqError) -> MdnsFetchError {
+    mdns_ureq_error_with_cap(error, false)
+}
+
+fn mdns_ureq_error_with_cap(error: UreqError, capped_connect: bool) -> MdnsFetchError {
     match error {
+        UreqError::Timeout(ureq::Timeout::Connect) if capped_connect => MdnsFetchError::Peer,
         UreqError::Timeout(_) => MdnsFetchError::Deadline,
         _ => MdnsFetchError::Peer,
     }
@@ -639,6 +678,7 @@ async fn fetch_mdns_bytes(
     let blocking_permit = Arc::clone(blocking_fetches)
         .try_acquire_owned()
         .map_err(|_| MdnsFetchError::LocalCapacity)?;
+    let (connect_timeout, capped_connect) = bounded_connect_timeout(timeout, PEER_CONNECT_TIMEOUT);
     tokio::task::spawn_blocking(move || {
         let _blocking_permit = blocking_permit;
         let agent = Agent::with_parts(
@@ -648,7 +688,7 @@ async fn fetch_mdns_bytes(
                 .http_status_as_error(false)
                 .timeout_global(Some(timeout))
                 .timeout_resolve(Some(timeout))
-                .timeout_connect(Some(timeout))
+                .timeout_connect(Some(connect_timeout))
                 .build(),
             DefaultConnector::default(),
             MdnsResolver::for_cache(&cache, listener),
@@ -657,7 +697,7 @@ async fn fetch_mdns_bytes(
             .get(url.as_str())
             .header("Accept-Encoding", "identity")
             .call()
-            .map_err(mdns_ureq_error)?;
+            .map_err(|error| mdns_ureq_error_with_cap(error, capped_connect))?;
         let content_length =
             parse_content_length(response.headers()).map_err(|_| MdnsFetchError::Peer)?;
         let content_encoding = response
@@ -1070,6 +1110,7 @@ impl StoreMesh {
             own: own_hostname(),
             allow: Mutex::new(allow),
             usable: Mutex::new(BTreeSet::new()),
+            probing: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
@@ -1080,6 +1121,7 @@ impl StoreMesh {
             peer_providers,
             fetch,
             stall: settings.stall_timeout,
+            connect_timeout: PEER_CONNECT_TIMEOUT,
             max_nar_bytes: settings.max_nar_bytes,
             max_encoded_nar_bytes: settings.max_encoded_nar_bytes,
             max_decoder_memory_bytes: settings.max_decoder_memory_bytes,
@@ -1275,6 +1317,8 @@ async fn resolve_host(
 #[derive(Debug)]
 enum MeshFetchError {
     LocalCapacity,
+    ProbeInProgress,
+    BackedOff,
     Deadline,
     Peer(String),
 }
@@ -1283,14 +1327,21 @@ impl std::fmt::Display for MeshFetchError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LocalCapacity => formatter.write_str("blocking peer I/O capacity is full"),
+            Self::ProbeInProgress => formatter.write_str("mesh peer probe is already in progress"),
+            Self::BackedOff => formatter.write_str("mesh peer is backed off"),
             Self::Deadline => formatter.write_str("mesh peer attempt deadline expired"),
             Self::Peer(message) => formatter.write_str(message),
         }
     }
 }
 
+#[cfg(test)]
 fn mesh_dial_error(error: io::Error, name: &str) -> MeshFetchError {
-    if error.kind() == io::ErrorKind::TimedOut {
+    mesh_dial_error_with_cap(error, name, false)
+}
+
+fn mesh_dial_error_with_cap(error: io::Error, name: &str, capped_connect: bool) -> MeshFetchError {
+    if error.kind() == io::ErrorKind::TimedOut && !capped_connect {
         MeshFetchError::Deadline
     } else {
         MeshFetchError::Peer(format!("cannot dial {name}: {error}"))
@@ -1308,6 +1359,7 @@ fn reserve_blocking_peer_io(
 async fn connect_host(
     host: &MeshHost,
     deadline: tokio::time::Instant,
+    connect_cap: Duration,
     blocking_peer_io: &Arc<Semaphore>,
 ) -> Result<TcpStream, MeshFetchError> {
     let resolve_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1325,12 +1377,13 @@ async fn connect_host(
     let dial_name = name.clone();
     let std_stream = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let dial_timeout = dial_deadline.saturating_duration_since(std::time::Instant::now());
-        if dial_timeout.is_zero() {
+        let remaining = dial_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
             return Err(MeshFetchError::Deadline);
         }
+        let (dial_timeout, capped_connect) = bounded_connect_timeout(remaining, connect_cap);
         std::net::TcpStream::connect_timeout(&address, dial_timeout)
-            .map_err(|error| mesh_dial_error(error, &dial_name))
+            .map_err(|error| mesh_dial_error_with_cap(error, &dial_name, capped_connect))
     })
     .await
     .map_err(|_| MeshFetchError::Peer(format!("cannot dial {name}")))??;
@@ -1344,7 +1397,9 @@ async fn connect_host(
 }
 
 fn client_allowed(ip: IpAddr, hosts: &[MeshHost], resolved: &[IpAddr]) -> bool {
-    source_allowed(ip, hosts) || (is_tailscale(ip) && resolved.contains(&ip))
+    let canonical = ip.to_canonical();
+    source_allowed(canonical, hosts)
+        || (is_mesh_addr(canonical) && resolved.iter().any(|addr| addr.to_canonical() == canonical))
 }
 
 async fn serve_listener(
@@ -1534,7 +1589,9 @@ fn peer_attempt_deadline(
 
 fn should_back_off_mesh_attempt(error: &MeshFetchError, attempt_is_share: bool) -> bool {
     match error {
-        MeshFetchError::LocalCapacity => false,
+        MeshFetchError::LocalCapacity
+        | MeshFetchError::ProbeInProgress
+        | MeshFetchError::BackedOff => false,
         MeshFetchError::Deadline if attempt_is_share => false,
         MeshFetchError::Deadline | MeshFetchError::Peer(_) => true,
     }
@@ -2062,14 +2119,19 @@ async fn lookup_peer_narinfo(
     let mut mesh_failed = false;
     let mut mdns_failed = false;
     let mut mdns_attempted = false;
-    let mut mesh_hosts = Vec::new();
+    let mut usable_hosts = Vec::new();
+    let mut unverified_hosts = Vec::new();
     for host in fetch_targets(&state.hosts, &state.own) {
         if mesh_peer_is_backed_off(state, host, Instant::now()) {
             mesh_failed = true;
+        } else if locked(&state.usable).contains(host.name()) {
+            usable_hosts.push(host);
         } else {
-            mesh_hosts.push(host);
+            unverified_hosts.push(host);
         }
     }
+    usable_hosts.extend(unverified_hosts);
+    let mesh_hosts = usable_hosts;
     let mdns_candidates = state.mdns_catalog.candidates(Instant::now());
     let mut attempts_remaining =
         mesh_hosts.len() + mdns_candidates.len() + state.peer_providers.len();
@@ -2081,7 +2143,7 @@ async fn lookup_peer_narinfo(
             peer_attempt_deadline(deadline, attempts_remaining, state.stall);
         attempts_remaining = attempts_remaining.saturating_sub(1);
         let attempt = tokio::time::timeout_at(attempt_deadline, async {
-            ensure_usable(state, host, attempt_deadline).await?;
+            ensure_usable(state, host, attempt_deadline, attempt_is_share).await?;
             fetch_bytes(state, host, path, narinfo_limit(), attempt_deadline).await
         })
         .await;
@@ -2134,6 +2196,9 @@ async fn lookup_peer_narinfo(
                 return Some(normalized);
             }
             Ok(Ok(None)) => {}
+            Ok(Err(MeshFetchError::BackedOff)) => {
+                mesh_failed = true;
+            }
             Ok(Err(error)) => {
                 if should_back_off_mesh_attempt(&error, attempt_is_share) {
                     mesh_failed = true;
@@ -2486,6 +2551,7 @@ async fn substituter_nar(
             ScriptReply::Miss => {
                 return write_fixed(stream, 404, "Not Found", "text/plain", b"").await;
             }
+            ScriptReply::Pending => std::future::pending().await,
         };
         if body.len() as u64 != route.identity.size().get()
             || NarHash::from_digest(Sha256::digest(&body).into()) != route.identity.hash()
@@ -3001,25 +3067,76 @@ fn mdns_agent(cache: &MdnsCache, listener: SocketAddr, timeout: Duration) -> Age
     crate::http_client::idle_agent_with_resolver(timeout, MdnsResolver::for_cache(cache, listener))
 }
 
+struct ProbeGuard<'a> {
+    probing: &'a Mutex<BTreeSet<String>>,
+    name: String,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        locked(self.probing).remove(&self.name);
+    }
+}
+
 async fn ensure_usable(
     state: &MeshState,
     host: &MeshHost,
     deadline: tokio::time::Instant,
+    attempt_is_share: bool,
 ) -> Result<(), MeshFetchError> {
     if locked(&state.usable).contains(host.name()) {
         return Ok(());
     }
-    match fetch_bytes(state, host, "/nix-cache-info", 64 * 1024, deadline).await? {
-        Some(_) => {
+    if !locked(&state.probing).insert(host.name().to_owned()) {
+        return Err(MeshFetchError::ProbeInProgress);
+    }
+    let _probe_guard = ProbeGuard {
+        probing: &state.probing,
+        name: host.name().to_owned(),
+    };
+    if locked(&state.usable).contains(host.name()) {
+        return Ok(());
+    }
+    if mesh_peer_is_backed_off(state, host, Instant::now()) {
+        return Err(MeshFetchError::BackedOff);
+    }
+    let now = tokio::time::Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining.is_zero() {
+        return Err(MeshFetchError::Deadline);
+    }
+    let (probe_timeout, capped_probe) = bounded_connect_timeout(remaining, state.connect_timeout);
+    let probe_deadline = now
+        .checked_add(probe_timeout)
+        .unwrap_or(deadline)
+        .min(deadline);
+    let result = match tokio::time::timeout_at(
+        probe_deadline,
+        fetch_bytes(state, host, "/nix-cache-info", 64 * 1024, probe_deadline),
+    )
+    .await
+    {
+        Ok(Ok(Some(_))) => {
             locked(&state.usable).insert(host.name().to_owned());
             locked(&state.peer_backoff).remove(host.name());
-            Ok(())
+            return Ok(());
         }
-        None => Err(MeshFetchError::Peer(format!(
+        Ok(Ok(None)) => Err(MeshFetchError::Peer(format!(
             "mesh host {} has no cache info",
             host.name()
         ))),
+        Ok(Err(MeshFetchError::Deadline)) | Err(_) if capped_probe => Err(MeshFetchError::Peer(
+            format!("mesh host {} cache info timed out", host.name()),
+        )),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(MeshFetchError::Deadline),
+    };
+    if let Err(error) = &result
+        && should_back_off_mesh_attempt(error, attempt_is_share)
+    {
+        back_off_mesh_peer(state, host, Instant::now());
     }
+    result
 }
 
 fn mesh_peer_is_backed_off(state: &MeshState, host: &MeshHost, now: Instant) -> bool {
@@ -3072,6 +3189,7 @@ async fn fetch_bytes(
                 "mesh response is too large".to_owned(),
             )),
             ScriptReply::Body(body) => Ok(Some(body)),
+            ScriptReply::Pending => std::future::pending().await,
         },
     }
 }
@@ -3089,7 +3207,13 @@ async fn http2_open(
     path: &str,
     deadline: tokio::time::Instant,
 ) -> Result<H2Response, MeshFetchError> {
-    let stream = connect_host(host, deadline, &state.blocking_peer_io).await?;
+    let stream = connect_host(
+        host,
+        deadline,
+        state.connect_timeout,
+        &state.blocking_peer_io,
+    )
+    .await?;
     http2_exchange(stream, path, deadline).await
 }
 
@@ -3450,6 +3574,7 @@ mod tests {
                 retry_soon: false,
             }),
             usable: Mutex::new(BTreeSet::new()),
+            probing: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             substituter_connections: Arc::new(Semaphore::new(1)),
@@ -3464,6 +3589,7 @@ mod tests {
             peer_providers: Vec::new(),
             fetch,
             stall: Duration::from_secs(2),
+            connect_timeout: PEER_CONNECT_TIMEOUT,
             max_nar_bytes,
             max_encoded_nar_bytes: max_nar_bytes,
             max_decoder_memory_bytes: 1024 * 1024,
@@ -3793,6 +3919,7 @@ mod tests {
                 retry_soon: false,
             }),
             usable: Mutex::new(BTreeSet::new()),
+            probing: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             substituter_connections: Arc::new(Semaphore::new(2)),
@@ -3813,6 +3940,7 @@ mod tests {
             ],
             fetch: FetchMode::Http,
             stall: Duration::from_secs(1),
+            connect_timeout: PEER_CONNECT_TIMEOUT,
             max_nar_bytes: 1024 * 1024,
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 1024 * 1024,
@@ -4295,7 +4423,7 @@ mod tests {
         let deadline = tokio::time::Instant::now();
 
         assert!(
-            connect_host(&host, deadline, &blocking_peer_io)
+            connect_host(&host, deadline, PEER_CONNECT_TIMEOUT, &blocking_peer_io)
                 .await
                 .is_err()
         );
@@ -4412,6 +4540,7 @@ mod tests {
                 retry_soon: false,
             }),
             usable: Mutex::new(BTreeSet::new()),
+            probing: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             substituter_connections: Arc::new(Semaphore::new(1)),
@@ -4426,6 +4555,7 @@ mod tests {
             peer_providers: Vec::new(),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
+            connect_timeout: PEER_CONNECT_TIMEOUT,
             max_nar_bytes: 1024 * 1024,
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 1024 * 1024,
@@ -4657,6 +4787,7 @@ mod tests {
                 retry_soon: false,
             }),
             usable: Mutex::new(BTreeSet::new()),
+            probing: Mutex::new(BTreeSet::new()),
             peer_backoff: Mutex::new(BTreeMap::new()),
             routes: Mutex::new(MeshRoutes::default()),
             substituter_connections: Arc::new(Semaphore::new(2)),
@@ -4667,6 +4798,7 @@ mod tests {
             peer_providers: Vec::new(),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
+            connect_timeout: PEER_CONNECT_TIMEOUT,
             max_nar_bytes: 1024 * 1024,
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 64 * 1024 * 1024,
@@ -4822,6 +4954,7 @@ mod tests {
                     retry_soon: false,
                 }),
                 usable: Mutex::new(BTreeSet::new()),
+                probing: Mutex::new(BTreeSet::new()),
                 peer_backoff: Mutex::new(BTreeMap::new()),
                 routes: Mutex::new(MeshRoutes::default()),
                 substituter_connections: Arc::new(Semaphore::new(1)),
@@ -4832,6 +4965,7 @@ mod tests {
                 peer_providers: Vec::new(),
                 fetch: FetchMode::Http,
                 stall: Duration::from_secs(2),
+                connect_timeout: PEER_CONNECT_TIMEOUT,
                 max_nar_bytes: 1024 * 1024,
                 max_encoded_nar_bytes: 1024 * 1024,
                 max_decoder_memory_bytes: 1024 * 1024,
@@ -4904,29 +5038,59 @@ mod tests {
     }
 
     #[test]
-    fn a_resolved_address_outside_the_tailscale_ranges_is_not_dialed() {
+    fn a_resolved_address_outside_private_lan_and_tailscale_ranges_is_not_dialed() {
         let outside: SocketAddr = "203.0.113.5:9722".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:9722".parse().unwrap();
         let mut dials = 0;
-        let error = dial_resolved(&[outside], |_| {
+        let error = dial_resolved(&[outside, loopback], |_| {
             dials += 1;
             Ok(())
         })
         .expect_err("outside");
         assert_eq!(dials, 0);
-        assert_eq!(error, OUTSIDE_TAILSCALE);
-        let inside: SocketAddr = "100.64.0.2:9722".parse().unwrap();
-        let chosen = dial_resolved(&[outside, inside], Ok).expect("inside");
-        assert_eq!(chosen, inside);
+        assert_eq!(error, OUTSIDE_MESH_RANGES);
+
+        let tailscale: SocketAddr = "100.64.0.2:9722".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.9:9722".parse().unwrap();
+        assert_eq!(dial_resolved(&[outside, tailscale], Ok).unwrap(), tailscale);
+        assert_eq!(dial_resolved(&[outside, tailscale, lan], Ok).unwrap(), lan);
+        assert!(is_lan_private(Ipv4Addr::new(10, 0, 0, 5).into()));
+        assert!(is_lan_private(Ipv4Addr::new(172, 16, 0, 5).into()));
+        assert!(is_lan_private(Ipv4Addr::new(192, 168, 1, 5).into()));
+        assert!(!is_lan_private(Ipv4Addr::new(169, 254, 1, 5).into()));
+        assert!(is_lan_private(
+            "fd12:3456::1".parse::<Ipv6Addr>().unwrap().into()
+        ));
+        assert!(!is_lan_private(
+            "fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap().into()
+        ));
+        assert!(is_lan_private(
+            "fe80::1".parse::<Ipv6Addr>().unwrap().into()
+        ));
+        assert!(is_mesh_addr(Ipv4Addr::new(192, 168, 1, 9).into()));
+        assert!(is_mesh_addr(Ipv4Addr::new(100, 64, 0, 2).into()));
+        assert!(!is_mesh_addr(Ipv4Addr::new(203, 0, 113, 5).into()));
+        assert!(!is_mesh_addr(Ipv4Addr::LOCALHOST.into()));
     }
 
     #[test]
-    fn source_allowed_requires_a_mapped_tailscale_address() {
+    fn source_allowed_accepts_mapped_private_lan_and_tailscale_addresses() {
         let hosts = vec![
             host("other=100.64.0.2"),
+            host("lan=192.168.1.5"),
             host("public=203.0.113.5"),
             host("named=machine.tail.ts.net"),
         ];
         assert!(source_allowed(Ipv4Addr::new(100, 64, 0, 2).into(), &hosts));
+        assert!(source_allowed(Ipv4Addr::new(192, 168, 1, 5).into(), &hosts));
+        assert!(source_allowed(
+            "::ffff:192.168.1.5".parse::<Ipv6Addr>().unwrap().into(),
+            &hosts
+        ));
+        assert!(!source_allowed(
+            Ipv4Addr::new(192, 168, 1, 6).into(),
+            &hosts
+        ));
         assert!(!source_allowed(Ipv4Addr::new(100, 64, 0, 3).into(), &hosts));
         assert!(!source_allowed(
             Ipv4Addr::new(203, 0, 113, 5).into(),
@@ -5723,5 +5887,149 @@ mod tests {
             assert_eq!(got_nar, direct);
         });
         upstream_server.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lookup_prefers_usable_mesh_peers_over_unverified_peers() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let nar_bytes = b"usable peer bytes";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(nar_bytes).into()),
+            NarSize::new(nar_bytes.len() as u64),
+        );
+        let narinfo = crate::cache::narinfo::NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let narinfo_path = format!("/{}.narinfo", store.as_str());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let script_calls = Arc::clone(&calls);
+        let script_narinfo = narinfo.clone();
+        let script: HostScript = Arc::new(move |host, path| {
+            locked(&script_calls).push((host.name().to_owned(), path.to_owned()));
+            if host.name() == "healthy" && path == narinfo_path {
+                Ok(ScriptReply::Body(script_narinfo.clone()))
+            } else {
+                Ok(ScriptReply::Pending)
+            }
+        });
+        let state = scripted_state(
+            vec![host("aaa-offline=100.64.0.2"), host("healthy=100.64.0.3")],
+            FetchMode::Script(script),
+            Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            1024,
+        );
+        locked(&state.usable).insert("healthy".to_owned());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let query_path = format!("/{}.narinfo", store.as_str());
+
+        let result = lookup_peer_narinfo(&state, &store, &query_path, None, deadline).await;
+
+        assert!(result.is_some());
+        assert_eq!(*locked(&calls), vec![("healthy".to_owned(), query_path)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_unverified_mesh_peer_backs_off_under_share_budget_and_coalesces_probes() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let query_path = format!("/{}.narinfo", store.as_str());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let script_calls = Arc::clone(&calls);
+        let script: HostScript = Arc::new(move |host, path| {
+            locked(&script_calls).push((host.name().to_owned(), path.to_owned()));
+            if host.name() == "stalled" {
+                Ok(ScriptReply::Pending)
+            } else if path == "/nix-cache-info" {
+                Ok(ScriptReply::Body(b"StoreDir: /nix/store\n".to_vec()))
+            } else {
+                Ok(ScriptReply::Miss)
+            }
+        });
+        let mut state = scripted_state(
+            vec![host("stalled=100.64.0.2"), host("healthy=100.64.0.3")],
+            FetchMode::Script(script),
+            Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            1024,
+        );
+        state.stall = Duration::from_secs(6);
+        state.connect_timeout = Duration::from_millis(50);
+        let state = Arc::new(state);
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+
+        let first = {
+            let state = Arc::clone(&state);
+            let query_path = query_path.clone();
+            tokio::spawn(async move {
+                lookup_peer_narinfo(&state, &store, &query_path, None, deadline).await
+            })
+        };
+        let second = {
+            let state = Arc::clone(&state);
+            let query_path = query_path.clone();
+            tokio::spawn(async move {
+                lookup_peer_narinfo(&state, &store, &query_path, None, deadline).await
+            })
+        };
+        let (first_result, second_result) = tokio::join!(first, second);
+        assert!(first_result.unwrap().is_none());
+        assert!(second_result.unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let stalled_probes = locked(&calls)
+            .iter()
+            .filter(|(host, path)| host == "stalled" && path == "/nix-cache-info")
+            .count();
+        assert_eq!(stalled_probes, 1);
+        assert!(locked(&state.peer_backoff).contains_key("stalled"));
+        assert!(locked(&state.probing).is_empty());
+        assert!(locked(&state.usable).contains("healthy"));
+    }
+
+    #[test]
+    fn bounded_connect_timeout_classifies_capped_dial_and_mdns_connect_timeouts_as_peer_failures() {
+        assert_eq!(
+            bounded_connect_timeout(Duration::from_secs(15), PEER_CONNECT_TIMEOUT),
+            (PEER_CONNECT_TIMEOUT, true)
+        );
+        assert_eq!(
+            bounded_connect_timeout(Duration::from_secs(1), PEER_CONNECT_TIMEOUT),
+            (Duration::from_secs(1), false)
+        );
+        assert!(matches!(
+            mesh_dial_error_with_cap(io::Error::from(io::ErrorKind::TimedOut), "peer", true),
+            MeshFetchError::Peer(_)
+        ));
+        assert!(matches!(
+            mesh_dial_error_with_cap(io::Error::from(io::ErrorKind::TimedOut), "peer", false),
+            MeshFetchError::Deadline
+        ));
+        assert!(matches!(
+            mdns_ureq_error_with_cap(UreqError::Timeout(ureq::Timeout::Connect), true),
+            MdnsFetchError::Peer
+        ));
+        assert!(matches!(
+            mdns_ureq_error_with_cap(UreqError::Timeout(ureq::Timeout::Connect), false),
+            MdnsFetchError::Deadline
+        ));
+        assert!(matches!(
+            mdns_ureq_error_with_cap(UreqError::Timeout(ureq::Timeout::Global), true),
+            MdnsFetchError::Deadline
+        ));
+        assert!(!should_back_off_mesh_attempt(
+            &MeshFetchError::ProbeInProgress,
+            false
+        ));
+        assert!(!should_back_off_mesh_attempt(
+            &MeshFetchError::BackedOff,
+            false
+        ));
     }
 }

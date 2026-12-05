@@ -697,7 +697,7 @@ in {
       hosts = lib.mkOption {
         type = lib.types.attrsOf lib.types.str;
         default = {};
-        description = "OS hostname to a Tailscale address or MagicDNS name. A missing port means 9722. This machine's hostname is not fetched.";
+        description = "OS hostname to a private LAN or Tailscale address or hostname. A missing port means 9722. This machine's hostname is not fetched.";
       };
       listen = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
@@ -928,7 +928,7 @@ in {
       }
       {
         assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.hosts);
-        message = "services.narjar.storeMesh.hosts values are Tailscale addresses or names";
+        message = "services.narjar.storeMesh.hosts values are private LAN or Tailscale addresses or hostnames";
       }
       {
         assertion = cfg.storeMesh.listen == null || cfg.storeMesh.listen != "";
