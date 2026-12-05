@@ -34,6 +34,14 @@ mod idle;
 use crate::host::{self, notify_service_ready};
 
 const MAX_REQUESTS_PER_CONNECTION: usize = 100;
+const ACCEPT_LISTENER_TOKEN: mio::Token = mio::Token(0);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AcceptWait {
+    Continue,
+    PollReadable,
+}
 
 struct Admissions {
     limit: usize,
@@ -635,71 +643,94 @@ struct AcceptLoopContext {
 }
 
 fn run_accept_loop(listener: TcpListener, context: AcceptLoopContext) -> Result<(), Error> {
-    run_accept_loop_with(context, || listener.accept().map(|(stream, _)| stream))
+    let mut poll = mio::Poll::new()
+        .map_err(|error| Error::runtime(format!("cannot create accept poller: {error}")))?;
+    let mut events = mio::Events::with_capacity(8);
+    let mut listener = mio::net::TcpListener::from_std(listener);
+    poll.registry()
+        .register(
+            &mut listener,
+            ACCEPT_LISTENER_TOKEN,
+            mio::Interest::READABLE,
+        )
+        .map_err(|error| Error::runtime(format!("cannot register accept listener: {error}")))?;
+    run_accept_loop_with(
+        context,
+        || listener.accept().map(|(stream, _)| stream.into()),
+        || match poll.poll(&mut events, Some(ACCEPT_POLL_INTERVAL)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+            Err(error) => Err(error),
+        },
+    )
 }
 
 fn run_accept_loop_with(
     context: AcceptLoopContext,
     mut accept: impl FnMut() -> io::Result<TcpStream>,
+    mut wait_for_connection: impl FnMut() -> io::Result<()>,
 ) -> Result<(), Error> {
-    std::iter::from_fn(|| (!context.stopping.load(Ordering::Acquire)).then(&mut accept))
-        .try_for_each(|connection| {
-            match connection {
-                Ok(stream) => {
-                    if context.stopping.load(Ordering::Acquire) {
-                        drop(stream);
-                        return Ok(());
-                    }
-                    configure_accepted_socket(&stream, context.io_timeout).map_err(|error| {
-                        Error::runtime(format!("cannot configure socket timeouts: {error}"))
-                    })?;
-                    let admission = match context.admissions.try_acquire() {
-                        Some(admission) => admission,
-                        None => {
-                            context
-                                .metrics
-                                .record_connection_outcome(ConnectionOutcome::AdmissionRejected);
-                            let mut stream = stream;
-                            let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
-                            return Ok(());
-                        }
-                    };
-                    let connection = match context.active_connections.register(&stream) {
-                        Ok(connection) => connection,
-                        Err(_) => {
-                            context
-                                .metrics
-                                .record_connection_outcome(ConnectionOutcome::Disconnected);
-                            drop(admission);
-                            drop(stream);
-                            return Ok(());
-                        }
-                    };
-                    if let Some(mut stream) = try_dispatch(
-                        &context.sender,
-                        &context.metrics,
-                        admission,
-                        stream,
-                        connection,
-                    ) {
-                        let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
-                    }
+    while !context.stopping.load(Ordering::Acquire) {
+        match accept() {
+            Ok(stream) => {
+                if context.stopping.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
                 }
-                Err(error) => continue_after_accept_error(error)?,
+                configure_accepted_socket(&stream, context.io_timeout).map_err(|error| {
+                    Error::runtime(format!("cannot configure socket timeouts: {error}"))
+                })?;
+                let admission = match context.admissions.try_acquire() {
+                    Some(admission) => admission,
+                    None => {
+                        context
+                            .metrics
+                            .record_connection_outcome(ConnectionOutcome::AdmissionRejected);
+                        let mut stream = stream;
+                        let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
+                        continue;
+                    }
+                };
+                let connection = match context.active_connections.register(&stream) {
+                    Ok(connection) => connection,
+                    Err(_) => {
+                        context
+                            .metrics
+                            .record_connection_outcome(ConnectionOutcome::Disconnected);
+                        drop(admission);
+                        drop(stream);
+                        continue;
+                    }
+                };
+                if let Some(mut stream) = try_dispatch(
+                    &context.sender,
+                    &context.metrics,
+                    admission,
+                    stream,
+                    connection,
+                ) {
+                    let _ = write_status(&mut stream, StatusCode::TOO_MANY_REQUESTS);
+                }
             }
-            Ok(())
-        })?;
+            Err(error) => {
+                if continue_after_accept_error(error)? == AcceptWait::PollReadable
+                    && !context.stopping.load(Ordering::Acquire)
+                {
+                    wait_for_connection().map_err(|wait_error| {
+                        Error::runtime(format!("cannot wait for connections: {wait_error}"))
+                    })?;
+                }
+            }
+        }
+    }
     context.publications.begin_draining();
     Ok(())
 }
 
-fn continue_after_accept_error(error: io::Error) -> Result<(), Error> {
+fn continue_after_accept_error(error: io::Error) -> Result<AcceptWait, Error> {
     match host::accept_error_kind(&error) {
-        io::ErrorKind::WouldBlock => {
-            thread::sleep(Duration::from_millis(50));
-            Ok(())
-        }
-        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => Ok(()),
+        io::ErrorKind::WouldBlock => Ok(AcceptWait::PollReadable),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => Ok(AcceptWait::Continue),
         _ => Err(Error::runtime(format!("cannot accept connection: {error}"))),
     }
 }
@@ -1576,12 +1607,16 @@ mod tests {
             io_timeout: Duration::from_secs(1),
         };
         let mut pending = [Err(error), Ok(stream)].into_iter();
-        super::run_accept_loop_with(context, || {
-            pending.next().unwrap_or_else(|| {
-                stopping.store(true, std::sync::atomic::Ordering::Release);
-                Err(io::ErrorKind::Interrupted.into())
-            })
-        })
+        super::run_accept_loop_with(
+            context,
+            || {
+                pending.next().unwrap_or_else(|| {
+                    stopping.store(true, std::sync::atomic::Ordering::Release);
+                    Err(io::ErrorKind::Interrupted.into())
+                })
+            },
+            || Ok(()),
+        )
         .expect("a failed pending connection must not stop the listener");
         let accepted = receiver
             .try_recv()
@@ -1830,5 +1865,60 @@ mod tests {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
         ));
         client.join().expect("client should finish");
+    }
+
+    #[test]
+    fn idle_listener_accepts_new_connections_without_polling_delay() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("listener address");
+        listener.set_nonblocking(true).expect("set nonblocking");
+
+        let metrics = Arc::new(Metrics::default());
+        let admissions = Arc::new(Admissions::new(16, Arc::clone(&metrics)));
+        let (sender, receiver) = crossbeam_channel::bounded(16);
+        let (publication_sender, _publication_receiver) = crossbeam_channel::bounded(1);
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let context = super::AcceptLoopContext {
+            sender,
+            admissions,
+            metrics: Arc::clone(&metrics),
+            stopping: Arc::clone(&stopping),
+            publications: Arc::new(super::PublicationQueue::new(publication_sender, metrics)),
+            active_connections: Arc::new(super::ActiveConnections::default()),
+            io_timeout: Duration::from_secs(1),
+        };
+        let accept_thread = thread::spawn(move || super::run_accept_loop(listener, context));
+
+        let warmup = TcpStream::connect(address).expect("connect warmup");
+        drop(
+            receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("warmup connection should be accepted"),
+        );
+        drop(warmup);
+
+        let mut accept_wait = Duration::ZERO;
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(2));
+            let started = std::time::Instant::now();
+            let client = TcpStream::connect(address).expect("connect client");
+            let accepted = receiver
+                .recv_timeout(Duration::from_secs(2))
+                .expect("connection should be accepted");
+            accept_wait += started.elapsed();
+            drop(accepted);
+            drop(client);
+        }
+
+        stopping.store(true, std::sync::atomic::Ordering::Release);
+        accept_thread
+            .join()
+            .expect("accept loop should join")
+            .expect("accept loop should exit cleanly");
+
+        assert!(
+            accept_wait < Duration::from_millis(100),
+            "sequential connects across an idle listener waited {accept_wait:?}"
+        );
     }
 }

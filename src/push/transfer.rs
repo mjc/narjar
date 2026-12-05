@@ -181,6 +181,36 @@ pub(super) fn request_status(
     })
 }
 
+fn is_stale_connection_reset(error: &ureq::Error) -> bool {
+    matches!(
+        error,
+        ureq::Error::Io(io)
+            if matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
+fn call_get_retrying_stale_reset(
+    agent: &Agent,
+    url: &HttpUrl,
+    authorization: Option<&str>,
+) -> Result<Response, PushError> {
+    match configure_request(agent.get(url.as_str()), authorization, None).call() {
+        Ok(response) => Ok(response),
+        Err(error) if is_stale_connection_reset(&error) => {
+            configure_request(agent.get(url.as_str()), authorization, None)
+                .call()
+                .map_err(|retry_error| format!("GET {url} failed: {retry_error}").into())
+        }
+        Err(error) => Err(format!("GET {url} failed: {error}").into()),
+    }
+}
+
 pub(super) fn get_bounded(
     agent: &Agent,
     url: &HttpUrl,
@@ -190,9 +220,7 @@ pub(super) fn get_bounded(
 ) -> Result<GetResponse, PushError> {
     let (request_url, response) =
         send_with_retries(RequestKind::Get(purpose), url, |request_url| {
-            configure_request(agent.get(request_url.as_str()), authorization, None)
-                .call()
-                .map_err(|error| format!("GET {request_url} failed: {error}").into())
+            call_get_retrying_stale_reset(agent, request_url, authorization)
         })?;
     match response.status() {
         StatusCode::OK => read_bounded_success_body(response, &request_url, max_body_bytes)
@@ -629,5 +657,95 @@ mod tests {
             assert_eq!(requests, expected_requests);
             assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
         }
+    }
+
+    #[test]
+    fn upstream_probe_retries_once_when_reused_connection_resets_before_headers() {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut first);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+
+            let mut next_request_byte = [0; 1];
+            reader.get_mut().read_exact(&mut next_request_byte).unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().unwrap();
+            second
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut second);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nok!")
+                .unwrap();
+        });
+
+        let agent = crate::http_client::idle_agent(Duration::from_secs(5));
+        let warmup: HttpUrl = format!("http://{address}/warmup.narinfo").parse().unwrap();
+        let present: HttpUrl = format!("http://{address}/present.narinfo").parse().unwrap();
+
+        assert!(matches!(
+            get_bounded(&agent, &warmup, None, 1024, LookupPurpose::UpstreamProbe,).unwrap(),
+            GetResponse::Missing
+        ));
+
+        let response = get_bounded(&agent, &present, None, 1024, LookupPurpose::UpstreamProbe)
+            .expect("a stale pooled keep-alive close should retry once on a fresh connection");
+        server.join().unwrap();
+        assert!(matches!(response, GetResponse::Found(body) if body == b"ok!"));
+
+        let reset_twice_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reset_twice_addr = reset_twice_listener.local_addr().unwrap();
+        let reset_twice_server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = reset_twice_listener.accept().unwrap();
+                let mut byte = [0; 1];
+                let _ = stream.read(&mut byte);
+                drop(stream);
+            }
+        });
+        let fresh_agent = crate::http_client::idle_agent(Duration::from_secs(5));
+        let failing: HttpUrl = format!("http://{reset_twice_addr}/failing.narinfo")
+            .parse()
+            .unwrap();
+        assert!(
+            get_bounded(
+                &fresh_agent,
+                &failing,
+                None,
+                1024,
+                LookupPurpose::UpstreamProbe,
+            )
+            .is_err()
+        );
+        reset_twice_server.join().unwrap();
     }
 }
