@@ -1434,10 +1434,12 @@ async fn handle_request(
         .await;
     }
     if let Some(hash) = narinfo_hash(path) {
-        let body = index
-            .as_ref()
-            .and_then(|index| index.narinfo(&hash))
-            .filter(|body| mesh_shaped(body));
+        let body = match index.as_ref() {
+            Some(index) => ShareIndex::resolve_narinfo_async(index, hash, stall)
+                .await
+                .filter(|body| mesh_shaped(body)),
+            None => None,
+        };
         return match body {
             Some(body) => {
                 send_bytes(
@@ -5621,5 +5623,105 @@ mod tests {
             assert_eq!(nar, direct);
         });
         drop(root);
+    }
+
+    #[test]
+    fn mesh_listener_resolves_unindexed_store_path_on_demand_and_streams_nar() {
+        let root = tempfile::tempdir().unwrap();
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        let basename = format!("{hash}-package");
+        std::fs::write(root.path().join(&basename), b"hello").unwrap();
+        let (digest, nar_size) = crate::push::hash_store_nar(&root.path().join(&basename)).unwrap();
+        let identity = narjar::object::NarIdentity::new(
+            narjar::object::NarHash::from_digest(digest),
+            narjar::object::NarSize::new(nar_size),
+        );
+        let narinfo = crate::cache::narinfo::NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{basename}"),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            vec!["cache.example:AAAA".to_owned()],
+        )
+        .unwrap()
+        .serialize(narjar::object::NarRepresentation::Raw(identity))
+        .unwrap();
+        let response_body = narinfo.clone();
+        let upstream_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_server = std::thread::spawn(move || {
+            let (mut stream, _) = upstream_listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&response_body).unwrap();
+        });
+
+        let index = Arc::new(ShareIndex::new(crate::peer_share::PeerShareSettings {
+            store_root: root.path().to_path_buf(),
+            upstream: format!("http://{upstream_addr}").parse().unwrap(),
+            publish_all: false,
+            signing_key: None,
+            state_dir: None,
+            refresh_interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(5),
+        }));
+        let parsed = StoreHash::parse(hash).unwrap();
+        assert!(index.narinfo(&parsed).is_none());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let stall = Duration::from_secs(5);
+        runtime.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shared = Arc::clone(&index);
+            let (_shutdown, rx) = watch::channel(false);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_index = Arc::clone(&shared);
+                    let conn_rx = rx.clone();
+                    tokio::spawn(serve_connection(stream, Some(conn_index), stall, conn_rx));
+                }
+            });
+            let (status, got_narinfo) = read_exchange(
+                TcpStream::connect(addr).await.unwrap(),
+                &format!("/{hash}.narinfo"),
+                stall,
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(got_narinfo, narinfo);
+
+            let text = std::str::from_utf8(&got_narinfo).unwrap();
+            let url = text
+                .lines()
+                .find_map(|line| line.strip_prefix("URL:"))
+                .unwrap()
+                .trim();
+            let (nar_status, got_nar) = read_exchange(
+                TcpStream::connect(addr).await.unwrap(),
+                &format!("/{url}"),
+                stall,
+            )
+            .await;
+            assert_eq!(nar_status, 200);
+            let mut direct = Vec::new();
+            index.write_nar(&parsed, &mut direct).unwrap();
+            assert_eq!(got_nar, direct);
+        });
+        upstream_server.join().unwrap();
     }
 }

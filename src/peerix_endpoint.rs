@@ -407,7 +407,7 @@ async fn serve_connection(
 ) {
     let alpn = connection.alpn().to_vec();
     let served = if alpn.as_slice() == NARINFO_ALPN {
-        serve_narinfo(connection, share.as_deref(), stall_timeout).await
+        serve_narinfo(connection, share, stall_timeout).await
     } else if alpn.as_slice() == NAR_ALPN {
         serve_nar(connection, share, stall_timeout).await
     } else {
@@ -432,7 +432,7 @@ async fn wait_for<T, E: std::fmt::Display>(
 
 async fn serve_narinfo(
     connection: Connection,
-    share: Option<&ShareIndex>,
+    share: Option<Arc<ShareIndex>>,
     stall_timeout: Duration,
 ) -> Result<(), String> {
     let (mut send, mut recv) =
@@ -446,9 +446,12 @@ async fn serve_narinfo(
     let hash = std::str::from_utf8(&query)
         .map_err(|_| "peerix narinfo query is not UTF-8".to_owned())?
         .trim();
-    let body = StoreHash::parse(hash)
-        .ok()
-        .and_then(|hash| share.and_then(|share| share.narinfo(&hash)));
+    let body = match (StoreHash::parse(hash).ok(), share.as_ref()) {
+        (Some(hash), Some(share)) => {
+            ShareIndex::resolve_narinfo_async(share, hash, stall_timeout).await
+        }
+        _ => None,
+    };
     let response = body.as_deref().unwrap_or(NOT_FOUND);
     wait_for(stall_timeout, "narinfo write", send.write_all(response)).await?;
     finish_response(&mut send, &connection, stall_timeout).await

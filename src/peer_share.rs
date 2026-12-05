@@ -1,26 +1,28 @@
 //! Decide which local Nix store paths this daemon may offer to a peer, and
 //! serve the narinfo and raw NAR for a path that decision kept.
 //!
-//! The index is off until a store root is configured. A refresh examines at
-//! most [`MAX_SCANNED_PATHS`] paths, one at a time ([`SCAN_CONCURRENCY`]), and
-//! keeps at most [`MAX_OFFERED_PATHS`] narinfo documents or
-//! [`MAX_OFFERED_BYTES`] of those documents. It does not retain NAR bytes.
+//! The index is off until a store root is configured. A refresh streams up to
+//! [`MAX_SCANNED_PATHS`] paths across up to [`SCAN_CONCURRENCY`] workers,
+//! publishing each verified narinfo immediately and keeping at most
+//! [`MAX_OFFERED_PATHS`] narinfo documents or [`MAX_OFFERED_BYTES`] of those
+//! documents. [`ShareIndex::resolve_narinfo`] also handles cache misses on
+//! demand from the local store root. It does not retain NAR bytes;
 //! [`ShareIndex::write_nar`] streams a raw NAR to the caller and keeps nothing
 //! after it returns. The default refresh interval is one hour. An upstream
 //! lookup failure, or a path whose narinfo cannot be built, omits that path
 //! and leaves the rest of the refresh intact.
 
 use std::{
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use sqlite::{Connection, ConnectionThreadSafe, OpenFlags, State};
@@ -42,10 +44,14 @@ pub(crate) const MAX_SCANNED_PATHS: usize = 100_000;
 pub(crate) const MAX_OFFERED_PATHS: usize = 100_000;
 /// Narinfo bytes retained by one refresh.
 pub(crate) const MAX_OFFERED_BYTES: usize = 256 * 1024 * 1024;
-/// Store paths hashed at once. Refresh is synchronous, so this stays one.
-pub(crate) const SCAN_CONCURRENCY: usize = 1;
+/// Maximum store paths hashed concurrently during background refresh.
+pub(crate) const SCAN_CONCURRENCY: usize = 4;
 /// Time between refreshes when the caller does not ask for one.
 pub(crate) const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
+/// TTL for cached negative on-demand misses before rechecking disk/upstream.
+const NEGATIVE_MISS_TTL: Duration = Duration::from_secs(60);
+/// Bound on negative miss cache entries.
+const MAX_NEGATIVE_MISSES: usize = 4096;
 
 #[derive(Clone)]
 pub(crate) struct PeerShareSettings {
@@ -73,7 +79,152 @@ impl std::fmt::Debug for PeerShareSettings {
     }
 }
 
-struct Offered(BTreeMap<StoreHash, Vec<u8>>);
+struct Offered {
+    entries: BTreeMap<StoreHash, Vec<u8>>,
+    total_bytes: usize,
+    insertion_order: VecDeque<StoreHash>,
+}
+
+impl Offered {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            total_bytes: 0,
+            insertion_order: VecDeque::new(),
+        }
+    }
+
+    fn insert_within_limit(
+        &mut self,
+        hash: StoreHash,
+        narinfo: Vec<u8>,
+        byte_limit: usize,
+    ) -> bool {
+        if let Some(existing) = self.entries.get(&hash) {
+            let new_total = self
+                .total_bytes
+                .saturating_sub(existing.len())
+                .saturating_add(narinfo.len());
+            if new_total > byte_limit {
+                return false;
+            }
+            self.total_bytes = new_total;
+            self.entries.insert(hash, narinfo);
+            return true;
+        }
+        if self.entries.len() >= MAX_OFFERED_PATHS
+            || self.total_bytes.saturating_add(narinfo.len()) > byte_limit
+        {
+            return false;
+        }
+        self.total_bytes += narinfo.len();
+        self.entries.insert(hash, narinfo);
+        self.insertion_order.push_back(hash);
+        true
+    }
+
+    fn insert_evicting(&mut self, hash: StoreHash, narinfo: Vec<u8>, byte_limit: usize) -> bool {
+        if narinfo.len() > byte_limit {
+            return false;
+        }
+        if self.entries.contains_key(&hash) {
+            if let Some(existing) = self.entries.get(&hash) {
+                let candidate_total = self
+                    .total_bytes
+                    .saturating_sub(existing.len())
+                    .saturating_add(narinfo.len());
+                if candidate_total <= byte_limit {
+                    self.total_bytes = candidate_total;
+                    self.entries.insert(hash, narinfo);
+                    return true;
+                }
+            }
+            if let Some(removed) = self.entries.remove(&hash) {
+                self.total_bytes -= removed.len();
+            }
+        }
+        while self.entries.len() >= MAX_OFFERED_PATHS
+            || self.total_bytes.saturating_add(narinfo.len()) > byte_limit
+        {
+            let Some(evict) = self.insertion_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&evict) {
+                self.total_bytes -= removed.len();
+            }
+        }
+        if self.entries.len() >= MAX_OFFERED_PATHS
+            || self.total_bytes.saturating_add(narinfo.len()) > byte_limit
+        {
+            return false;
+        }
+        self.total_bytes += narinfo.len();
+        self.entries.insert(hash, narinfo);
+        self.insertion_order.push_back(hash);
+        true
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&StoreHash) -> bool) {
+        let mut total = 0usize;
+        self.entries.retain(|hash, bytes| {
+            if keep(hash) {
+                total += bytes.len();
+                true
+            } else {
+                false
+            }
+        });
+        self.total_bytes = total;
+        let entries = &self.entries;
+        self.insertion_order
+            .retain(|hash| entries.contains_key(hash));
+    }
+}
+
+#[derive(Default)]
+struct KnownBasenames {
+    populated: bool,
+    entries: BTreeMap<StoreHash, OsString>,
+}
+
+struct InFlightLookup {
+    done: Mutex<Option<Option<Vec<u8>>>>,
+    ready: Condvar,
+}
+
+impl InFlightLookup {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(None),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, result: Option<Vec<u8>>) {
+        let mut guard = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(result);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> Option<Vec<u8>> {
+        let mut guard = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(result) = guard.as_ref() {
+                return result.clone();
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
 
 /// Why a peer read did not succeed.
 #[derive(Debug)]
@@ -88,6 +239,11 @@ pub(crate) enum ShareServeError {
 
 pub(crate) struct ShareIndex {
     offered: RwLock<Offered>,
+    known_basenames: RwLock<KnownBasenames>,
+    recent_misses: Mutex<HashMap<StoreHash, Instant>>,
+    in_flight: Mutex<HashMap<StoreHash, Arc<InFlightLookup>>>,
+    on_demand_permits: Arc<tokio::sync::Semaphore>,
+    upstream_agent: ureq::Agent,
     settings: PeerShareSettings,
 }
 
@@ -99,19 +255,55 @@ struct LocalPath {
     references: Option<Vec<String>>,
 }
 
-trait PathSource {
-    /// `None` means the scan stopped before finishing. The caller keeps the previous index.
-    fn list(&self, stopping: &AtomicBool) -> Result<Option<Vec<LocalPath>>, String>;
+#[derive(Clone)]
+enum ScanCandidate {
+    #[cfg(test)]
+    Ready(LocalPath),
+    Pending {
+        store_path: NixStorePath,
+        basename: OsString,
+    },
 }
 
-trait UpstreamNarinfo {
+impl ScanCandidate {
+    fn hash(&self) -> &StoreHash {
+        match self {
+            #[cfg(test)]
+            Self::Ready(local) => local.store_path.store(),
+            Self::Pending { store_path, .. } => store_path.store(),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+}
+
+trait PathSource: Sync {
+    /// `None` means the scan stopped before finishing. The caller keeps the previous index.
+    fn candidates(&self, stopping: &AtomicBool) -> Result<Option<Vec<ScanCandidate>>, String>;
+
+    fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String>;
+
+    fn verify_unchanged(&self, candidate: &ScanCandidate) -> bool;
+
+    fn keep_unseen_after_scan(&self, hash: &StoreHash, index: &ShareIndex) -> bool;
+}
+
+trait UpstreamNarinfo: Sync {
     fn fetch(&self, hash: &StoreHash) -> Result<Option<Vec<u8>>, String>;
 }
 
 impl ShareIndex {
     pub(crate) fn new(settings: PeerShareSettings) -> Self {
+        let upstream_agent = idle_agent_allowing_status(settings.request_timeout);
         Self {
-            offered: RwLock::new(Offered(BTreeMap::new())),
+            offered: RwLock::new(Offered::new()),
+            known_basenames: RwLock::new(KnownBasenames::default()),
+            recent_misses: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            on_demand_permits: Arc::new(tokio::sync::Semaphore::new(SCAN_CONCURRENCY)),
+            upstream_agent,
             settings,
         }
     }
@@ -124,9 +316,206 @@ impl ShareIndex {
         self.offered
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
+            .entries
             .get(hash)
             .cloned()
+    }
+
+    /// Resolve a store-path hash for async callers without blocking runtime threads.
+    pub(crate) async fn resolve_narinfo_async(
+        index: &Arc<Self>,
+        hash: StoreHash,
+        timeout: Duration,
+    ) -> Option<Vec<u8>> {
+        if let Some(narinfo) = index.narinfo(&hash) {
+            return Some(narinfo);
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _permit = tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&index.on_demand_permits).acquire_owned(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let cloned = Arc::clone(index);
+        tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || cloned.resolve_narinfo(&hash)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    }
+
+    /// Resolve a store-path hash on demand when absent from the in-memory index.
+    ///
+    /// Performs local disk hashing, SQLite reference lookups, and HTTP upstream
+    /// fetches; async callers must execute this off runtime worker threads.
+    pub(crate) fn resolve_narinfo(&self, hash: &StoreHash) -> Option<Vec<u8>> {
+        if let Some(narinfo) = self.narinfo(hash) {
+            return Some(narinfo);
+        }
+        if self.is_recent_miss(hash) {
+            return None;
+        }
+        let (lookup, is_leader) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = map.get(hash) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(InFlightLookup::new());
+                map.insert(*hash, Arc::clone(&created));
+                (created, true)
+            }
+        };
+        if !is_leader {
+            return lookup.wait();
+        }
+        struct InFlightGuard<'a> {
+            index: &'a ShareIndex,
+            hash: StoreHash,
+            lookup: Arc<InFlightLookup>,
+            result: Option<Vec<u8>>,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.index
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&self.hash);
+                self.lookup.finish(self.result.clone());
+            }
+        }
+        let mut guard = InFlightGuard {
+            index: self,
+            hash: *hash,
+            lookup,
+            result: None,
+        };
+        let resolved = self.resolve_uncached(hash);
+        guard.result = resolved.clone();
+        resolved
+    }
+
+    fn resolve_uncached(&self, hash: &StoreHash) -> Option<Vec<u8>> {
+        if let Some(narinfo) = self.narinfo(hash) {
+            return Some(narinfo);
+        }
+        let basename = self.locate_store_basename(hash)?;
+        let references = self
+            .settings
+            .publish_all
+            .then(|| {
+                self.settings
+                    .state_dir
+                    .as_deref()
+                    .and_then(ReferenceDatabase::open)
+            })
+            .flatten();
+        let local = local_path(&self.settings.store_root, &basename, references.as_ref())
+            .ok()
+            .flatten()?;
+        let upstream = HttpUpstream {
+            upstream: &self.settings.upstream,
+            agent: self.upstream_agent.clone(),
+        };
+        let fetched = match upstream.fetch(hash) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                self.record_recent_miss(hash);
+                return None;
+            }
+        };
+        let narinfo = match offer_narinfo(&local, fetched.as_deref(), &self.settings) {
+            Ok(Some(narinfo)) => narinfo,
+            Ok(None) | Err(_) => {
+                self.record_recent_miss(hash);
+                return None;
+            }
+        };
+        let stored = self
+            .offered
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_evicting(*hash, narinfo.clone(), MAX_OFFERED_BYTES);
+        if stored {
+            self.recent_misses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(hash);
+            Some(narinfo)
+        } else {
+            None
+        }
+    }
+
+    fn locate_store_basename(&self, hash: &StoreHash) -> Option<OsString> {
+        let populated = {
+            let known = self
+                .known_basenames
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(basename) = known.entries.get(hash) {
+                return Some(basename.clone());
+            }
+            known.populated
+        };
+        if let Some(state_dir) = self.settings.state_dir.as_deref()
+            && let Some(db) = ReferenceDatabase::open(state_dir)
+            && let Some(basename) = db.store_basename(&self.settings.store_root, hash)
+        {
+            self.known_basenames
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entries
+                .insert(*hash, basename.clone());
+            return Some(basename);
+        }
+        if populated && self.settings.state_dir.is_some() {
+            return None;
+        }
+        let found = find_store_basename(&self.settings.store_root, hash)?;
+        self.known_basenames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .insert(*hash, found.clone());
+        Some(found)
+    }
+
+    fn is_recent_miss(&self, hash: &StoreHash) -> bool {
+        let mut misses = self
+            .recent_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&recorded) = misses.get(hash) {
+            if recorded.elapsed() < NEGATIVE_MISS_TTL {
+                return true;
+            }
+            misses.remove(hash);
+        }
+        false
+    }
+
+    fn record_recent_miss(&self, hash: &StoreHash) {
+        let mut misses = self
+            .recent_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        if misses.len() >= MAX_NEGATIVE_MISSES {
+            misses.retain(|_, ts| now.duration_since(*ts) < NEGATIVE_MISS_TTL);
+            if misses.len() >= MAX_NEGATIVE_MISSES {
+                misses.clear();
+            }
+        }
+        misses.insert(*hash, now);
     }
 
     /// Stream the raw NAR for an offered store-path hash.
@@ -172,7 +561,7 @@ impl ShareIndex {
             .offered
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        offered.0.iter().find_map(|(hash, narinfo)| {
+        offered.entries.iter().find_map(|(hash, narinfo)| {
             narinfo_url(narinfo)
                 .is_some_and(|url| url == query)
                 .then_some(*hash)
@@ -181,11 +570,11 @@ impl ShareIndex {
 
     #[cfg(test)]
     pub(crate) fn insert_offered_for_test(&self, hash: StoreHash, narinfo: Vec<u8>) {
-        self.offered
+        let mut offered = self
+            .offered
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .insert(hash, narinfo);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = offered.insert_within_limit(hash, narinfo, MAX_OFFERED_BYTES);
     }
 
     pub(crate) fn refresh(&self, stopping: &AtomicBool) -> Result<(), String> {
@@ -194,10 +583,11 @@ impl ShareIndex {
             store_root: &settings.store_root,
             state_dir: settings.state_dir.as_deref(),
             publish_all: settings.publish_all,
+            known_basenames: Some(&self.known_basenames),
         };
         let upstream = HttpUpstream {
             upstream: &settings.upstream,
-            agent: idle_agent_allowing_status(settings.request_timeout),
+            agent: self.upstream_agent.clone(),
         };
         match self.refresh_from(&source, &upstream, stopping, MAX_OFFERED_BYTES)? {
             RefreshOutcome::Stopped => Ok(()),
@@ -217,53 +607,181 @@ impl ShareIndex {
         offered_byte_limit: usize,
     ) -> Result<RefreshOutcome, String> {
         let settings = &self.settings;
-        let Some(locals) = source.list(stopping)? else {
+        self.recent_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let Some(candidates) = source.candidates(stopping)? else {
             return Ok(RefreshOutcome::Stopped);
         };
-        let mut offered = BTreeMap::new();
-        let mut offered_bytes = 0usize;
-        let mut upstream_failure = None;
-        let mut signing_failure = None;
-        let mut limit_reached = false;
-        for local in locals {
-            if stopping.load(Ordering::Acquire) {
-                return Ok(RefreshOutcome::Stopped);
-            }
-            if offered.len() >= MAX_OFFERED_PATHS {
-                limit_reached = true;
-                break;
-            }
-            let hash = *local.store_path.store();
-            let fetched = match upstream.fetch(&hash) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    upstream_failure.get_or_insert(error);
-                    continue;
-                }
-            };
-            let narinfo = match offer_narinfo(&local, fetched.as_deref(), settings) {
-                Ok(Some(narinfo)) => narinfo,
-                Ok(None) => continue,
-                Err(error) => {
-                    signing_failure.get_or_insert(error);
-                    continue;
-                }
-            };
-            if offered_bytes.saturating_add(narinfo.len()) > offered_byte_limit {
-                limit_reached = true;
-                break;
-            }
-            offered_bytes += narinfo.len();
-            offered.insert(hash, narinfo);
+        let workers = SCAN_CONCURRENCY.min(candidates.len()).max(1);
+        let next_index = AtomicUsize::new(0);
+        let stop_pass = AtomicBool::new(false);
+
+        enum CandidateResult {
+            KeepExisting,
+            Offered(Vec<u8>),
+            Skip,
+            UpstreamFailed(String),
+            SigningFailed(String),
+            ReadFailed(String),
         }
-        *self
-            .offered
+
+        struct OrderedState {
+            completed: BTreeMap<usize, CandidateResult>,
+            next_commit: usize,
+            seen: HashSet<StoreHash>,
+            offered_count: usize,
+            offered_bytes: usize,
+            upstream_failure: Option<String>,
+            signing_failure: Option<String>,
+            read_failure: Option<String>,
+            limit_reached: bool,
+        }
+
+        let ordered = Mutex::new(OrderedState {
+            completed: BTreeMap::new(),
+            next_commit: 0,
+            seen: HashSet::new(),
+            offered_count: 0,
+            offered_bytes: 0,
+            upstream_failure: None,
+            signing_failure: None,
+            read_failure: None,
+            limit_reached: false,
+        });
+
+        let process_candidate = |candidate: &ScanCandidate| -> CandidateResult {
+            let hash = candidate.hash();
+            if candidate.is_pending()
+                && self.narinfo(hash).is_some()
+                && source.verify_unchanged(candidate)
+            {
+                return CandidateResult::KeepExisting;
+            }
+            let local = match source.resolve(candidate) {
+                Ok(Some(local)) => local,
+                Ok(None) => return CandidateResult::Skip,
+                Err(error) => return CandidateResult::ReadFailed(error),
+            };
+            let fetched = match upstream.fetch(hash) {
+                Ok(bytes) => bytes,
+                Err(error) => return CandidateResult::UpstreamFailed(error),
+            };
+            match offer_narinfo(&local, fetched.as_deref(), settings) {
+                Ok(Some(narinfo)) => CandidateResult::Offered(narinfo),
+                Ok(None) => CandidateResult::Skip,
+                Err(error) => CandidateResult::SigningFailed(error),
+            }
+        };
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !stopping.load(Ordering::Acquire) && !stop_pass.load(Ordering::Acquire) {
+                        let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                        if idx >= candidates.len() {
+                            break;
+                        }
+                        let candidate = &candidates[idx];
+                        let outcome = process_candidate(candidate);
+                        let mut state = ordered
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.completed.insert(idx, outcome);
+                        loop {
+                            let commit_idx = state.next_commit;
+                            let Some(entry) = state.completed.remove(&commit_idx) else {
+                                break;
+                            };
+                            state.next_commit += 1;
+                            let hash = *candidates[commit_idx].hash();
+                            match entry {
+                                CandidateResult::Skip => {}
+                                CandidateResult::UpstreamFailed(error) => {
+                                    state.upstream_failure.get_or_insert(error);
+                                }
+                                CandidateResult::SigningFailed(error) => {
+                                    state.signing_failure.get_or_insert(error);
+                                }
+                                CandidateResult::ReadFailed(error) => {
+                                    state.read_failure.get_or_insert(error);
+                                    stop_pass.store(true, Ordering::Release);
+                                }
+                                CandidateResult::KeepExisting => {
+                                    let existing_len = self
+                                        .offered
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .entries
+                                        .get(&hash)
+                                        .map(Vec::len);
+                                    if let Some(len) = existing_len {
+                                        if state.offered_count >= MAX_OFFERED_PATHS
+                                            || state.offered_bytes.saturating_add(len)
+                                                > offered_byte_limit
+                                        {
+                                            state.limit_reached = true;
+                                            stop_pass.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                        state.offered_count += 1;
+                                        state.offered_bytes += len;
+                                        state.seen.insert(hash);
+                                    }
+                                }
+                                CandidateResult::Offered(narinfo) => {
+                                    if state.offered_count >= MAX_OFFERED_PATHS
+                                        || state.offered_bytes.saturating_add(narinfo.len())
+                                            > offered_byte_limit
+                                    {
+                                        state.limit_reached = true;
+                                        stop_pass.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    let inserted = self
+                                        .offered
+                                        .write()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert_within_limit(
+                                            hash,
+                                            narinfo.clone(),
+                                            offered_byte_limit,
+                                        );
+                                    if !inserted {
+                                        state.limit_reached = true;
+                                        stop_pass.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                    state.offered_count += 1;
+                                    state.offered_bytes += narinfo.len();
+                                    state.seen.insert(hash);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let state = ordered
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(error) = state.read_failure {
+            return Err(error);
+        }
+        if stopping.load(Ordering::Acquire) {
+            return Ok(RefreshOutcome::Stopped);
+        }
+        let seen = &state.seen;
+        self.offered
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Offered(offered);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|hash| seen.contains(hash) || source.keep_unseen_after_scan(hash, self));
         Ok(RefreshOutcome::Complete(refresh_warning(
-            upstream_failure,
-            signing_failure,
-            limit_reached,
+            state.upstream_failure,
+            state.signing_failure,
+            state.limit_reached,
         )))
     }
 }
@@ -303,7 +821,7 @@ pub(crate) fn ensure_store_readable(store_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const _: () = assert!(SCAN_CONCURRENCY == 1);
+const _: () = assert!(SCAN_CONCURRENCY >= 1 && SCAN_CONCURRENCY <= 8);
 
 fn offer_narinfo(
     local: &LocalPath,
@@ -396,15 +914,89 @@ struct FilesystemSource<'a> {
     store_root: &'a Path,
     state_dir: Option<&'a Path>,
     publish_all: bool,
+    known_basenames: Option<&'a RwLock<KnownBasenames>>,
 }
 
 impl PathSource for FilesystemSource<'_> {
-    fn list(&self, stopping: &AtomicBool) -> Result<Option<Vec<LocalPath>>, String> {
-        self.list_limited(stopping, MAX_SCANNED_PATHS)
+    fn candidates(&self, stopping: &AtomicBool) -> Result<Option<Vec<ScanCandidate>>, String> {
+        if stopping.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let entries = fs::read_dir(self.store_root)
+            .map_err(|error| format!("reading {}: {error}", self.store_root.display()))?
+            .map(|entry| {
+                entry
+                    .map_err(|error| format!("reading {}: {error}", self.store_root.display()))
+                    .map(|entry| entry.file_name())
+            });
+        let mut all_basenames = BTreeMap::new();
+        let Some(names) = bounded_directory_names_with_index(
+            entries,
+            MAX_SCANNED_PATHS,
+            stopping,
+            self.known_basenames.is_some().then_some(&mut all_basenames),
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(target) = self.known_basenames {
+            let mut guard = target
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entries = all_basenames;
+            guard.populated = true;
+        }
+        let candidates = names
+            .into_iter()
+            .filter_map(|basename| {
+                let store_path = basename
+                    .to_str()
+                    .and_then(|s| NixStorePath::from_basename(s).ok())?;
+                Some(ScanCandidate::Pending {
+                    store_path,
+                    basename,
+                })
+            })
+            .collect();
+        Ok(Some(candidates))
+    }
+
+    fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String> {
+        match candidate {
+            #[cfg(test)]
+            ScanCandidate::Ready(local) => Ok(Some(local.clone())),
+            ScanCandidate::Pending { basename, .. } => {
+                let references = self
+                    .publish_all
+                    .then(|| self.state_dir.and_then(ReferenceDatabase::open))
+                    .flatten();
+                local_path(self.store_root, basename, references.as_ref())
+            }
+        }
+    }
+
+    fn verify_unchanged(&self, candidate: &ScanCandidate) -> bool {
+        match candidate {
+            #[cfg(test)]
+            ScanCandidate::Ready(_) => false,
+            ScanCandidate::Pending { basename, .. } => {
+                fs::symlink_metadata(self.store_root.join(basename)).is_ok()
+            }
+        }
+    }
+
+    fn keep_unseen_after_scan(&self, hash: &StoreHash, index: &ShareIndex) -> bool {
+        index
+            .known_basenames
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .contains_key(hash)
     }
 }
 
 impl FilesystemSource<'_> {
+    #[cfg(test)]
     fn list_limited(
         &self,
         stopping: &AtomicBool,
@@ -440,12 +1032,37 @@ impl FilesystemSource<'_> {
     }
 }
 
+fn find_store_basename(store_root: &Path, hash: &StoreHash) -> Option<OsString> {
+    let prefix = format!("{}-", hash.as_str());
+    let entries = fs::read_dir(store_root).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if let Some(text) = name.to_str()
+            && text.starts_with(&prefix)
+            && NixStorePath::from_basename(text).is_ok()
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Keeps at most `limit` names while the iterator is consumed. `None` means
 /// shutdown was requested and the caller should keep the previous index.
+#[cfg(test)]
 fn bounded_directory_names(
+    entries: impl Iterator<Item = Result<OsString, String>>,
+    limit: usize,
+    stopping: &AtomicBool,
+) -> Result<Option<Vec<OsString>>, String> {
+    bounded_directory_names_with_index(entries, limit, stopping, None)
+}
+
+fn bounded_directory_names_with_index(
     mut entries: impl Iterator<Item = Result<OsString, String>>,
     limit: usize,
     stopping: &AtomicBool,
+    mut all_basenames: Option<&mut BTreeMap<StoreHash, OsString>>,
 ) -> Result<Option<Vec<OsString>>, String> {
     let mut selected = BinaryHeap::new();
     loop {
@@ -456,6 +1073,12 @@ fn bounded_directory_names(
             break;
         };
         let name = entry?;
+        if let Some(basenames) = all_basenames.as_deref_mut()
+            && let Some(text) = name.to_str()
+            && let Ok(parsed) = NixStorePath::from_basename(text)
+        {
+            basenames.insert(*parsed.store(), name.clone());
+        }
         if selected.len() < limit {
             selected.push(name);
         } else if selected.peek().is_some_and(|largest| &name < largest) {
@@ -502,6 +1125,31 @@ impl ReferenceDatabase {
         Connection::open_thread_safe_with_flags(&path, OpenFlags::new().with_read_only())
             .ok()
             .map(|connection| Self { connection })
+    }
+
+    fn store_basename(&self, store_root: &Path, hash: &StoreHash) -> Option<OsString> {
+        let low = format!("/nix/store/{}-", hash.as_str());
+        let high = format!("/nix/store/{}.", hash.as_str());
+        let mut query = self
+            .connection
+            .prepare("SELECT path FROM ValidPaths WHERE path >= ? AND path < ? LIMIT 1")
+            .ok()?;
+        query.bind((1, low.as_str())).ok()?;
+        query.bind((2, high.as_str())).ok()?;
+        match query.next().ok()? {
+            State::Row => {
+                let path = query.read::<String, _>("path").ok()?;
+                let basename = path.strip_prefix("/nix/store/")?;
+                if basename.contains('/') {
+                    return None;
+                }
+                let candidate = OsString::from(basename);
+                fs::symlink_metadata(store_root.join(&candidate))
+                    .ok()
+                    .map(|_| candidate)
+            }
+            State::Done => None,
+        }
     }
 
     fn references(&self, store_path: &str) -> Option<Vec<String>> {
@@ -595,8 +1243,25 @@ mod tests {
     struct Listed(Vec<LocalPath>);
 
     impl PathSource for Listed {
-        fn list(&self, _: &AtomicBool) -> Result<Option<Vec<LocalPath>>, String> {
-            Ok(Some(self.0.clone()))
+        fn candidates(&self, _: &AtomicBool) -> Result<Option<Vec<ScanCandidate>>, String> {
+            Ok(Some(
+                self.0.iter().cloned().map(ScanCandidate::Ready).collect(),
+            ))
+        }
+
+        fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String> {
+            match candidate {
+                ScanCandidate::Ready(local) => Ok(Some(local.clone())),
+                ScanCandidate::Pending { .. } => Ok(None),
+            }
+        }
+
+        fn verify_unchanged(&self, _: &ScanCandidate) -> bool {
+            false
+        }
+
+        fn keep_unseen_after_scan(&self, _: &StoreHash, _: &ShareIndex) -> bool {
+            false
         }
     }
 
@@ -756,6 +1421,7 @@ mod tests {
             store_root: root.path(),
             state_dir: Some(state.path()),
             publish_all: true,
+            known_basenames: None,
         };
         refresh(&index, &source, &MapUpstream(BTreeMap::new()));
         let text =
@@ -781,6 +1447,7 @@ mod tests {
                 store_root: root.path(),
                 state_dir: None,
                 publish_all: false,
+                known_basenames: Some(&index.known_basenames),
             },
             reads: &reads,
         };
@@ -800,9 +1467,21 @@ mod tests {
     }
 
     impl PathSource for CountingSource<'_> {
-        fn list(&self, stopping: &AtomicBool) -> Result<Option<Vec<LocalPath>>, String> {
+        fn candidates(&self, stopping: &AtomicBool) -> Result<Option<Vec<ScanCandidate>>, String> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.list(stopping)
+            self.inner.candidates(stopping)
+        }
+
+        fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String> {
+            self.inner.resolve(candidate)
+        }
+
+        fn verify_unchanged(&self, candidate: &ScanCandidate) -> bool {
+            self.inner.verify_unchanged(candidate)
+        }
+
+        fn keep_unseen_after_scan(&self, hash: &StoreHash, index: &ShareIndex) -> bool {
+            self.inner.keep_unseen_after_scan(hash, index)
         }
     }
 
@@ -932,6 +1611,7 @@ mod tests {
             store_root: root.path(),
             state_dir: None,
             publish_all: false,
+            known_basenames: None,
         };
         let paths = source
             .list_limited(&AtomicBool::new(false), 2)
@@ -1024,6 +1704,7 @@ mod tests {
             store_root: root.path(),
             state_dir: None,
             publish_all: false,
+            known_basenames: None,
         };
         let mut upstream = BTreeMap::new();
         upstream.insert(HASH.to_owned(), narinfo.clone());
@@ -1073,6 +1754,7 @@ mod tests {
                 store_root: root.path(),
                 state_dir: None,
                 publish_all: false,
+                known_basenames: None,
             },
             &MapUpstream(BTreeMap::new()),
         );
@@ -1217,5 +1899,209 @@ mod tests {
         let second = upstream.fetch(&StoreHash::parse(OTHER).unwrap()).unwrap();
         server.join().unwrap();
         assert_eq!(second.as_deref(), Some(b"body".as_slice()));
+    }
+
+    #[test]
+    fn a_refresh_offers_earlier_paths_before_later_paths_finish() {
+        use std::sync::{Arc, Barrier};
+
+        let first = local(HASH, NarHash::from_digest([1; 32]), 32, None);
+        let second = local(OTHER, NarHash::from_digest([2; 32]), 32, None);
+        let first_narinfo = upstream_narinfo(&first);
+        let second_narinfo = upstream_narinfo(&second);
+        let entered_second = Arc::new(Barrier::new(2));
+        let release_second = Arc::new(Barrier::new(2));
+
+        struct BlockingSecond {
+            first_hash: String,
+            entries: BTreeMap<String, Vec<u8>>,
+            entered_second: Arc<Barrier>,
+            release_second: Arc<Barrier>,
+        }
+
+        impl UpstreamNarinfo for BlockingSecond {
+            fn fetch(&self, hash: &StoreHash) -> Result<Option<Vec<u8>>, String> {
+                if hash.as_str() != self.first_hash {
+                    self.entered_second.wait();
+                    self.release_second.wait();
+                }
+                Ok(self.entries.get(hash.as_str()).cloned())
+            }
+        }
+
+        let mut entries = BTreeMap::new();
+        entries.insert(HASH.to_owned(), first_narinfo.clone());
+        entries.insert(OTHER.to_owned(), second_narinfo);
+        let upstream = BlockingSecond {
+            first_hash: HASH.to_owned(),
+            entries,
+            entered_second: Arc::clone(&entered_second),
+            release_second: Arc::clone(&release_second),
+        };
+        let index = Arc::new(ShareIndex::new(settings(false, None)));
+        let worker_index = Arc::clone(&index);
+        let handle = std::thread::spawn(move || {
+            refresh(&worker_index, &Listed(vec![first, second]), &upstream);
+        });
+
+        entered_second.wait();
+        let immediate = index.narinfo(&StoreHash::parse(HASH).unwrap());
+        release_second.wait();
+        handle.join().unwrap();
+
+        assert_eq!(immediate.as_deref(), Some(first_narinfo.as_slice()));
+        assert!(index.narinfo(&StoreHash::parse(OTHER).unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_second_refresh_keeps_existing_entries_while_scanning_and_prunes_removed_at_completion() {
+        use std::sync::{Arc, Barrier};
+
+        let first = local(HASH, NarHash::from_digest([1; 32]), 32, None);
+        let second = local(OTHER, NarHash::from_digest([2; 32]), 32, None);
+        let first_narinfo = upstream_narinfo(&first);
+        let second_narinfo = upstream_narinfo(&second);
+        let mut entries = BTreeMap::new();
+        entries.insert(HASH.to_owned(), first_narinfo.clone());
+        entries.insert(OTHER.to_owned(), second_narinfo.clone());
+        let index = Arc::new(ShareIndex::new(settings(false, None)));
+        refresh(
+            &index,
+            &Listed(vec![first.clone(), second]),
+            &MapUpstream(entries.clone()),
+        );
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        struct BlockingUpstream {
+            entries: BTreeMap<String, Vec<u8>>,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+
+        impl UpstreamNarinfo for BlockingUpstream {
+            fn fetch(&self, hash: &StoreHash) -> Result<Option<Vec<u8>>, String> {
+                self.entered.wait();
+                self.release.wait();
+                Ok(self.entries.get(hash.as_str()).cloned())
+            }
+        }
+
+        let upstream = BlockingUpstream {
+            entries,
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let worker_index = Arc::clone(&index);
+        let handle = std::thread::spawn(move || {
+            refresh(&worker_index, &Listed(vec![first]), &upstream);
+        });
+
+        entered.wait();
+        let during_refresh = index.narinfo(&StoreHash::parse(OTHER).unwrap());
+        release.wait();
+        handle.join().unwrap();
+
+        assert_eq!(during_refresh.as_deref(), Some(second_narinfo.as_slice()));
+        assert!(index.narinfo(&StoreHash::parse(HASH).unwrap()).is_some());
+        assert!(index.narinfo(&StoreHash::parse(OTHER).unwrap()).is_none());
+    }
+
+    #[test]
+    fn unchanged_offered_paths_are_not_refetched_on_subsequent_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let basename = format!("{HASH}-package");
+        std::fs::write(root.path().join(&basename), b"hello").unwrap();
+        let (digest, nar_size) = hash_store_nar(&root.path().join(&basename)).unwrap();
+        let path = local(HASH, NarHash::from_digest(digest), nar_size, None);
+        let narinfo = upstream_narinfo(&path);
+
+        struct CountingUpstream {
+            entries: BTreeMap<String, Vec<u8>>,
+            fetches: AtomicUsize,
+        }
+
+        impl UpstreamNarinfo for CountingUpstream {
+            fn fetch(&self, hash: &StoreHash) -> Result<Option<Vec<u8>>, String> {
+                self.fetches.fetch_add(1, Ordering::Relaxed);
+                Ok(self.entries.get(hash.as_str()).cloned())
+            }
+        }
+
+        let mut configured = settings(false, None);
+        configured.store_root = root.path().to_path_buf();
+        let index = ShareIndex::new(configured);
+        let source = FilesystemSource {
+            store_root: root.path(),
+            state_dir: None,
+            publish_all: false,
+            known_basenames: Some(&index.known_basenames),
+        };
+        let mut entries = BTreeMap::new();
+        entries.insert(HASH.to_owned(), narinfo.clone());
+        let upstream = CountingUpstream {
+            entries,
+            fetches: AtomicUsize::new(0),
+        };
+
+        refresh(&index, &source, &upstream);
+        refresh(&index, &source, &upstream);
+
+        assert_eq!(upstream.fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            index.narinfo(&StoreHash::parse(HASH).unwrap()).as_deref(),
+            Some(narinfo.as_slice())
+        );
+    }
+
+    #[test]
+    fn resolve_narinfo_offers_an_unindexed_store_path_on_demand_and_caches_miss() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let basename = format!("{HASH}-package");
+        std::fs::write(root.path().join(&basename), b"hello").unwrap();
+        let (digest, nar_size) = hash_store_nar(&root.path().join(&basename)).unwrap();
+        let path = local(HASH, NarHash::from_digest(digest), nar_size, None);
+        let narinfo = upstream_narinfo(&path);
+        let response_body = narinfo.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&response_body).unwrap();
+        });
+
+        let mut configured = settings(false, None);
+        configured.store_root = root.path().to_path_buf();
+        configured.upstream = format!("http://{address}").parse().unwrap();
+        configured.request_timeout = Duration::from_secs(5);
+        let index = ShareIndex::new(configured);
+
+        let hash = StoreHash::parse(HASH).unwrap();
+        assert!(index.narinfo(&hash).is_none());
+        let resolved = index.resolve_narinfo(&hash);
+        server.join().unwrap();
+
+        assert_eq!(resolved.as_deref(), Some(narinfo.as_slice()));
+        assert_eq!(index.narinfo(&hash).as_deref(), Some(narinfo.as_slice()));
+        assert!(
+            index
+                .resolve_narinfo(&StoreHash::parse(OTHER).unwrap())
+                .is_none()
+        );
     }
 }
