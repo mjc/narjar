@@ -1634,7 +1634,7 @@ fn spawn_store_watcher(
                     match reader.next() {
                         Ok(event) => {
                             let flags = event.events();
-                            if flags.contains(ReadFlags::Q_OVERFLOW) {
+                            if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
                                 needs_reconcile = true;
                                 continue;
                             }
