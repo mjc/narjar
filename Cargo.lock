@@ -1839,6 +1839,7 @@ dependencies = [
  "mio",
  "postcard",
  "rustix",
+ "rustls",
  "scopeguard",
  "serde",
  "serde_json",

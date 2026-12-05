@@ -78,9 +78,11 @@ Rooting failures abort the push.
 `--compression` controls upload transport only. Native HTTP requests have a
 30-second DNS/connect and network inactivity timeout by default; set
 `--timeout-seconds` to change it. Transfers can take longer while making
-progress. Netrc credentials require HTTPS unless `--insecure-http` is
-explicitly supplied. An unauthenticated HTTP request remains unauthenticated
-after a redirect to HTTPS.
+progress. PUT response headers have a separate ten-minute total timeout by
+default; set `--response-timeout-seconds` or
+`NARJAR_PUSH_RESPONSE_TIMEOUT_SECONDS` to change it. Netrc credentials require
+HTTPS unless `--insecure-http` is explicitly supplied. An unauthenticated HTTP
+request remains unauthenticated after a redirect to HTTPS.
 
 Push skips a valid destination publication for the same full store path,
 even if local NAR contents differ. `--refresh` bypasses that check but cannot

@@ -77,6 +77,8 @@
               path: type:
               craneLib.filterCargoSources path type
               || toString path == toString ./tests/fixtures/nix-2.31.5-http-v0.1.tsv
+              || toString path == toString ./tests/fixtures/tls/localhost-cert.pem
+              || toString path == toString ./tests/fixtures/tls/localhost-key.pem
               || toString path == toString ./docs/operations.md;
           };
           cargoVendorDir = craneLib.vendorCargoDeps { inherit src; };
@@ -451,6 +453,8 @@
             test -f ${env.src}/Cargo.lock
             test -f ${env.src}/src/main.rs
             test -f ${env.src}/tests/fixtures/nix-2.31.5-http-v0.1.tsv
+            test -f ${env.src}/tests/fixtures/tls/localhost-cert.pem
+            test -f ${env.src}/tests/fixtures/tls/localhost-key.pem
             test ! -e ${env.src}/benchmarks/results
             touch $out
           '';

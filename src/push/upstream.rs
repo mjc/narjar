@@ -113,10 +113,13 @@ impl<'a> CacheLookup<'a> {
     }
 
     fn classify_upstream(&self, info: &NarInfoMetadata) -> PushDisposition {
+        let mut missing = 0;
+        let mut rejected = 0;
         let matched_upstream = self.upstreams.entries.iter().find_map(|upstream| {
             match self.lookup_upstream(upstream, info) {
                 UpstreamLookup::Matched(matched) => Some(matched),
                 UpstreamLookup::Rejected(reason) => {
+                    rejected += 1;
                     eprintln!(
                         "narjar push: trusted upstream {} rejected for {}: {reason}; checking next source",
                         upstream.url,
@@ -124,17 +127,27 @@ impl<'a> CacheLookup<'a> {
                     );
                     None
                 }
-                UpstreamLookup::Missing => None,
+                UpstreamLookup::Missing => {
+                    missing += 1;
+                    None
+                }
             }
         });
         match matched_upstream {
             Some(upstream) => PushDisposition::TrustedUpstreamPresent(upstream),
             None => {
                 if !self.upstreams.entries.is_empty() {
-                    eprintln!(
-                        "narjar push: no trusted upstream matched {}; uploading instead",
-                        info.claims().store_path()
-                    );
+                    if rejected == 0 {
+                        eprintln!(
+                            "narjar push: all {missing} trusted upstream(s) returned HTTP 404 for {}; uploading instead",
+                            info.claims().store_path()
+                        );
+                    } else {
+                        eprintln!(
+                            "narjar push: no trusted upstream matched {} ({missing} returned HTTP 404, {rejected} rejected); uploading instead",
+                            info.claims().store_path()
+                        );
+                    }
                 }
                 PushDisposition::UploadRequired
             }

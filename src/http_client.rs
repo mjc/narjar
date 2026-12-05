@@ -1,13 +1,13 @@
-use std::{marker::PhantomData, time::Duration};
+use std::time::{Duration, Instant};
 
 use ureq::{
-    Agent, Timeout,
+    Agent, ProxyProtocol, Timeout,
     config::Config,
     unversioned::{
         resolver::DefaultResolver,
         transport::{
-            Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, RustlsConnector,
-            TcpConnector, Transport, time::Duration as TransportDuration,
+            Buffers, ConnectProxyConnector, ConnectionDetails, Connector, NextTimeout,
+            RustlsConnector, TcpConnector, Transport, time::Duration as TransportDuration,
         },
     },
 };
@@ -25,11 +25,6 @@ pub(crate) fn idle_agent_with_resolver(
     timeout: Duration,
     resolver: impl ureq::unversioned::resolver::Resolver,
 ) -> Agent {
-    let connector = BoxingConnector(
-        ().chain(TcpConnector::default())
-            .chain(GenericIdleConnector::new(timeout))
-            .chain(RustlsConnector::default()),
-    );
     let config = Agent::config_builder()
         .proxy(None)
         .timeout_resolve(Some(timeout))
@@ -37,15 +32,23 @@ pub(crate) fn idle_agent_with_resolver(
         .http_status_as_error(false)
         .max_redirects(0)
         .build();
-    Agent::with_parts(config, connector, resolver)
+    Agent::with_parts(config, idle_connector(timeout), resolver)
 }
 
 fn idle_agent_with(timeout: Duration, http_status_as_error: bool) -> Agent {
     Agent::with_parts(
         agent_config(timeout, http_status_as_error),
-        DefaultConnector::default().chain(IdleConnector { timeout }),
+        idle_connector(timeout),
         DefaultResolver::default(),
     )
+}
+
+fn idle_connector(timeout: Duration) -> impl Connector {
+    ().chain(UnsupportedSocksProxyGuard)
+        .chain(ConnectProxyConnector::default())
+        .chain(TcpConnector::default())
+        .chain(IdleConnector { timeout })
+        .chain(RustlsConnector::default())
 }
 
 #[cfg(test)]
@@ -62,76 +65,91 @@ fn agent_config(timeout: Duration, http_status_as_error: bool) -> Config {
 }
 
 #[derive(Debug)]
-struct IdleConnector {
-    timeout: Duration,
-}
+struct UnsupportedSocksProxyGuard;
 
-impl Connector<Box<dyn Transport>> for IdleConnector {
-    type Out = IdleTransport;
+impl<In: Transport> Connector<In> for UnsupportedSocksProxyGuard {
+    type Out = In;
 
     fn connect(
         &self,
-        _: &ConnectionDetails<'_>,
-        chained: Option<Box<dyn Transport>>,
+        details: &ConnectionDetails<'_>,
+        chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| IdleTransport {
-            inner,
-            timeout: self.timeout,
-        }))
+        if chained.is_none()
+            && let Some(proxy) = details.config.proxy()
+        {
+            match proxy.protocol() {
+                ProxyProtocol::Socks4
+                | ProxyProtocol::Socks4A
+                | ProxyProtocol::Socks5
+                | ProxyProtocol::Socks5h
+                    if !proxy.is_from_env() =>
+                {
+                    panic!("Enable the ureq socks-proxy feature to use a configured SOCKS proxy")
+                }
+                ProxyProtocol::Http | ProxyProtocol::Https => {}
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+        Ok(chained)
     }
 }
 
 #[derive(Debug)]
-struct GenericIdleConnector<In> {
+struct IdleConnector {
     timeout: Duration,
-    input: PhantomData<fn(In)>,
 }
 
-impl<In> GenericIdleConnector<In> {
-    fn new(timeout: Duration) -> Self {
-        Self {
-            timeout,
-            input: PhantomData,
-        }
-    }
-}
-
-impl<In: Transport> Connector<In> for GenericIdleConnector<In> {
-    type Out = GenericIdleTransport<In>;
+impl<In: Transport> Connector<In> for IdleConnector {
+    type Out = IdleTransport<In>;
 
     fn connect(
         &self,
         _: &ConnectionDetails<'_>,
         chained: Option<In>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| GenericIdleTransport {
+        Ok(chained.map(|inner| IdleTransport {
             inner,
             timeout: self.timeout,
+            response_deadline: None,
         }))
     }
 }
 
 #[derive(Debug)]
-struct GenericIdleTransport<In> {
+struct IdleTransport<In> {
     inner: In,
     timeout: Duration,
+    response_deadline: Option<Instant>,
 }
 
-impl<In: Transport> Transport for GenericIdleTransport<In> {
+impl<In: Transport> Transport for IdleTransport<In> {
     fn buffers(&mut self) -> &mut dyn Buffers {
         self.inner.buffers()
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(
+        let timeout = self.response_timeout(timeout)?;
+        let result = self.inner.transmit_output(
             amount,
             idle_timeout(timeout, self.timeout, Timeout::SendBody),
-        )
+        );
+        if result.is_ok() && self.response_deadline_expired(timeout.reason) {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
+        result
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.inner
-            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody))
+        let timeout = self.response_timeout(timeout)?;
+        let result = self
+            .inner
+            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody));
+        if result.is_ok() && self.response_deadline_expired(timeout.reason) {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
+        result
     }
 
     fn is_open(&mut self) -> bool {
@@ -143,60 +161,48 @@ impl<In: Transport> Transport for GenericIdleTransport<In> {
     }
 }
 
-#[derive(Debug)]
-struct BoxingConnector<C>(C);
-
-impl<C> Connector<()> for BoxingConnector<C>
-where
-    C: Connector<(), Out: Transport>,
-{
-    type Out = Box<dyn Transport>;
-
-    fn connect(
-        &self,
-        details: &ConnectionDetails<'_>,
-        chained: Option<()>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        self.0
-            .connect(details, chained)
-            .map(|transport| transport.map(|transport| Box::new(transport) as Box<dyn Transport>))
-    }
-}
-
-#[derive(Debug)]
-struct IdleTransport {
-    inner: Box<dyn Transport>,
-    timeout: Duration,
-}
-
-impl Transport for IdleTransport {
-    fn buffers(&mut self) -> &mut dyn Buffers {
-        self.inner.buffers()
+impl<In> IdleTransport<In> {
+    fn response_deadline_expired(&self, reason: Timeout) -> bool {
+        reason == Timeout::RecvResponse
+            && self
+                .response_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(
-            amount,
-            idle_timeout(timeout, self.timeout, Timeout::SendBody),
-        )
-    }
+    fn response_timeout(&mut self, supplied: NextTimeout) -> Result<NextTimeout, ureq::Error> {
+        if supplied.reason != Timeout::RecvResponse {
+            self.response_deadline = None;
+            return Ok(supplied);
+        }
 
-    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        self.inner
-            .await_input(idle_timeout(timeout, self.timeout, Timeout::RecvBody))
-    }
+        let TransportDuration::Exact(after) = supplied.after else {
+            return Ok(supplied);
+        };
+        let deadline = match self.response_deadline {
+            Some(deadline) => deadline,
+            None => {
+                let Some(deadline) = Instant::now().checked_add(after) else {
+                    return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+                };
+                self.response_deadline = Some(deadline);
+                deadline
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ureq::Error::Timeout(Timeout::RecvResponse));
+        }
 
-    fn is_open(&mut self) -> bool {
-        self.inner.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        self.inner.is_tls()
+        Ok(NextTimeout {
+            after: remaining.min(after).into(),
+            reason: Timeout::RecvResponse,
+        })
     }
 }
 
 fn idle_timeout(supplied: NextTimeout, idle: Duration, reason: Timeout) -> NextTimeout {
     match supplied.after {
+        TransportDuration::Exact(_) if supplied.reason == Timeout::RecvResponse => supplied,
         TransportDuration::Exact(after) if after <= idle => supplied,
         TransportDuration::Exact(_) | TransportDuration::NotHappening => NextTimeout {
             after: idle.into(),
