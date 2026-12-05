@@ -1030,12 +1030,28 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             }
             thread::sleep(Duration::from_millis(10));
         }
+        #[cfg(unix)]
+        if let Some(watcher) = &refresh.watcher {
+            while !watcher.is_finished() {
+                if Instant::now() >= deadline {
+                    active_connections.cancel_all();
+                    return Err(Error::runtime("shutdown grace period expired"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
     if let Some(refresh) = peer_share {
         refresh
             .handle
             .join()
             .map_err(|_| Error::runtime("peer share refresh panicked"))?;
+        #[cfg(unix)]
+        if let Some(watcher) = refresh.watcher {
+            watcher
+                .join()
+                .map_err(|_| Error::runtime("peer share watcher panicked"))?;
+        }
     }
     #[cfg(unix)]
     drop(peerix_endpoint);
@@ -1067,6 +1083,8 @@ struct PeerShareRefresh {
     #[cfg(unix)]
     index: Arc<crate::peer_share::ShareIndex>,
     handle: thread::JoinHandle<()>,
+    #[cfg(unix)]
+    watcher: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -1078,6 +1096,18 @@ fn start_peer_share(
         return Ok(None);
     };
     let index = Arc::new(crate::peer_share::ShareIndex::new(settings));
+    index.populate_basenames();
+    let watcher =
+        match crate::peer_share::ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!(
+                    "narjar: peer share store watcher unavailable, using periodic refresh: {error}"
+                );
+                None
+            }
+        };
     let refresh = Arc::clone(&index);
     let handle = thread::Builder::new()
         .name("narjar-peer-share".to_owned())
@@ -1094,7 +1124,11 @@ fn start_peer_share(
             }
         })
         .map_err(|error| Error::runtime(format!("cannot start peer share refresh: {error}")))?;
-    Ok(Some(PeerShareRefresh { index, handle }))
+    Ok(Some(PeerShareRefresh {
+        index,
+        handle,
+        watcher,
+    }))
 }
 
 #[cfg(unix)]

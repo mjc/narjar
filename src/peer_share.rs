@@ -14,7 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -22,6 +22,7 @@ use std::{
         Arc, Condvar, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -179,6 +180,13 @@ impl Offered {
         self.insertion_order
             .retain(|hash| entries.contains_key(hash));
     }
+
+    fn remove(&mut self, hash: &StoreHash) {
+        if let Some(removed) = self.entries.remove(hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            self.insertion_order.retain(|item| item != hash);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -242,6 +250,8 @@ pub(crate) struct ShareIndex {
     known_basenames: RwLock<KnownBasenames>,
     recent_misses: Mutex<HashMap<StoreHash, Instant>>,
     in_flight: Mutex<HashMap<StoreHash, Arc<InFlightLookup>>>,
+    reference_db: Mutex<Option<ReferenceDatabase>>,
+    watcher_active: AtomicBool,
     on_demand_permits: Arc<tokio::sync::Semaphore>,
     upstream_agent: ureq::Agent,
     settings: PeerShareSettings,
@@ -302,10 +312,158 @@ impl ShareIndex {
             known_basenames: RwLock::new(KnownBasenames::default()),
             recent_misses: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
+            reference_db: Mutex::new(None),
+            watcher_active: AtomicBool::new(false),
             on_demand_permits: Arc::new(tokio::sync::Semaphore::new(SCAN_CONCURRENCY)),
             upstream_agent,
             settings,
         }
+    }
+
+    fn with_reference_db<T>(
+        &self,
+        op: impl Fn(&ReferenceDatabase) -> Result<T, sqlite::Error>,
+    ) -> Option<T> {
+        let state_dir = self.settings.state_dir.as_deref()?;
+        with_cached_reference_db(&self.reference_db, state_dir, op)
+    }
+
+    /// Populate `known_basenames` in a single fast pass so on-demand misses
+    /// do not scan `/nix/store` before the first full refresh finishes.
+    pub(crate) fn populate_basenames(&self) {
+        let _ = self.reconcile_basenames();
+    }
+
+    /// Reconcile `known_basenames`, `recent_misses`, and `offered` against the
+    /// current store directory (or `ValidPaths` when `state_dir` is set).
+    pub(crate) fn reconcile_basenames(&self) -> Result<(), String> {
+        let next = self.scan_current_basenames()?;
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        {
+            let mut known = self
+                .known_basenames
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if known.populated {
+                for hash in known.entries.keys() {
+                    if !next.contains_key(hash) {
+                        removed.push(*hash);
+                    }
+                }
+                for hash in next.keys() {
+                    if !known.entries.contains_key(hash) {
+                        added.push(*hash);
+                    }
+                }
+            } else {
+                added.extend(next.keys().copied());
+            }
+            known.entries = next;
+            known.populated = true;
+        }
+        if !added.is_empty() {
+            let mut misses = self
+                .recent_misses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for hash in added {
+                misses.remove(&hash);
+            }
+        }
+        if !removed.is_empty() {
+            let mut offered = self
+                .offered
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for hash in removed {
+                offered.remove(&hash);
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_current_basenames(&self) -> Result<BTreeMap<StoreHash, OsString>, String> {
+        if let Some(basenames) = self.with_reference_db(|db| db.all_store_basenames()) {
+            return Ok(basenames);
+        }
+        let entries = fs::read_dir(&self.settings.store_root)
+            .map_err(|error| format!("reading {}: {error}", self.settings.store_root.display()))?;
+        let mut basenames = BTreeMap::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(text) = name.to_str()
+                && let Ok(parsed) = NixStorePath::from_basename(text)
+            {
+                basenames.insert(*parsed.store(), name);
+            }
+        }
+        Ok(basenames)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_store_path_added(&self, basename: OsString) {
+        let Some(text) = basename.to_str() else {
+            return;
+        };
+        let Ok(parsed) = NixStorePath::from_basename(text) else {
+            return;
+        };
+        let hash = *parsed.store();
+        self.known_basenames
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .insert(hash, basename);
+        self.recent_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&hash);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn note_store_path_removed(&self, basename: &OsStr) {
+        let Some(text) = basename.to_str() else {
+            return;
+        };
+        let Ok(parsed) = NixStorePath::from_basename(text) else {
+            return;
+        };
+        if fs::symlink_metadata(self.settings.store_root.join(basename)).is_ok() {
+            return;
+        }
+        let hash = *parsed.store();
+        {
+            let mut known = self
+                .known_basenames
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if known
+                .entries
+                .get(&hash)
+                .is_some_and(|existing| existing == basename)
+            {
+                known.entries.remove(&hash);
+            }
+        }
+        self.offered
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&hash);
+    }
+
+    pub(crate) fn clear_recent_misses(&self) {
+        self.recent_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn watch_store(
+        index: Arc<Self>,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<thread::JoinHandle<()>, String> {
+        spawn_store_watcher(index, stopping)
     }
 
     pub(crate) fn refresh_interval(&self) -> Duration {
@@ -407,20 +565,17 @@ impl ShareIndex {
         if let Some(narinfo) = self.narinfo(hash) {
             return Some(narinfo);
         }
-        let basename = self.locate_store_basename(hash)?;
-        let references = self
-            .settings
-            .publish_all
-            .then(|| {
-                self.settings
-                    .state_dir
-                    .as_deref()
-                    .and_then(ReferenceDatabase::open)
-            })
-            .flatten();
-        let local = local_path(&self.settings.store_root, &basename, references.as_ref())
-            .ok()
-            .flatten()?;
+        let Some(basename) = self.locate_store_basename(hash) else {
+            self.record_recent_miss(hash);
+            return None;
+        };
+        let store_path = basename
+            .to_str()
+            .and_then(|name| NixStorePath::from_basename(name).ok())?;
+        if let Some(narinfo) = self.resolve_from_valid_paths(&store_path, &basename) {
+            return self.store_resolved_narinfo(hash, narinfo);
+        }
+        let local = self.resolve_local_path(&store_path, &basename)?;
         let upstream = HttpUpstream {
             upstream: &self.settings.upstream,
             agent: self.upstream_agent.clone(),
@@ -439,6 +594,10 @@ impl ShareIndex {
                 return None;
             }
         };
+        self.store_resolved_narinfo(hash, narinfo)
+    }
+
+    fn store_resolved_narinfo(&self, hash: &StoreHash, narinfo: Vec<u8>) -> Option<Vec<u8>> {
         let stored = self
             .offered
             .write()
@@ -455,6 +614,74 @@ impl ShareIndex {
         }
     }
 
+    fn resolve_from_valid_paths(
+        &self,
+        store_path: &NixStorePath,
+        basename: &OsStr,
+    ) -> Option<Vec<u8>> {
+        if !self.settings.publish_all {
+            return None;
+        }
+        if fs::symlink_metadata(self.settings.store_root.join(basename)).is_err() {
+            return None;
+        }
+        let db_meta = self
+            .with_reference_db(|db| db.valid_path_metadata(store_path.as_str()))
+            .flatten()?;
+        let identity = NarIdentity::new(db_meta.nar_hash, NarSize::new(db_meta.nar_size));
+        if !db_meta.signatures.is_empty() {
+            let metadata = NarInfoMetadata::from_store_metadata(
+                store_path.as_str().to_owned(),
+                db_meta.content_address,
+                db_meta.deriver,
+                identity,
+                db_meta.references,
+                db_meta.signatures,
+            )
+            .ok()?;
+            return metadata.serialize(NarRepresentation::Raw(identity)).ok();
+        }
+        let signing_key = self.settings.signing_key.as_ref()?;
+        let mut metadata = NarInfoMetadata::from_store_metadata(
+            store_path.as_str().to_owned(),
+            db_meta.content_address,
+            db_meta.deriver,
+            identity,
+            db_meta.references,
+            Vec::new(),
+        )
+        .ok()?;
+        metadata.add_signature(signing_key.sign_fingerprint(&metadata.claims().fingerprint()));
+        metadata.serialize(NarRepresentation::Raw(identity)).ok()
+    }
+
+    fn resolve_local_path(&self, store_path: &NixStorePath, basename: &OsStr) -> Option<LocalPath> {
+        if fs::symlink_metadata(self.settings.store_root.join(basename)).is_err() {
+            return None;
+        }
+        if let Some(Some(db_meta)) =
+            self.with_reference_db(|db| db.valid_path_metadata(store_path.as_str()))
+        {
+            return Some(LocalPath {
+                store_path: store_path.clone(),
+                nar_hash: db_meta.nar_hash,
+                nar_size: db_meta.nar_size,
+                references: Some(db_meta.references),
+            });
+        }
+        let references = self
+            .settings
+            .publish_all
+            .then(|| {
+                self.with_reference_db(|db| db.references(store_path.as_str()))
+                    .flatten()
+            })
+            .flatten();
+        local_path_with_references(&self.settings.store_root, basename, references)
+            .ok()
+            .flatten()
+    }
+
     fn locate_store_basename(&self, hash: &StoreHash) -> Option<OsString> {
         let populated = {
             let known = self
@@ -466,9 +693,18 @@ impl ShareIndex {
             }
             known.populated
         };
-        if let Some(state_dir) = self.settings.state_dir.as_deref()
-            && let Some(db) = ReferenceDatabase::open(state_dir)
-            && let Some(basename) = db.store_basename(&self.settings.store_root, hash)
+        if !populated {
+            self.populate_basenames();
+            let known = self
+                .known_basenames
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(basename) = known.entries.get(hash) {
+                return Some(basename.clone());
+            }
+        }
+        if let Some(Some(basename)) =
+            self.with_reference_db(|db| db.store_basename(&self.settings.store_root, hash))
         {
             self.known_basenames
                 .write()
@@ -477,7 +713,7 @@ impl ShareIndex {
                 .insert(*hash, basename.clone());
             return Some(basename);
         }
-        if populated && self.settings.state_dir.is_some() {
+        if self.settings.state_dir.is_some() || self.watcher_active.load(Ordering::Acquire) {
             return None;
         }
         let found = find_store_basename(&self.settings.store_root, hash)?;
@@ -584,6 +820,7 @@ impl ShareIndex {
             state_dir: settings.state_dir.as_deref(),
             publish_all: settings.publish_all,
             known_basenames: Some(&self.known_basenames),
+            reference_db: Some(&self.reference_db),
         };
         let upstream = HttpUpstream {
             upstream: &settings.upstream,
@@ -915,6 +1152,7 @@ struct FilesystemSource<'a> {
     state_dir: Option<&'a Path>,
     publish_all: bool,
     known_basenames: Option<&'a RwLock<KnownBasenames>>,
+    reference_db: Option<&'a Mutex<Option<ReferenceDatabase>>>,
 }
 
 impl PathSource for FilesystemSource<'_> {
@@ -965,12 +1203,25 @@ impl PathSource for FilesystemSource<'_> {
         match candidate {
             #[cfg(test)]
             ScanCandidate::Ready(local) => Ok(Some(local.clone())),
-            ScanCandidate::Pending { basename, .. } => {
-                let references = self
-                    .publish_all
-                    .then(|| self.state_dir.and_then(ReferenceDatabase::open))
-                    .flatten();
-                local_path(self.store_root, basename, references.as_ref())
+            ScanCandidate::Pending {
+                store_path,
+                basename,
+            } => {
+                let references = if self.publish_all {
+                    if let (Some(cache), Some(state_dir)) = (self.reference_db, self.state_dir) {
+                        with_cached_reference_db(cache, state_dir, |db| {
+                            db.references(store_path.as_str())
+                        })
+                        .flatten()
+                    } else {
+                        self.state_dir
+                            .and_then(ReferenceDatabase::open)
+                            .and_then(|db| db.references(store_path.as_str()).ok().flatten())
+                    }
+                } else {
+                    None
+                };
+                local_path_with_references(self.store_root, basename, references)
             }
         }
     }
@@ -1091,10 +1342,27 @@ fn bounded_directory_names_with_index(
     Ok(Some(names))
 }
 
+#[cfg(test)]
 fn local_path(
     store_root: &Path,
     name: &std::ffi::OsStr,
     references: Option<&ReferenceDatabase>,
+) -> Result<Option<LocalPath>, String> {
+    let Some(basename) = name.to_str() else {
+        return Ok(None);
+    };
+    let Ok(store_path) = NixStorePath::from_basename(basename) else {
+        return Ok(None);
+    };
+    let refs =
+        references.and_then(|database| database.references(store_path.as_str()).ok().flatten());
+    local_path_with_references(store_root, name, refs)
+}
+
+fn local_path_with_references(
+    store_root: &Path,
+    name: &std::ffi::OsStr,
+    references: Option<Vec<String>>,
 ) -> Result<Option<LocalPath>, String> {
     let Some(basename) = name.to_str() else {
         return Ok(None);
@@ -1108,11 +1376,56 @@ fn local_path(
         Err(_) => return Ok(None),
     };
     Ok(Some(LocalPath {
-        references: references.and_then(|database| database.references(store_path.as_str())),
+        references,
         store_path,
         nar_hash: NarHash::from_digest(digest),
         nar_size,
     }))
+}
+
+struct DbPathMetadata {
+    nar_hash: NarHash,
+    nar_size: u64,
+    deriver: Option<String>,
+    signatures: Vec<String>,
+    content_address: Option<String>,
+    references: Vec<String>,
+}
+
+fn parse_valid_path_hash(value: &str) -> Option<NarHash> {
+    if let Ok(parsed) = NarHash::parse(value) {
+        return Some(parsed);
+    }
+    let hex = value.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    data_encoding::HEXLOWER_PERMISSIVE
+        .decode_mut(hex.as_bytes(), &mut digest)
+        .ok()?;
+    Some(NarHash::from_digest(digest))
+}
+
+fn with_cached_reference_db<T>(
+    cache: &Mutex<Option<ReferenceDatabase>>,
+    state_dir: &Path,
+    op: impl Fn(&ReferenceDatabase) -> Result<T, sqlite::Error>,
+) -> Option<T> {
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_none() {
+        *guard = ReferenceDatabase::open(state_dir);
+    }
+    let db = guard.as_ref()?;
+    match op(db) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            *guard = ReferenceDatabase::open(state_dir);
+            guard.as_ref().and_then(|reopened| op(reopened).ok())
+        }
+    }
 }
 
 struct ReferenceDatabase {
@@ -1127,58 +1440,350 @@ impl ReferenceDatabase {
             .map(|connection| Self { connection })
     }
 
-    fn store_basename(&self, store_root: &Path, hash: &StoreHash) -> Option<OsString> {
+    fn all_store_basenames(&self) -> Result<BTreeMap<StoreHash, OsString>, sqlite::Error> {
+        let mut query = self.connection.prepare("SELECT path FROM ValidPaths")?;
+        let mut basenames = BTreeMap::new();
+        while query.next()? == State::Row {
+            let path = query.read::<String, _>("path")?;
+            if let Some(basename) = path.strip_prefix("/nix/store/")
+                && !basename.contains('/')
+                && let Ok(parsed) = NixStorePath::from_basename(basename)
+            {
+                basenames.insert(*parsed.store(), OsString::from(basename));
+            }
+        }
+        Ok(basenames)
+    }
+
+    fn store_basename(
+        &self,
+        store_root: &Path,
+        hash: &StoreHash,
+    ) -> Result<Option<OsString>, sqlite::Error> {
         let low = format!("/nix/store/{}-", hash.as_str());
         let high = format!("/nix/store/{}.", hash.as_str());
         let mut query = self
             .connection
-            .prepare("SELECT path FROM ValidPaths WHERE path >= ? AND path < ? LIMIT 1")
-            .ok()?;
-        query.bind((1, low.as_str())).ok()?;
-        query.bind((2, high.as_str())).ok()?;
-        match query.next().ok()? {
+            .prepare("SELECT path FROM ValidPaths WHERE path >= ? AND path < ? LIMIT 1")?;
+        query.bind((1, low.as_str()))?;
+        query.bind((2, high.as_str()))?;
+        match query.next()? {
             State::Row => {
-                let path = query.read::<String, _>("path").ok()?;
-                let basename = path.strip_prefix("/nix/store/")?;
+                let path = query.read::<String, _>("path")?;
+                let Some(basename) = path.strip_prefix("/nix/store/") else {
+                    return Ok(None);
+                };
                 if basename.contains('/') {
-                    return None;
+                    return Ok(None);
                 }
                 let candidate = OsString::from(basename);
-                fs::symlink_metadata(store_root.join(&candidate))
+                Ok(fs::symlink_metadata(store_root.join(&candidate))
                     .ok()
-                    .map(|_| candidate)
+                    .map(|_| candidate))
             }
-            State::Done => None,
+            State::Done => Ok(None),
         }
     }
 
-    fn references(&self, store_path: &str) -> Option<Vec<String>> {
+    fn valid_path_metadata(
+        &self,
+        store_path: &str,
+    ) -> Result<Option<DbPathMetadata>, sqlite::Error> {
+        let mut query = match self
+            .connection
+            .prepare("SELECT id, hash, narSize, deriver, sigs, ca FROM ValidPaths WHERE path = ?")
+        {
+            Ok(statement) => statement,
+            // Minimal test schemas without full Nix ValidPaths columns fall back to disk hashing.
+            Err(_) => return Ok(None),
+        };
+        query.bind((1, store_path))?;
+        if query.next()? != State::Row {
+            return Ok(None);
+        }
+        let id = query.read::<i64, _>("id")?;
+        let hash_text = query.read::<String, _>("hash")?;
+        let nar_size_raw = query.read::<i64, _>("narSize")?;
+        let deriver = query
+            .read::<Option<String>, _>("deriver")?
+            .filter(|value| !value.trim().is_empty());
+        let signatures = query
+            .read::<Option<String>, _>("sigs")?
+            .map(|value| value.split_ascii_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let content_address = query
+            .read::<Option<String>, _>("ca")?
+            .filter(|value| !value.trim().is_empty());
+        let Some(nar_hash) = parse_valid_path_hash(&hash_text) else {
+            return Ok(None);
+        };
+        let Ok(nar_size) = u64::try_from(nar_size_raw) else {
+            return Ok(None);
+        };
+        if nar_size == 0 {
+            return Ok(None);
+        }
+        let Some(references) = self.references_by_id(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(DbPathMetadata {
+            nar_hash,
+            nar_size,
+            deriver,
+            signatures,
+            content_address,
+            references,
+        }))
+    }
+
+    fn references(&self, store_path: &str) -> Result<Option<Vec<String>>, sqlite::Error> {
         let mut identity = self
             .connection
-            .prepare("SELECT id FROM ValidPaths WHERE path = ?")
-            .ok()?;
-        identity.bind((1, store_path)).ok()?;
-        let id = match identity.next().ok()? {
-            State::Row => identity.read::<i64, _>("id").ok()?,
-            State::Done => return None,
+            .prepare("SELECT id FROM ValidPaths WHERE path = ?")?;
+        identity.bind((1, store_path))?;
+        let id = match identity.next()? {
+            State::Row => identity.read::<i64, _>("id")?,
+            State::Done => return Ok(None),
         };
-        let mut references = self
-            .connection
-            .prepare(
-                "SELECT reference.path FROM Refs \
-                 JOIN ValidPaths AS reference ON reference.id = Refs.reference \
-                 WHERE Refs.referrer = ? ORDER BY reference.path",
-            )
-            .ok()?;
-        references.bind((1, id)).ok()?;
+        self.references_by_id(id)
+    }
+
+    fn references_by_id(&self, id: i64) -> Result<Option<Vec<String>>, sqlite::Error> {
+        let mut references = self.connection.prepare(
+            "SELECT reference.path FROM Refs \
+             JOIN ValidPaths AS reference ON reference.id = Refs.reference \
+             WHERE Refs.referrer = ? ORDER BY reference.path",
+        )?;
+        references.bind((1, id))?;
         let mut paths = Vec::new();
         loop {
-            match references.next().ok()? {
-                State::Row => paths.push(references.read::<String, _>("path").ok()?),
-                State::Done => return Some(paths),
+            match references.next()? {
+                State::Row => paths.push(references.read::<String, _>("path")?),
+                State::Done => return Ok(Some(paths)),
             }
         }
     }
+}
+
+struct WatcherActiveGuard<'a>(&'a AtomicBool);
+
+impl Drop for WatcherActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_store_watcher(
+    index: Arc<ShareIndex>,
+    stopping: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)
+        .map_err(|error| format!("cannot initialize inotify store watcher: {error}"))?;
+    let store_wd = inotify::add_watch(
+        &fd,
+        &index.settings.store_root,
+        WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::DELETE | WatchFlags::MOVED_FROM,
+    )
+    .map_err(|error| {
+        format!(
+            "cannot watch Nix store {}: {error}",
+            index.settings.store_root.display()
+        )
+    })?;
+    let db_wd = index.settings.state_dir.as_ref().and_then(|state_dir| {
+        let db_dir = state_dir.join("db");
+        inotify::add_watch(
+            &fd,
+            &db_dir,
+            WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO | WatchFlags::CREATE,
+        )
+        .ok()
+    });
+    index.watcher_active.store(true, Ordering::Release);
+    let watcher_index = Arc::clone(&index);
+    thread::Builder::new()
+        .name("narjar-store-watch".to_owned())
+        .spawn(move || {
+            let _active = WatcherActiveGuard(&watcher_index.watcher_active);
+            let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: 250_000_000,
+            };
+            while !stopping.load(Ordering::Acquire) {
+                let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+                match poll(&mut fds, Some(&timeout)) {
+                    Ok(0) => continue,
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => {
+                        eprintln!("narjar: store watcher poll failed: {error}");
+                        break;
+                    }
+                }
+                let mut reader = inotify::Reader::new(&fd, &mut buf);
+                let mut needs_reconcile = false;
+                let mut db_changed = false;
+                loop {
+                    match reader.next() {
+                        Ok(event) => {
+                            let flags = event.events();
+                            if flags.contains(ReadFlags::Q_OVERFLOW) {
+                                needs_reconcile = true;
+                                continue;
+                            }
+                            if event.wd() == store_wd {
+                                let Some(name) = event.file_name() else {
+                                    continue;
+                                };
+                                if flags.contains(ReadFlags::CREATE)
+                                    || flags.contains(ReadFlags::MOVED_TO)
+                                {
+                                    watcher_index.note_store_path_added(OsString::from_vec(
+                                        name.to_bytes().to_vec(),
+                                    ));
+                                } else if flags.contains(ReadFlags::DELETE)
+                                    || flags.contains(ReadFlags::MOVED_FROM)
+                                {
+                                    watcher_index.note_store_path_removed(OsStr::from_bytes(
+                                        name.to_bytes(),
+                                    ));
+                                }
+                            } else if db_wd.is_some_and(|wd| event.wd() == wd) {
+                                db_changed = true;
+                            }
+                        }
+                        Err(rustix::io::Errno::AGAIN) => break,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        Err(error) => {
+                            eprintln!("narjar: store watcher read failed: {error}");
+                            return;
+                        }
+                    }
+                }
+                if needs_reconcile {
+                    if let Err(error) = watcher_index.reconcile_basenames() {
+                        eprintln!("narjar: store watcher reconcile failed: {error}");
+                    }
+                } else if db_changed {
+                    watcher_index.clear_recent_misses();
+                }
+            }
+        })
+        .map_err(|error| {
+            index.watcher_active.store(false, Ordering::Release);
+            format!("cannot spawn store watcher thread: {error}")
+        })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn spawn_store_watcher(
+    index: Arc<ShareIndex>,
+    stopping: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    use rustix::event::kqueue::{self, Event, EventFilter, EventFlags, VnodeEvents};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd;
+
+    let store_dir = fs::File::open(&index.settings.store_root).map_err(|error| {
+        format!(
+            "cannot open Nix store {} for watching: {error}",
+            index.settings.store_root.display()
+        )
+    })?;
+    let db_dir = index
+        .settings
+        .state_dir
+        .as_ref()
+        .and_then(|state_dir| fs::File::open(state_dir.join("db")).ok());
+    let kq = kqueue::kqueue()
+        .map_err(|error| format!("cannot initialize kqueue store watcher: {error}"))?;
+    let mut changes = vec![Event::new(
+        EventFilter::Vnode {
+            vnode: store_dir.as_raw_fd(),
+            flags: VnodeEvents::WRITE | VnodeEvents::RENAME | VnodeEvents::DELETE,
+        },
+        EventFlags::ADD | EventFlags::CLEAR,
+        std::ptr::null_mut(),
+    )];
+    if let Some(dir) = &db_dir {
+        changes.push(Event::new(
+            EventFilter::Vnode {
+                vnode: dir.as_raw_fd(),
+                flags: VnodeEvents::WRITE | VnodeEvents::RENAME | VnodeEvents::EXTEND,
+            },
+            EventFlags::ADD | EventFlags::CLEAR,
+            std::ptr::null_mut(),
+        ));
+    }
+    // SAFETY: `store_dir` and `db_dir` are moved into the watcher thread and
+    // stay open until after `kq` is dropped.
+    let mut empty: [MaybeUninit<Event>; 0] = [];
+    unsafe { kqueue::kevent(&kq, &changes, &mut empty, Some(Duration::ZERO)) }
+        .map_err(|error| format!("cannot register kqueue store watcher: {error}"))?;
+
+    index.watcher_active.store(true, Ordering::Release);
+    let watcher_index = Arc::clone(&index);
+    thread::Builder::new()
+        .name("narjar-store-watch".to_owned())
+        .spawn(move || {
+            let _active = WatcherActiveGuard(&watcher_index.watcher_active);
+            // Keep watched directory fds alive until `kq` is dropped first.
+            let _watched_dirs = (store_dir, db_dir);
+            let kq = kq;
+            let mut events = [MaybeUninit::<Event>::uninit(); 8];
+            let timeout = Duration::from_millis(250);
+            while !stopping.load(Ordering::Acquire) {
+                // SAFETY: `_watched_dirs` outlives `kq` in this scope.
+                let ready = unsafe { kqueue::kevent(&kq, &[], &mut events, Some(timeout)) };
+                match ready {
+                    Ok(([], _)) => continue,
+                    Ok(_) => {
+                        if let Err(error) = watcher_index.reconcile_basenames() {
+                            eprintln!("narjar: store watcher reconcile failed: {error}");
+                        }
+                        watcher_index.clear_recent_misses();
+                    }
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => {
+                        eprintln!("narjar: store watcher wait failed: {error}");
+                        break;
+                    }
+                }
+            }
+            drop(kq);
+        })
+        .map_err(|error| {
+            index.watcher_active.store(false, Ordering::Release);
+            format!("cannot spawn store watcher thread: {error}")
+        })
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+)))]
+fn spawn_store_watcher(
+    _index: Arc<ShareIndex>,
+    _stopping: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, String> {
+    Err("store watcher is not supported on this platform".to_owned())
 }
 
 struct HttpUpstream<'a> {
@@ -1422,6 +2027,7 @@ mod tests {
             state_dir: Some(state.path()),
             publish_all: true,
             known_basenames: None,
+            reference_db: None,
         };
         refresh(&index, &source, &MapUpstream(BTreeMap::new()));
         let text =
@@ -1448,6 +2054,7 @@ mod tests {
                 state_dir: None,
                 publish_all: false,
                 known_basenames: Some(&index.known_basenames),
+                reference_db: None,
             },
             reads: &reads,
         };
@@ -1612,6 +2219,7 @@ mod tests {
             state_dir: None,
             publish_all: false,
             known_basenames: None,
+            reference_db: None,
         };
         let paths = source
             .list_limited(&AtomicBool::new(false), 2)
@@ -1705,6 +2313,7 @@ mod tests {
             state_dir: None,
             publish_all: false,
             known_basenames: None,
+            reference_db: None,
         };
         let mut upstream = BTreeMap::new();
         upstream.insert(HASH.to_owned(), narinfo.clone());
@@ -1755,6 +2364,7 @@ mod tests {
                 state_dir: None,
                 publish_all: false,
                 known_basenames: None,
+                reference_db: None,
             },
             &MapUpstream(BTreeMap::new()),
         );
@@ -2037,6 +2647,7 @@ mod tests {
             state_dir: None,
             publish_all: false,
             known_basenames: Some(&index.known_basenames),
+            reference_db: None,
         };
         let mut entries = BTreeMap::new();
         entries.insert(HASH.to_owned(), narinfo.clone());
@@ -2103,5 +2714,177 @@ mod tests {
                 .resolve_narinfo(&StoreHash::parse(OTHER).unwrap())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn absent_store_path_miss_is_cached_and_cleared_when_path_arrives() {
+        let root = tempfile::tempdir().unwrap();
+        let mut configured = settings(false, None);
+        configured.store_root = root.path().to_path_buf();
+        let index = ShareIndex::new(configured);
+        let hash = StoreHash::parse(HASH).unwrap();
+
+        assert!(index.resolve_narinfo(&hash).is_none());
+        assert!(index.is_recent_miss(&hash));
+        assert!(index.known_basenames.read().unwrap().populated);
+
+        let basename = OsString::from(format!("{HASH}-arrived"));
+        std::fs::write(root.path().join(&basename), b"new").unwrap();
+        index.note_store_path_added(basename.clone());
+
+        assert!(!index.is_recent_miss(&hash));
+        assert_eq!(
+            index.known_basenames.read().unwrap().entries.get(&hash),
+            Some(&basename)
+        );
+
+        std::fs::remove_file(root.path().join(&basename)).unwrap();
+        index.insert_offered_for_test(hash, b"StorePath: /nix/store/x\n".to_vec());
+        index.note_store_path_removed(&basename);
+        assert!(
+            !index
+                .known_basenames
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&hash)
+        );
+        assert!(index.narinfo(&hash).is_none());
+    }
+
+    #[test]
+    fn valid_paths_sqlite_resolves_signed_and_publish_all_without_upstream_or_reopening() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let db_dir = state.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+
+        let signed_basename = format!("{HASH}-signed");
+        let unsigned_basename = format!("{OTHER}-local");
+        std::fs::write(root.path().join(&signed_basename), b"signed-body").unwrap();
+        std::fs::write(root.path().join(&unsigned_basename), b"local-body").unwrap();
+        let (signed_digest, signed_size) =
+            hash_store_nar(&root.path().join(&signed_basename)).unwrap();
+        let (unsigned_digest, unsigned_size) =
+            hash_store_nar(&root.path().join(&unsigned_basename)).unwrap();
+
+        let signed_hex = format!("sha256:{}", data_encoding::HEXLOWER.encode(&signed_digest));
+        let unsigned_hex = format!(
+            "sha256:{}",
+            data_encoding::HEXLOWER.encode(&unsigned_digest)
+        );
+        let database = Connection::open(db_dir.join("db.sqlite")).unwrap();
+        database
+            .execute(
+                "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE, hash TEXT, narSize INTEGER, deriver TEXT, sigs TEXT, ca TEXT)",
+            )
+            .unwrap();
+        database
+            .execute("CREATE TABLE Refs (referrer INTEGER, reference INTEGER)")
+            .unwrap();
+        database
+            .execute(format!(
+                "INSERT INTO ValidPaths (id, path, hash, narSize, deriver, sigs, ca) VALUES \
+                 (1, '/nix/store/{signed_basename}', '{signed_hex}', {signed_size}, NULL, 'cache.nixos.org-1:AAAA', NULL), \
+                 (2, '/nix/store/{unsigned_basename}', '{unsigned_hex}', {unsigned_size}, NULL, NULL, NULL)"
+            ))
+            .unwrap();
+        database
+            .execute("INSERT INTO Refs (referrer, reference) VALUES (2, 1)")
+            .unwrap();
+
+        let mut configured = settings(true, Some(signing_key()));
+        configured.store_root = root.path().to_path_buf();
+        configured.state_dir = Some(state.path().to_path_buf());
+        // Unreachable upstream ensures resolution came strictly from ValidPaths without HTTP.
+        configured.upstream = "http://127.0.0.1:1".parse().unwrap();
+        let index = ShareIndex::new(configured);
+        index.populate_basenames();
+        assert!(index.known_basenames.read().unwrap().populated);
+        assert!(index.reference_db.lock().unwrap().is_some());
+
+        let signed_hash = StoreHash::parse(HASH).unwrap();
+        let signed_doc = index.resolve_narinfo(&signed_hash).expect("signed from db");
+        let signed_text = String::from_utf8(signed_doc).unwrap();
+        assert!(signed_text.contains("Sig: cache.nixos.org-1:AAAA\n"));
+        assert!(signed_text.contains(&format!("NarSize: {signed_size}\n")));
+
+        let unsigned_hash = StoreHash::parse(OTHER).unwrap();
+        let unsigned_doc = index
+            .resolve_narinfo(&unsigned_hash)
+            .expect("unsigned signed by publish_all key");
+        let unsigned_text = String::from_utf8(unsigned_doc).unwrap();
+        assert!(unsigned_text.contains("Sig: test:"));
+        assert!(unsigned_text.contains(&format!("References: {signed_basename}\n")));
+    }
+
+    #[test]
+    fn store_watcher_tracks_added_and_removed_paths_and_clears_negative_misses() {
+        let root = tempfile::tempdir().unwrap();
+        let mut configured = settings(false, None);
+        configured.store_root = root.path().to_path_buf();
+        let index = Arc::new(ShareIndex::new(configured));
+        index.populate_basenames();
+
+        let hash = StoreHash::parse(HASH).unwrap();
+        assert!(index.resolve_narinfo(&hash).is_none());
+        assert!(index.is_recent_miss(&hash));
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let watcher = ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping))
+            .expect("store watcher starts on Unix");
+
+        let basename = format!("{HASH}-watched");
+        let file_path = root.path().join(&basename);
+        std::fs::write(&file_path, b"watched-data").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let known = index.known_basenames.read().unwrap();
+            if known.entries.contains_key(&hash) && !index.is_recent_miss(&hash) {
+                break;
+            }
+            drop(known);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            index
+                .known_basenames
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&hash)
+        );
+        assert!(!index.is_recent_miss(&hash));
+
+        index.insert_offered_for_test(hash, b"StorePath: /nix/store/x\n".to_vec());
+        std::fs::remove_file(&file_path).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !index
+                .known_basenames
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&hash)
+                && index.narinfo(&hash).is_none()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !index
+                .known_basenames
+                .read()
+                .unwrap()
+                .entries
+                .contains_key(&hash)
+        );
+        assert!(index.narinfo(&hash).is_none());
+
+        stopping.store(true, Ordering::Release);
+        watcher.join().unwrap();
     }
 }
