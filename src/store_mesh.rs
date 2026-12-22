@@ -68,13 +68,13 @@ const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_NAR_ROUTES: usize = 4096;
 /// How long an opaque peer NAR route stays usable after it is registered.
 ///
-/// Nix fetches a narinfo and then its NAR as two separate requests, and a
-/// build can keep a path referenced well after the narinfo response. Keeping
-/// routes alive for an hour (rather than the shorter GC grace window) avoids
-/// spurious "file does not exist in binary cache" warnings for paths that are
-/// still available from their provider; the route is still invalidated as soon
-/// as its backing provider fails.
-const NAR_ROUTE_TTL: Duration = Duration::from_secs(3600);
+/// Nix caches a successful narinfo for `narinfo-cache-positive-ttl` (default
+/// 300s) and may issue the matching NAR request much later, while the local
+/// GC lease keeps the underlying NAR for `leaseSeconds` (default 60 days).
+/// The route lifetime must cover both, otherwise a still-available path turns
+/// into a spurious "file does not exist in binary cache" 404. It is still
+/// invalidated as soon as its backing provider fails.
+const NAR_ROUTE_TTL: Duration = Duration::from_secs(60 * 86400 + 3600);
 #[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const MAX_MDNS_CACHES: usize = 64;
