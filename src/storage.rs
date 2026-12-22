@@ -16,7 +16,7 @@ pub(crate) mod chunk_store;
 pub(crate) mod chunked;
 #[path = "storage/collection.rs"]
 mod collection;
-pub(crate) use collection::ONLINE_GC_GRACE;
+// ONLINE_GC_GRACE remains available from collection directly; no crate-root alias needed.
 #[path = "storage/compression.rs"]
 mod compression;
 #[path = "storage/directory.rs"]

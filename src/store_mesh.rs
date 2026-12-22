@@ -66,7 +66,15 @@ const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_NAR_ROUTES: usize = 4096;
-const NAR_ROUTE_TTL: Duration = crate::cache::storage::ONLINE_GC_GRACE;
+/// How long an opaque peer NAR route stays usable after it is registered.
+///
+/// Nix fetches a narinfo and then its NAR as two separate requests, and a
+/// build can keep a path referenced well after the narinfo response. Keeping
+/// routes alive for an hour (rather than the shorter GC grace window) avoids
+/// spurious "file does not exist in binary cache" warnings for paths that are
+/// still available from their provider; the route is still invalidated as soon
+/// as its backing provider fails.
+const NAR_ROUTE_TTL: Duration = Duration::from_secs(3600);
 #[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const MAX_MDNS_CACHES: usize = 64;
@@ -2894,6 +2902,9 @@ async fn substituter_nar_conn(
             }
             let route = locked(&state.routes).get(path, Instant::now());
             let Some(route) = route else {
+                eprintln!(
+                    "narjar: peer substituter could not resolve NAR route {path} (store hash {})", store_hash.as_str()
+                );
                 write_fixed_with_body_conn(
                     stream,
                     404,
