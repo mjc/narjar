@@ -8,10 +8,84 @@ use crate::cache::{
     storage::{NarUploadPolicy, StorageError},
 };
 use std::{
+    collections::HashMap,
     io::{self, Read},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
+
+#[derive(Default)]
+pub(super) struct FillGate {
+    entries: Mutex<HashMap<StoreHash, FillSlot>>,
+}
+
+struct FillSlot {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    users: usize,
+}
+
+pub(super) struct FillPermit<'a> {
+    gate: &'a FillGate,
+    hash: StoreHash,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for FillPermit<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.gate.release(&self.hash);
+    }
+}
+
+struct WaitRegistration<'a> {
+    gate: &'a FillGate,
+    hash: StoreHash,
+    armed: bool,
+}
+
+impl Drop for WaitRegistration<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.gate.release(&self.hash);
+        }
+    }
+}
+
+impl FillGate {
+    pub(super) async fn lock(&self, hash: StoreHash) -> FillPermit<'_> {
+        let lock = {
+            let mut entries = locked(&self.entries);
+            let slot = entries.entry(hash).or_insert_with(|| FillSlot {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                users: 0,
+            });
+            slot.users += 1;
+            Arc::clone(&slot.lock)
+        };
+        let mut registration = WaitRegistration {
+            gate: self,
+            hash,
+            armed: true,
+        };
+        let guard = lock.lock_owned().await;
+        registration.armed = false;
+        FillPermit {
+            gate: self,
+            hash,
+            guard: Some(guard),
+        }
+    }
+
+    fn release(&self, hash: &StoreHash) {
+        let mut entries = locked(&self.entries);
+        if let Some(slot) = entries.get_mut(hash) {
+            slot.users -= 1;
+            if slot.users == 0 {
+                entries.remove(hash);
+            }
+        }
+    }
+}
 
 pub(crate) struct LocalCache {
     pub(crate) storage: Arc<Storage>,
@@ -186,5 +260,49 @@ impl Read for MeshReader {
             .release_capacity(n)
             .map_err(io::Error::other)?;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn fill_gate_serializes_same_hash_and_cleans_up_cancelled_waiters() {
+        let gate = Arc::new(FillGate::default());
+        let hash = StoreHash::parse("00000000000000000000000000000000").unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+
+        let holder = gate.lock(hash).await;
+        active.store(1, Ordering::SeqCst);
+        max_active.store(1, Ordering::SeqCst);
+
+        let gate_cancel = Arc::clone(&gate);
+        let cancelled = tokio::spawn(async move {
+            let _permit = gate_cancel.lock(hash).await;
+        });
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        let gate_wait = Arc::clone(&gate);
+        let active_wait = Arc::clone(&active);
+        let max_wait = Arc::clone(&max_active);
+        let waiter = tokio::spawn(async move {
+            let _permit = gate_wait.lock(hash).await;
+            let now = active_wait.fetch_add(1, Ordering::SeqCst) + 1;
+            max_wait.fetch_max(now, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            active_wait.fetch_sub(1, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        active.fetch_sub(1, Ordering::SeqCst);
+        drop(holder);
+        waiter.await.unwrap();
+
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        assert!(locked(&gate.entries).is_empty());
     }
 }

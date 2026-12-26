@@ -207,6 +207,30 @@ in
       };
     };
   });
+  assert valid (evaluate {
+    services.narjar = {
+      enable = true;
+      storeMesh = {
+        hosts.mika = "192.168.1.126:9722";
+        allow.tina = "192.168.1.5";
+        listen = "0.0.0.0:9722";
+      };
+    };
+  });
+  let
+    allowOnly = evaluate {
+      services.narjar = {
+        enable = true;
+        storeMesh = {
+          allow.tina = "192.168.1.5";
+          listen = "0.0.0.0:9722";
+        };
+      };
+    };
+  in
+  assert valid allowOnly;
+  assert lib.hasInfix "--store-mesh-allow" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
+  assert lib.hasInfix "tina=192.168.1.5" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
   assert builtins.all (cfg: !valid cfg) [
     (evaluate {services.narjar.p2p.enable = true;})
     (evaluate {services.narjar.p2p.publishAll = true;})
@@ -226,6 +250,24 @@ in
         p2p = {
           enable = true;
           upstream = "https://";
+        };
+      };
+    })
+    (evaluate {
+      services.narjar = {
+        enable = true;
+        storeMesh = {
+          hosts.tali = "192.168.1.9:9722";
+          allow.tali = "192.168.1.9";
+        };
+      };
+    })
+    (evaluate {
+      services.narjar = {
+        enable = true;
+        storeMesh = {
+          allow.tina = "";
+          listen = "0.0.0.0:9722";
         };
       };
     })

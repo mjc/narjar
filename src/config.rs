@@ -416,6 +416,9 @@ pub(crate) struct ServeArgs {
     /// Fetch store paths from this nix-store-mesh host. NAME is the other machine's hostname.
     #[arg(long = "store-mesh-host", value_name = "NAME=TARGET")]
     store_mesh_host: Vec<String>,
+    /// Allow this nix-store-mesh peer to connect without querying it for substitutions.
+    #[arg(long = "store-mesh-allow", value_name = "NAME=TARGET")]
+    store_mesh_allow: Vec<String>,
     /// Publish shareable paths to nix-store-mesh peers on this address.
     #[arg(
         long = "store-mesh-listen",
@@ -542,6 +545,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
         }
         #[cfg(not(unix))]
         if !args.store_mesh_host.is_empty()
+            || !args.store_mesh_allow.is_empty()
             || args.store_mesh_listen.is_some()
             || args.peer_substituter_mdns
             || args.peer_substituter_read_through
@@ -598,14 +602,17 @@ impl TryFrom<ServeArgs> for ServeConfig {
 fn store_mesh_settings(
     args: &ServeArgs,
 ) -> Result<Option<crate::store_mesh::MeshSettings>, String> {
-    crate::store_mesh::settings_from_cli_with_resource_limits(
+    crate::store_mesh::settings_from_cli_with_allow_and_resource_limits(
         &args.store_mesh_host,
+        &args.store_mesh_allow,
         args.store_mesh_listen.as_deref(),
         args.peer_substituter_mdns,
         std::time::Duration::from_secs(args.io_timeout_seconds.get()),
-        args.max_nar_bytes.get(),
-        args.max_encoded_nar_bytes.get(),
-        args.max_decoder_memory_bytes.get(),
+        crate::store_mesh::MeshResourceLimits {
+            max_nar_bytes: args.max_nar_bytes.get(),
+            max_encoded_nar_bytes: args.max_encoded_nar_bytes.get(),
+            max_decoder_memory_bytes: args.max_decoder_memory_bytes.get(),
+        },
     )
 }
 

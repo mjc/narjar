@@ -210,3 +210,25 @@ fn peer_read_through_requires_an_explicit_dedicated_cache_and_peer_source() {
     .unwrap_err();
     assert!(error.contains("separate flat-cache"));
 }
+
+#[test]
+fn store_mesh_allow_enables_inbound_without_read_through_target() {
+    let config = parse_serve_config(&[
+        "--store-mesh-allow",
+        "tina=192.168.1.5",
+        "--store-mesh-listen",
+        "0.0.0.0:9722",
+    ])
+    .expect("allow-only mesh config should parse");
+    let mesh = config.store_mesh.expect("mesh enabled");
+    assert_eq!(mesh.hosts.len(), 1);
+    assert!(!mesh.hosts[0].fetch_enabled());
+    assert!(
+        parse_serve_config(&[
+            "--store-mesh-allow",
+            "tina=192.168.1.5",
+            "--peer-substituter-read-through",
+        ])
+        .is_err()
+    );
+}

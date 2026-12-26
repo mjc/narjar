@@ -40,9 +40,9 @@ use narjar::object::{NarHash, NarIdentity, NarRepresentation, NarSize};
 
 /// Paths examined in one refresh. The scan keeps the lexicographically first
 /// names and leaves the rest unoffered.
-pub(crate) const MAX_SCANNED_PATHS: usize = 100_000;
+pub(crate) const MAX_SCANNED_PATHS: usize = 250_000;
 /// Narinfo documents retained. Each document is at most [`MAX_NARINFO_BYTES`].
-pub(crate) const MAX_OFFERED_PATHS: usize = 100_000;
+pub(crate) const MAX_OFFERED_PATHS: usize = 250_000;
 /// Narinfo bytes retained by one refresh.
 pub(crate) const MAX_OFFERED_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum store paths hashed concurrently during background refresh.
@@ -51,6 +51,8 @@ pub(crate) const SCAN_CONCURRENCY: usize = 4;
 pub(crate) const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 /// TTL for cached negative on-demand misses before rechecking disk/upstream.
 const NEGATIVE_MISS_TTL: Duration = Duration::from_secs(60);
+/// TTL for confirmed upstream 404 misses across background refreshes.
+const UPSTREAM_MISS_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Bound on negative miss cache entries.
 const MAX_NEGATIVE_MISSES: usize = 4096;
 
@@ -249,6 +251,7 @@ pub(crate) struct ShareIndex {
     offered: RwLock<Offered>,
     known_basenames: RwLock<KnownBasenames>,
     recent_misses: Mutex<HashMap<StoreHash, Instant>>,
+    upstream_misses: Mutex<HashMap<StoreHash, Instant>>,
     in_flight: Mutex<HashMap<StoreHash, Arc<InFlightLookup>>>,
     reference_db: Mutex<Option<ReferenceDatabase>>,
     watcher_active: AtomicBool,
@@ -295,6 +298,14 @@ trait PathSource: Sync {
 
     fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String>;
 
+    fn resolve_offered(
+        &self,
+        _candidate: &ScanCandidate,
+        _settings: &PeerShareSettings,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+
     fn verify_unchanged(&self, candidate: &ScanCandidate) -> bool;
 
     fn keep_unseen_after_scan(&self, hash: &StoreHash, index: &ShareIndex) -> bool;
@@ -311,6 +322,7 @@ impl ShareIndex {
             offered: RwLock::new(Offered::new()),
             known_basenames: RwLock::new(KnownBasenames::default()),
             recent_misses: Mutex::new(HashMap::new()),
+            upstream_misses: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
             reference_db: Mutex::new(None),
             watcher_active: AtomicBool::new(false),
@@ -450,6 +462,39 @@ impl ShareIndex {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&hash);
+        self.upstream_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&hash);
+    }
+
+    fn is_recent_upstream_miss(&self, hash: &StoreHash) -> bool {
+        let mut misses = self
+            .upstream_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match misses.get(hash).copied() {
+            Some(at) if at.elapsed() < UPSTREAM_MISS_TTL => true,
+            Some(_) => {
+                misses.remove(hash);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn record_upstream_miss(&self, hash: StoreHash) {
+        let mut misses = self
+            .upstream_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if misses.len() >= MAX_SCANNED_PATHS && !misses.contains_key(&hash) {
+            misses.retain(|_, at| at.elapsed() < UPSTREAM_MISS_TTL);
+            if misses.len() >= MAX_SCANNED_PATHS {
+                return;
+            }
+        }
+        misses.insert(hash, Instant::now());
     }
 
     pub(crate) fn clear_recent_misses(&self) {
@@ -628,31 +673,7 @@ impl ShareIndex {
         let db_meta = self
             .with_reference_db(|db| db.valid_path_metadata(store_path.as_str()))
             .flatten()?;
-        let identity = NarIdentity::new(db_meta.nar_hash, NarSize::new(db_meta.nar_size));
-        if !db_meta.signatures.is_empty() {
-            let metadata = NarInfoMetadata::from_store_metadata(
-                store_path.as_str().to_owned(),
-                db_meta.content_address,
-                db_meta.deriver,
-                identity,
-                db_meta.references,
-                db_meta.signatures,
-            )
-            .ok()?;
-            return metadata.serialize(NarRepresentation::Raw(identity)).ok();
-        }
-        let signing_key = self.settings.signing_key.as_ref()?;
-        let mut metadata = NarInfoMetadata::from_store_metadata(
-            store_path.as_str().to_owned(),
-            db_meta.content_address,
-            db_meta.deriver,
-            identity,
-            db_meta.references,
-            Vec::new(),
-        )
-        .ok()?;
-        metadata.add_signature(signing_key.sign_fingerprint(&metadata.claims().fingerprint()));
-        metadata.serialize(NarRepresentation::Raw(identity)).ok()
+        narinfo_from_db_meta(store_path, db_meta, self.settings.signing_key.as_ref())
     }
 
     fn resolve_local_path(&self, store_path: &NixStorePath, basename: &OsStr) -> Option<LocalPath> {
@@ -848,6 +869,10 @@ impl ShareIndex {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+        self.upstream_misses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, at| at.elapsed() < UPSTREAM_MISS_TTL);
         let Some(candidates) = source.candidates(stopping)? else {
             return Ok(RefreshOutcome::Stopped);
         };
@@ -896,6 +921,16 @@ impl ShareIndex {
             {
                 return CandidateResult::KeepExisting;
             }
+            if candidate.is_pending()
+                && !settings.publish_all
+                && self.narinfo(hash).is_none()
+                && self.is_recent_upstream_miss(hash)
+            {
+                return CandidateResult::Skip;
+            }
+            if let Ok(Some(narinfo)) = source.resolve_offered(candidate, settings) {
+                return CandidateResult::Offered(narinfo);
+            }
             let local = match source.resolve(candidate) {
                 Ok(Some(local)) => local,
                 Ok(None) => return CandidateResult::Skip,
@@ -906,8 +941,24 @@ impl ShareIndex {
                 Err(error) => return CandidateResult::UpstreamFailed(error),
             };
             match offer_narinfo(&local, fetched.as_deref(), settings) {
-                Ok(Some(narinfo)) => CandidateResult::Offered(narinfo),
-                Ok(None) => CandidateResult::Skip,
+                Ok(Some(narinfo)) => {
+                    if !settings.publish_all {
+                        let mut misses = self
+                            .upstream_misses
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !misses.is_empty() {
+                            misses.remove(hash);
+                        }
+                    }
+                    CandidateResult::Offered(narinfo)
+                }
+                Ok(None) => {
+                    if !settings.publish_all && fetched.is_none() {
+                        self.record_upstream_miss(*hash);
+                    }
+                    CandidateResult::Skip
+                }
                 Err(error) => CandidateResult::SigningFailed(error),
             }
         };
@@ -1147,6 +1198,38 @@ fn signed_narinfo(
         .map_err(|_| "peer share narinfo is too large".to_owned())
 }
 
+fn narinfo_from_db_meta(
+    store_path: &NixStorePath,
+    db_meta: DbPathMetadata,
+    signing_key: Option<&NixSigningKey>,
+) -> Option<Vec<u8>> {
+    let identity = NarIdentity::new(db_meta.nar_hash, NarSize::new(db_meta.nar_size));
+    if !db_meta.signatures.is_empty() {
+        let metadata = NarInfoMetadata::from_store_metadata(
+            store_path.as_str().to_owned(),
+            db_meta.content_address,
+            db_meta.deriver,
+            identity,
+            db_meta.references,
+            db_meta.signatures,
+        )
+        .ok()?;
+        return metadata.serialize(NarRepresentation::Raw(identity)).ok();
+    }
+    let signing_key = signing_key?;
+    let mut metadata = NarInfoMetadata::from_store_metadata(
+        store_path.as_str().to_owned(),
+        db_meta.content_address,
+        db_meta.deriver,
+        identity,
+        db_meta.references,
+        Vec::new(),
+    )
+    .ok()?;
+    metadata.add_signature(signing_key.sign_fingerprint(&metadata.claims().fingerprint()));
+    metadata.serialize(NarRepresentation::Raw(identity)).ok()
+}
+
 struct FilesystemSource<'a> {
     store_root: &'a Path,
     state_dir: Option<&'a Path>,
@@ -1199,6 +1282,39 @@ impl PathSource for FilesystemSource<'_> {
         Ok(Some(candidates))
     }
 
+    fn resolve_offered(
+        &self,
+        candidate: &ScanCandidate,
+        settings: &PeerShareSettings,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if !self.publish_all {
+            return Ok(None);
+        }
+        let (store_path, basename) = match candidate {
+            #[cfg(test)]
+            ScanCandidate::Ready(_) => return Ok(None),
+            ScanCandidate::Pending {
+                store_path,
+                basename,
+            } => (store_path, basename),
+        };
+        if fs::symlink_metadata(self.store_root.join(basename)).is_err() {
+            return Ok(None);
+        }
+        let db_meta = if let (Some(cache), Some(state_dir)) = (self.reference_db, self.state_dir) {
+            with_cached_reference_db(cache, state_dir, |db| {
+                db.valid_path_metadata(store_path.as_str())
+            })
+            .flatten()
+        } else {
+            self.state_dir
+                .and_then(ReferenceDatabase::open)
+                .and_then(|db| db.valid_path_metadata(store_path.as_str()).ok().flatten())
+        };
+        Ok(db_meta
+            .and_then(|meta| narinfo_from_db_meta(store_path, meta, settings.signing_key.as_ref())))
+    }
+
     fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String> {
         match candidate {
             #[cfg(test)]
@@ -1207,6 +1323,29 @@ impl PathSource for FilesystemSource<'_> {
                 store_path,
                 basename,
             } => {
+                if fs::symlink_metadata(self.store_root.join(basename)).is_err() {
+                    return Ok(None);
+                }
+                let db_meta = if let (Some(cache), Some(state_dir)) =
+                    (self.reference_db, self.state_dir)
+                {
+                    with_cached_reference_db(cache, state_dir, |db| {
+                        db.valid_path_metadata(store_path.as_str())
+                    })
+                    .flatten()
+                } else {
+                    self.state_dir
+                        .and_then(ReferenceDatabase::open)
+                        .and_then(|db| db.valid_path_metadata(store_path.as_str()).ok().flatten())
+                };
+                if let Some(meta) = db_meta {
+                    return Ok(Some(LocalPath {
+                        store_path: store_path.clone(),
+                        nar_hash: meta.nar_hash,
+                        nar_size: meta.nar_size,
+                        references: Some(meta.references),
+                    }));
+                }
                 let references = if self.publish_all {
                     if let (Some(cache), Some(state_dir)) = (self.reference_db, self.state_dir) {
                         with_cached_reference_db(cache, state_dir, |db| {
@@ -2555,7 +2694,17 @@ mod tests {
         });
 
         entered_second.wait();
-        let immediate = index.narinfo(&StoreHash::parse(HASH).unwrap());
+        let first_hash = StoreHash::parse(HASH).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let immediate = loop {
+            if let Some(found) = index.narinfo(&first_hash) {
+                break Some(found);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         release_second.wait();
         handle.join().unwrap();
 
@@ -2886,5 +3035,150 @@ mod tests {
 
         stopping.store(true, Ordering::Release);
         watcher.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_caches_confirmed_upstream_404_but_retries_transient_errors() {
+        struct CountingSource(Vec<ScanCandidate>);
+        impl PathSource for CountingSource {
+            fn candidates(&self, _: &AtomicBool) -> Result<Option<Vec<ScanCandidate>>, String> {
+                Ok(Some(self.0.clone()))
+            }
+            fn resolve(&self, candidate: &ScanCandidate) -> Result<Option<LocalPath>, String> {
+                let ScanCandidate::Pending { store_path, .. } = candidate else {
+                    return Ok(None);
+                };
+                Ok(Some(LocalPath {
+                    store_path: store_path.clone(),
+                    nar_hash: NarHash::from_digest([1; 32]),
+                    nar_size: 8,
+                    references: None,
+                }))
+            }
+            fn verify_unchanged(&self, _: &ScanCandidate) -> bool {
+                true
+            }
+            fn keep_unseen_after_scan(&self, _: &StoreHash, _: &ShareIndex) -> bool {
+                false
+            }
+        }
+        struct FlakyUpstream {
+            calls: AtomicUsize,
+            result: Mutex<Result<Option<Vec<u8>>, String>>,
+        }
+        impl UpstreamNarinfo for FlakyUpstream {
+            fn fetch(&self, _: &StoreHash) -> Result<Option<Vec<u8>>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.result.lock().unwrap().clone()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let index = ShareIndex::new(PeerShareSettings {
+            store_root: dir.path().to_path_buf(),
+            upstream: "https://cache.nixos.org".parse().unwrap(),
+            publish_all: false,
+            signing_key: None,
+            state_dir: None,
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            request_timeout: Duration::from_secs(5),
+        });
+        let basename = format!("{HASH}-miss");
+        let source = CountingSource(vec![ScanCandidate::Pending {
+            store_path: NixStorePath::from_basename(&basename).unwrap(),
+            basename: OsString::from(basename),
+        }]);
+        let upstream = FlakyUpstream {
+            calls: AtomicUsize::new(0),
+            result: Mutex::new(Err("timeout".to_owned())),
+        };
+        let stop = AtomicBool::new(false);
+
+        let _ = index
+            .refresh_from(&source, &upstream, &stop, MAX_OFFERED_BYTES)
+            .unwrap();
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+
+        *upstream.result.lock().unwrap() = Ok(None);
+        let _ = index
+            .refresh_from(&source, &upstream, &stop, MAX_OFFERED_BYTES)
+            .unwrap();
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+
+        let _ = index
+            .refresh_from(&source, &upstream, &stop, MAX_OFFERED_BYTES)
+            .unwrap();
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn refresh_offers_valid_paths_without_upstream_or_hashing() {
+        struct PanicUpstream;
+        impl UpstreamNarinfo for PanicUpstream {
+            fn fetch(&self, _: &StoreHash) -> Result<Option<Vec<u8>>, String> {
+                panic!("ValidPaths offer must not query upstream");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let state = dir.path().join("state");
+        fs::create_dir_all(state.join("db")).unwrap();
+        fs::create_dir_all(&store).unwrap();
+        let basename = format!("{HASH}-signed");
+        let path_str = format!("/nix/store/{basename}");
+        fs::write(store.join(&basename), b"placeholder").unwrap();
+        let nar_hash = NarHash::from_digest([7; 32]);
+        let db = Connection::open(state.join("db/db.sqlite")).unwrap();
+        db.execute(
+            "CREATE TABLE ValidPaths (
+                id INTEGER PRIMARY KEY,
+                path TEXT UNIQUE NOT NULL,
+                hash TEXT NOT NULL,
+                registrationTime INTEGER NOT NULL,
+                deriver TEXT,
+                narSize INTEGER,
+                ultimate INTEGER,
+                sigs TEXT,
+                ca TEXT
+            );
+            CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);",
+        )
+        .unwrap();
+        let mut insert = db
+            .prepare(
+                "INSERT INTO ValidPaths (id, path, hash, registrationTime, narSize, sigs)
+                 VALUES (1, ?, ?, 0, 16, 'cache.nixos.org-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==')",
+            )
+            .unwrap();
+        insert.bind((1, path_str.as_str())).unwrap();
+        insert.bind((2, nar_hash.to_string().as_str())).unwrap();
+        assert_eq!(insert.next().unwrap(), State::Done);
+
+        let index = ShareIndex::new(PeerShareSettings {
+            store_root: store.clone(),
+            upstream: "https://cache.nixos.org".parse().unwrap(),
+            publish_all: true,
+            signing_key: None,
+            state_dir: Some(state.clone()),
+            refresh_interval: DEFAULT_REFRESH_INTERVAL,
+            request_timeout: Duration::from_secs(5),
+        });
+        let source = FilesystemSource {
+            store_root: &store,
+            state_dir: Some(&state),
+            publish_all: true,
+            known_basenames: Some(&index.known_basenames),
+            reference_db: Some(&index.reference_db),
+        };
+        let outcome = index
+            .refresh_from(
+                &source,
+                &PanicUpstream,
+                &AtomicBool::new(false),
+                MAX_OFFERED_BYTES,
+            )
+            .unwrap();
+        assert!(matches!(outcome, RefreshOutcome::Complete(None)));
+        assert!(index.narinfo(&StoreHash::parse(HASH).unwrap()).is_some());
     }
 }

@@ -52,6 +52,7 @@ use crate::{
 };
 
 mod fill;
+use fill::FillGate;
 pub(crate) use fill::{LocalCache, PeerFill};
 
 pub(crate) const DEFAULT_PORT: u16 = 9722;
@@ -87,6 +88,7 @@ pub(crate) fn substituter_socket() -> SocketAddr {
 pub(crate) struct MeshHost {
     name: String,
     target: HostTarget,
+    fetch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +128,27 @@ impl MeshHost {
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
+
+    pub(crate) fn fetch_enabled(&self) -> bool {
+        self.fetch
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MeshResourceLimits {
+    pub(crate) max_nar_bytes: u64,
+    pub(crate) max_encoded_nar_bytes: u64,
+    pub(crate) max_decoder_memory_bytes: u64,
+}
+
+impl Default for MeshResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            max_encoded_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            max_decoder_memory_bytes: 128 * 1024 * 1024,
+        }
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -135,36 +158,41 @@ pub(crate) fn settings_from_cli(
     mdns_enabled: bool,
     stall_timeout: Duration,
 ) -> Result<Option<MeshSettings>, String> {
-    settings_from_cli_with_resource_limits(
+    settings_from_cli_with_allow_and_resource_limits(
         hosts,
+        &[],
         listen,
         mdns_enabled,
         stall_timeout,
-        DEFAULT_MAX_NAR_BYTES,
-        DEFAULT_MAX_NAR_BYTES,
-        128 * 1024 * 1024,
+        MeshResourceLimits::default(),
     )
 }
 
-pub(crate) fn settings_from_cli_with_resource_limits(
+pub(crate) fn settings_from_cli_with_allow_and_resource_limits(
     hosts: &[String],
+    allow: &[String],
     listen: Option<&str>,
     mdns_enabled: bool,
     stall_timeout: Duration,
-    max_nar_bytes: u64,
-    max_encoded_nar_bytes: u64,
-    max_decoder_memory_bytes: u64,
+    limits: MeshResourceLimits,
 ) -> Result<Option<MeshSettings>, String> {
-    if hosts.is_empty() && listen.is_none() && !mdns_enabled {
+    if hosts.is_empty() && allow.is_empty() && listen.is_none() && !mdns_enabled {
         return Ok(None);
     }
     if stall_timeout.is_zero() {
         return Err("store mesh stall timeout must be non-zero".to_owned());
     }
-    let mut parsed = Vec::with_capacity(hosts.len());
+    let mut parsed = Vec::with_capacity(hosts.len() + allow.len());
     let mut seen = BTreeSet::new();
     for spec in hosts {
         let host = parse_host(spec)?;
+        if !seen.insert(host.name().to_owned()) {
+            return Err(format!("store mesh host {} is listed twice", host.name()));
+        }
+        parsed.push(host);
+    }
+    for spec in allow {
+        let host = parse_allow(spec)?;
         if !seen.insert(host.name().to_owned()) {
             return Err(format!("store mesh host {} is listed twice", host.name()));
         }
@@ -177,13 +205,21 @@ pub(crate) fn settings_from_cli_with_resource_limits(
         mdns_enabled,
         stall_timeout,
         substituter: substituter_socket(),
-        max_nar_bytes,
-        max_encoded_nar_bytes,
-        max_decoder_memory_bytes,
+        max_nar_bytes: limits.max_nar_bytes,
+        max_encoded_nar_bytes: limits.max_encoded_nar_bytes,
+        max_decoder_memory_bytes: limits.max_decoder_memory_bytes,
     }))
 }
 
 pub(crate) fn parse_host(spec: &str) -> Result<MeshHost, String> {
+    parse_peer(spec, true)
+}
+
+pub(crate) fn parse_allow(spec: &str) -> Result<MeshHost, String> {
+    parse_peer(spec, false)
+}
+
+fn parse_peer(spec: &str, fetch: bool) -> Result<MeshHost, String> {
     let Some((name, target)) = spec.split_once('=') else {
         return Err(format!("store mesh host must be NAME=TARGET: {spec}"));
     };
@@ -193,6 +229,7 @@ pub(crate) fn parse_host(spec: &str) -> Result<MeshHost, String> {
     Ok(MeshHost {
         name: name.to_owned(),
         target: parse_target(target)?,
+        fetch,
     })
 }
 
@@ -332,7 +369,7 @@ pub(crate) fn source_allowed(ip: IpAddr, hosts: &[MeshHost]) -> bool {
 pub(crate) fn fetch_targets<'a>(hosts: &'a [MeshHost], own: &[u8]) -> Vec<&'a MeshHost> {
     hosts
         .iter()
-        .filter(|host| host.name().as_bytes() != own)
+        .filter(|host| host.fetch_enabled() && host.name().as_bytes() != own)
         .collect()
 }
 
@@ -428,6 +465,7 @@ struct MeshState {
     max_encoded_nar_bytes: u64,
     max_decoder_memory_bytes: u64,
     local_storage: Option<LocalCache>,
+    fill_gate: FillGate,
     metrics: Arc<crate::cache::metrics::Metrics>,
     index: Option<Arc<ShareIndex>>,
 }
@@ -1185,6 +1223,7 @@ impl StoreMesh {
             max_encoded_nar_bytes: settings.max_encoded_nar_bytes,
             max_decoder_memory_bytes: settings.max_decoder_memory_bytes,
             local_storage,
+            fill_gate: FillGate::default(),
             metrics,
             index: share,
         });
@@ -1231,7 +1270,9 @@ async fn bind_listeners(
     has_providers: bool,
     blocking_peer_io: &Arc<Semaphore>,
 ) -> Result<(Option<TcpListener>, Option<TcpListener>, NameAllow), String> {
-    let substituter_enabled = !settings.hosts.is_empty() || settings.mdns_enabled || has_providers;
+    let substituter_enabled = settings.hosts.iter().any(MeshHost::fetch_enabled)
+        || settings.mdns_enabled
+        || has_providers;
     let substituter = if substituter_enabled {
         Some(
             TcpListener::bind(settings.substituter)
@@ -2447,7 +2488,10 @@ async fn lookup_mesh_host(
                     identity,
                     representation: NarRepresentation::Raw(identity),
                 },
+                attempt_deadline,
+                attempt_is_share,
             )
+            .await
         }
         Ok(Ok(None)) => PeerLookupResult::MeshMiss { failed: false },
         Ok(Err(MeshFetchError::BackedOff)) => PeerLookupResult::MeshMiss { failed: true },
@@ -2562,7 +2606,10 @@ async fn lookup_mdns_cache(
             identity,
             representation,
         },
+        attempt_deadline,
+        attempt_is_share,
     )
+    .await
 }
 
 async fn lookup_external_provider(
@@ -2638,36 +2685,90 @@ async fn lookup_external_provider(
             identity,
             representation: NarRepresentation::Raw(identity),
         },
+        attempt_deadline,
+        attempt_is_share,
     )
+    .await
 }
 
-fn accept_peer_hit(
+fn peer_fill_miss(
+    provider: &NarProvider,
+    source: crate::cache::metrics::PeerSubstituterSource,
+    failed: bool,
+) -> PeerLookupResult {
+    use crate::cache::metrics::PeerSubstituterOutcome;
+    match provider {
+        NarProvider::Mesh(_) => PeerLookupResult::MeshMiss { failed },
+        NarProvider::Mdns(_) => PeerLookupResult::MdnsMiss { failed },
+        NarProvider::External(_) => PeerLookupResult::ExternalMiss {
+            source,
+            outcome: if failed {
+                PeerSubstituterOutcome::Failure
+            } else {
+                PeerSubstituterOutcome::Miss
+            },
+        },
+        NarProvider::Local => unreachable!("only peer routes enter the fill path"),
+    }
+}
+
+fn local_fill_hit(cache: &LocalCache, hash: &StoreHash, expected: NarIdentity) -> Option<Vec<u8>> {
+    let body = cache.narinfo(hash).ok()??;
+    let claims = NarInfoClaims::parse_external_logical_claims(hash, &body).ok()?;
+    let identity = claims.identity();
+    if identity != expected {
+        return None;
+    }
+    let available = cache
+        .storage
+        .open_nar_range(NarFileName::raw(identity.hash()), 0..identity.size().get())
+        .ok()
+        .flatten()
+        .is_some_and(|opened| opened.identity() == identity);
+    if !available {
+        return None;
+    }
+    let route_id = nar_route_id(hash, identity);
+    normalize_mesh_narinfo(&body, &claims, &route_id).ok()
+}
+
+async fn accept_peer_hit(
     state: &MeshState,
     hash: &StoreHash,
     source: crate::cache::metrics::PeerSubstituterSource,
     normalized: Vec<u8>,
     mut route: MeshNarRoute,
+    attempt_deadline: tokio::time::Instant,
+    attempt_is_share: bool,
 ) -> PeerLookupResult {
-    use crate::cache::metrics::PeerSubstituterOutcome;
-    if let Some(LocalCache {
-        storage,
-        fill: Some(fill),
-    }) = &state.local_storage
+    if let Some(
+        cache @ LocalCache {
+            storage,
+            fill: Some(fill),
+        },
+    ) = &state.local_storage
     {
+        let Ok(_permit) =
+            tokio::time::timeout_at(attempt_deadline, state.fill_gate.lock(*hash)).await
+        else {
+            return peer_fill_miss(&route.provider, source, !attempt_is_share);
+        };
+        if let Some(local_body) =
+            tokio::task::block_in_place(|| local_fill_hit(cache, hash, route.identity))
+        {
+            let path = format!("/nar/{}", nar_route_id(hash, route.identity));
+            locked(&state.routes).insert(path, MeshNarRoute::local(route.identity), Instant::now());
+            return PeerLookupResult::Hit {
+                source: crate::cache::metrics::PeerSubstituterSource::Local,
+                normalized: local_body,
+            };
+        }
         if let Err(error) = fill.publish(state, storage, hash, &normalized, &route) {
             eprintln!(
                 "narjar: peer cache fill for {} failed: {error}",
                 hash.as_str()
             );
-            return match route.provider {
-                NarProvider::Mesh(_) => PeerLookupResult::MeshMiss { failed: true },
-                NarProvider::Mdns(_) => PeerLookupResult::MdnsMiss { failed: true },
-                NarProvider::External(_) => PeerLookupResult::ExternalMiss {
-                    source,
-                    outcome: PeerSubstituterOutcome::Failure,
-                },
-                NarProvider::Local => unreachable!("only peer routes enter the fill path"),
-            };
+            return peer_fill_miss(&route.provider, source, true);
         }
         route = MeshNarRoute::local(route.identity);
     }
@@ -2799,7 +2900,7 @@ async fn lookup_peer_narinfo(
         }
     }
 
-    if !state.hosts.is_empty() {
+    if state.hosts.iter().any(MeshHost::fetch_enabled) {
         state.metrics.peer_substituter_lookup(
             crate::cache::metrics::PeerSubstituterSource::Mesh,
             if mesh_failed {
@@ -4337,6 +4438,7 @@ mod tests {
             max_encoded_nar_bytes: max_nar_bytes,
             max_decoder_memory_bytes: 1024 * 1024,
             local_storage: None,
+            fill_gate: FillGate::default(),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         }
@@ -4400,6 +4502,34 @@ mod tests {
                 None,
                 false,
                 Duration::from_secs(1),
+            )
+            .is_err()
+        );
+        let allow_only = settings_from_cli_with_allow_and_resource_limits(
+            &["peer=100.64.0.2".to_owned()],
+            &["cache=100.64.0.3".to_owned()],
+            Some("100.64.0.1:9722"),
+            false,
+            Duration::from_secs(1),
+            MeshResourceLimits::default(),
+        )
+        .expect("allow settings")
+        .expect("on");
+        let targets = fetch_targets(&allow_only.hosts, b"self");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].name(), "peer");
+        assert!(source_allowed(
+            Ipv4Addr::new(100, 64, 0, 3).into(),
+            &allow_only.hosts
+        ));
+        assert!(
+            settings_from_cli_with_allow_and_resource_limits(
+                &["peer=100.64.0.2".to_owned()],
+                &["peer=100.64.0.3".to_owned()],
+                Some("100.64.0.1:9722"),
+                false,
+                Duration::from_secs(1),
+                MeshResourceLimits::default(),
             )
             .is_err()
         );
@@ -4696,6 +4826,7 @@ mod tests {
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 1024 * 1024,
             local_storage: None,
+            fill_gate: FillGate::default(),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -5457,6 +5588,7 @@ mod tests {
                 storage: Arc::clone(&storage),
                 fill: None,
             }),
+            fill_gate: FillGate::default(),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -5725,6 +5857,7 @@ mod tests {
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 64 * 1024 * 1024,
             local_storage: None,
+            fill_gate: FillGate::default(),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -5922,6 +6055,7 @@ mod tests {
                 max_encoded_nar_bytes: 1024 * 1024,
                 max_decoder_memory_bytes: 1024 * 1024,
                 local_storage: None,
+                fill_gate: FillGate::default(),
                 metrics: Arc::new(crate::cache::metrics::Metrics::default()),
                 index: None,
             };

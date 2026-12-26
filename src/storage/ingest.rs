@@ -550,6 +550,11 @@ impl Staged<'_, Validated<ReceivedUpload<'_>>> {
             &mut checkpoint,
         )?;
         if outcome == PublishOutcome::Created {
+            let _ = storage.delivery_validation.insert(
+                NarFileName::raw(identity.hash()),
+                &temporary_file.file,
+                identity,
+            );
             storage
                 .activity
                 .record_upload_publication(outcome, identity.size().get());

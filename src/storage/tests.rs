@@ -1064,6 +1064,29 @@ fn evicted_delivery_validation_proof_is_recomputed() {
 }
 
 #[test]
+fn created_flat_nar_populates_delivery_validation_cache() {
+    let (_directory, storage) = flat_storage_fixture();
+    let raw = vec![b'v'; 4096];
+    let identity = upload_raw_nar(
+        &storage,
+        &raw,
+        super::NarUploadPolicy::new(raw.len() as u64, 0),
+    );
+    let name = NarFileName::raw(identity.hash());
+    let file = storage
+        .open_nar(name)
+        .expect("stored NAR should open")
+        .expect("stored NAR should exist");
+    assert_eq!(
+        storage
+            .delivery_validation
+            .get(name, &file)
+            .expect("validation lookup should succeed"),
+        Some(identity)
+    );
+}
+
+#[test]
 fn flat_canonical_nar_rejects_a_claimed_size_mismatch() {
     let (_directory, storage) = flat_storage_fixture();
     let raw = vec![b's'; 4096];

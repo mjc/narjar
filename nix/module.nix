@@ -402,6 +402,13 @@
       ])
       cfg.storeMesh.hosts
     )
+    ++ lib.concatLists (
+      lib.mapAttrsToList (name: target: [
+        "--store-mesh-allow"
+        "${name}=${target}"
+      ])
+      cfg.storeMesh.allow
+    )
     ++ lib.optionals (cfg.storeMesh.listen != null) [
       "--store-mesh-listen"
       cfg.storeMesh.listen
@@ -702,6 +709,11 @@ in {
         default = {};
         description = "OS hostname to a private LAN or Tailscale address or hostname. A missing port means 9722. This machine's hostname is not fetched.";
       };
+      allow = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        description = "Inbound-only store-mesh peers allowed to connect without being queried for substitutions. A missing port means 9722.";
+      };
       listen = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -932,6 +944,18 @@ in {
       {
         assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.hosts);
         message = "services.narjar.storeMesh.hosts values are private LAN or Tailscale addresses or hostnames";
+      }
+      {
+        assertion = builtins.all (name: builtins.match "[0-9A-Za-z._-]+" name != null) (builtins.attrNames cfg.storeMesh.allow);
+        message = "services.narjar.storeMesh.allow names are letters, digits, '-', '_', and '.'";
+      }
+      {
+        assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.allow);
+        message = "services.narjar.storeMesh.allow values are private LAN or Tailscale addresses or hostnames";
+      }
+      {
+        assertion = builtins.all (name: !(builtins.hasAttr name cfg.storeMesh.hosts)) (builtins.attrNames cfg.storeMesh.allow);
+        message = "services.narjar.storeMesh.allow entries must not duplicate services.narjar.storeMesh.hosts";
       }
       {
         assertion =

@@ -616,7 +616,7 @@ before enabling peer read-through on an existing cache.
 
 `--store-mesh-listen ADDR` serves this machine over HTTP/2 without enabling peer fetching by itself. Its `/nix-cache-info` remains separate from the loopback endpoint. `GET /{hash}.narinfo` returns an offered narinfo when the document has one relative `URL: nar/...` without a query string and declares `Compression: none`. Any `FileHash` and `FileSize` fields must match the raw NAR identity. `GET /nar/...` streams the NAR without a `Content-Length`; clients must accept a clean HTTP/2 end-of-stream. A path the share decision left out is a miss. A client is accepted only when its source address is a Tailscale address of a host in the map. A MagicDNS name is resolved at startup and again about once a minute. A lookup that fails keeps the last addresses for that name. A name that resolves to a new address stops accepting the old one. A name that has never resolved is tried again within a few seconds. `/log/` is not served.
 
-`services.narjar.storeMesh.hosts` and `services.narjar.storeMesh.listen` pass those values through to serve. An empty host map and an unset listen address leave the integration off.
+`--store-mesh-allow NAME=TARGET` allows a peer to connect to `--store-mesh-listen` without adding it as an outbound substitution target. `services.narjar.storeMesh.hosts`, `services.narjar.storeMesh.allow`, and `services.narjar.storeMesh.listen` pass those values through to serve. An empty host map, empty allow map, and unset listen address leave the integration off.
 
 ## Observability
 
