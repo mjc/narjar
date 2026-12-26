@@ -51,6 +51,9 @@ use crate::{
     peer_share::ShareIndex,
 };
 
+mod fill;
+pub(crate) use fill::{LocalCache, PeerFill};
+
 pub(crate) const DEFAULT_PORT: u16 = 9722;
 pub(crate) const SUBSTITUTER_PORT: u16 = 9740;
 const NAR_CHUNK: usize = 16 * 1024;
@@ -66,15 +69,9 @@ const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_NAR_ROUTES: usize = 4096;
-/// How long an opaque peer NAR route stays usable after it is registered.
-///
-/// Nix caches a successful narinfo for `narinfo-cache-positive-ttl` (default
-/// 300s) and may issue the matching NAR request much later, while the local
-/// GC lease keeps the underlying NAR for `leaseSeconds` (default 60 days).
-/// The route lifetime must cover both, otherwise a still-available path turns
-/// into a spurious "file does not exist in binary cache" 404. It is still
-/// invalidated as soon as its backing provider fails.
-const NAR_ROUTE_TTL: Duration = Duration::from_secs(60 * 86400 + 3600);
+/// Routes are in-memory hints and may be evicted sooner. Only a dedicated
+/// cache with peer read-through can retain the bytes across restarts.
+pub(crate) const NAR_ROUTE_TTL: Duration = Duration::from_secs(60 * 86400 + 3600);
 #[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const MAX_MDNS_CACHES: usize = 64;
@@ -430,7 +427,7 @@ struct MeshState {
     max_nar_bytes: u64,
     max_encoded_nar_bytes: u64,
     max_decoder_memory_bytes: u64,
-    local_storage: Option<Arc<Storage>>,
+    local_storage: Option<LocalCache>,
     metrics: Arc<crate::cache::metrics::Metrics>,
     index: Option<Arc<ShareIndex>>,
 }
@@ -441,6 +438,17 @@ struct MeshNarRoute {
     upstream_url: String,
     identity: NarIdentity,
     representation: NarRepresentation,
+}
+
+impl MeshNarRoute {
+    fn local(identity: NarIdentity) -> Self {
+        Self {
+            provider: NarProvider::Local,
+            upstream_url: String::new(),
+            identity,
+            representation: NarRepresentation::Raw(identity),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1032,7 +1040,7 @@ pub(crate) struct StoreMeshServices {
     pub(crate) listener: SocketAddr,
     pub(crate) public_origin: Option<String>,
     pub(crate) self_names: SelfMdnsNames,
-    pub(crate) local_storage: Option<Arc<Storage>>,
+    pub(crate) local_storage: Option<LocalCache>,
     pub(crate) metrics: Arc<crate::cache::metrics::Metrics>,
     pub(crate) peer_providers: Vec<Arc<dyn PeerProvider>>,
 }
@@ -1114,7 +1122,7 @@ impl StoreMesh {
         share: Option<Arc<ShareIndex>>,
         fetch: FetchMode,
         mdns_identity: MdnsIdentity,
-        local_storage: Option<Arc<Storage>>,
+        local_storage: Option<LocalCache>,
         metrics: Arc<crate::cache::metrics::Metrics>,
         peer_providers: Vec<Arc<dyn PeerProvider>>,
     ) -> Result<Self, String> {
@@ -2240,14 +2248,16 @@ async fn substituter_narinfo_conn(
 ) -> Result<bool, String> {
     let hash = narinfo_hash(path).expect("caller validated narinfo path");
     let local_lease_started = Instant::now();
-    if let Some(storage) = &state.local_storage
-        && let Ok(Some(body)) = tokio::task::block_in_place(|| storage.read_peer_narinfo(&hash))
+    if let Some(cache) = &state.local_storage
+        && let Ok(Some(body)) = tokio::task::block_in_place(|| cache.narinfo(&hash))
         && let Ok(claims) = NarInfoClaims::parse_external_logical_claims(&hash, &body)
     {
         let identity = claims.identity();
         if identity.size().get() <= state.max_nar_bytes {
             let available = tokio::task::block_in_place(|| {
-                storage.open_nar_range(NarFileName::raw(identity.hash()), 0..identity.size().get())
+                cache
+                    .storage
+                    .open_nar_range(NarFileName::raw(identity.hash()), 0..identity.size().get())
             })
             .ok()
             .flatten()
@@ -2258,12 +2268,7 @@ async fn substituter_narinfo_conn(
                 if let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) {
                     locked(&state.routes).insert_until(
                         local_path,
-                        MeshNarRoute {
-                            provider: NarProvider::Local,
-                            upstream_url: String::new(),
-                            identity,
-                            representation: NarRepresentation::Raw(identity),
-                        },
+                        MeshNarRoute::local(identity),
                         Instant::now(),
                         local_lease_started + NAR_ROUTE_TTL,
                     );
@@ -2426,26 +2431,23 @@ async fn lookup_mesh_host(
                 return PeerLookupResult::MeshMiss { failed: false };
             }
             let route_id = nar_route_id(hash, identity);
-            let local_path = format!("/nar/{route_id}");
             let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
                 back_off_mesh_peer(state, host, Instant::now());
                 return PeerLookupResult::MeshMiss { failed: true };
             };
             clear_mesh_peer_backoff(state, host);
-            locked(&state.routes).insert(
-                local_path,
+            accept_peer_hit(
+                state,
+                hash,
+                crate::cache::metrics::PeerSubstituterSource::Mesh,
+                normalized,
                 MeshNarRoute {
                     provider: NarProvider::Mesh((*host).clone()),
                     upstream_url: upstream_path,
                     identity,
                     representation: NarRepresentation::Raw(identity),
                 },
-                Instant::now(),
-            );
-            PeerLookupResult::Hit {
-                source: crate::cache::metrics::PeerSubstituterSource::Mesh,
-                normalized,
-            }
+            )
         }
         Ok(Ok(None)) => PeerLookupResult::MeshMiss { failed: false },
         Ok(Err(MeshFetchError::BackedOff)) => PeerLookupResult::MeshMiss { failed: true },
@@ -2545,25 +2547,22 @@ async fn lookup_mdns_cache(
         return PeerLookupResult::MdnsMiss { failed: true };
     };
     let route_id = nar_route_id(hash, identity);
-    let local_path = format!("/nar/{route_id}");
     let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
         state.mdns_catalog.back_off(&cache.fullname, Instant::now());
         return PeerLookupResult::MdnsMiss { failed: true };
     };
-    locked(&state.routes).insert(
-        local_path,
+    accept_peer_hit(
+        state,
+        hash,
+        crate::cache::metrics::PeerSubstituterSource::Mdns,
+        normalized,
         MeshNarRoute {
             provider: NarProvider::Mdns(cache),
             upstream_url: upstream_url.as_str().to_owned(),
             identity,
             representation,
         },
-        Instant::now(),
-    );
-    PeerLookupResult::Hit {
-        source: crate::cache::metrics::PeerSubstituterSource::Mdns,
-        normalized,
-    }
+    )
 }
 
 async fn lookup_external_provider(
@@ -2622,23 +2621,58 @@ async fn lookup_external_provider(
         };
     }
     let route_id = nar_route_id(hash, identity);
-    let local_path = format!("/nar/{route_id}");
     let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
         return PeerLookupResult::ExternalMiss {
             source,
             outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
         };
     };
-    locked(&state.routes).insert(
-        local_path,
+    accept_peer_hit(
+        state,
+        hash,
+        source,
+        normalized,
         MeshNarRoute {
             provider: NarProvider::External(hit.fetcher),
             upstream_url: String::new(),
             identity,
             representation: NarRepresentation::Raw(identity),
         },
-        Instant::now(),
-    );
+    )
+}
+
+fn accept_peer_hit(
+    state: &MeshState,
+    hash: &StoreHash,
+    source: crate::cache::metrics::PeerSubstituterSource,
+    normalized: Vec<u8>,
+    mut route: MeshNarRoute,
+) -> PeerLookupResult {
+    use crate::cache::metrics::PeerSubstituterOutcome;
+    if let Some(LocalCache {
+        storage,
+        fill: Some(fill),
+    }) = &state.local_storage
+    {
+        if let Err(error) = fill.publish(state, storage, hash, &normalized, &route) {
+            eprintln!(
+                "narjar: peer cache fill for {} failed: {error}",
+                hash.as_str()
+            );
+            return match route.provider {
+                NarProvider::Mesh(_) => PeerLookupResult::MeshMiss { failed: true },
+                NarProvider::Mdns(_) => PeerLookupResult::MdnsMiss { failed: true },
+                NarProvider::External(_) => PeerLookupResult::ExternalMiss {
+                    source,
+                    outcome: PeerSubstituterOutcome::Failure,
+                },
+                NarProvider::Local => unreachable!("only peer routes enter the fill path"),
+            };
+        }
+        route = MeshNarRoute::local(route.identity);
+    }
+    let path = format!("/nar/{}", nar_route_id(hash, route.identity));
+    locked(&state.routes).insert(path, route, Instant::now());
     PeerLookupResult::Hit { source, normalized }
 }
 
@@ -2836,10 +2870,10 @@ async fn substituter_nar_conn(
                 .await?;
                 return Ok(keep_alive);
             }
-            if let Some(storage) = &state.local_storage {
+            if let Some(cache) = &state.local_storage {
                 let lease_started = Instant::now();
                 let local_narinfo =
-                    tokio::task::block_in_place(|| storage.read_peer_narinfo(&store_hash))
+                    tokio::task::block_in_place(|| cache.storage.read_peer_narinfo(&store_hash))
                         .ok()
                         .flatten();
                 if let Some(body) = local_narinfo
@@ -2848,7 +2882,7 @@ async fn substituter_nar_conn(
                     && claims.identity() == identity
                 {
                     let available = tokio::task::block_in_place(|| {
-                        storage.open_nar_range(
+                        cache.storage.open_nar_range(
                             NarFileName::raw(identity.hash()),
                             0..identity.size().get(),
                         )
@@ -2859,12 +2893,7 @@ async fn substituter_nar_conn(
                     if available {
                         locked(&state.routes).insert_until(
                             path.to_owned(),
-                            MeshNarRoute {
-                                provider: NarProvider::Local,
-                                upstream_url: String::new(),
-                                identity,
-                                representation: NarRepresentation::Raw(identity),
-                            },
+                            MeshNarRoute::local(identity),
                             Instant::now(),
                             lease_started + NAR_ROUTE_TTL,
                         );
@@ -2903,7 +2932,8 @@ async fn substituter_nar_conn(
             let route = locked(&state.routes).get(path, Instant::now());
             let Some(route) = route else {
                 eprintln!(
-                    "narjar: peer substituter could not resolve NAR route {path} (store hash {})", store_hash.as_str()
+                    "narjar: peer substituter could not resolve NAR route {path} (store hash {})",
+                    store_hash.as_str()
                 );
                 write_fixed_with_body_conn(
                     stream,
@@ -2938,7 +2968,7 @@ async fn substituter_nar_conn(
         return Ok(keep_alive);
     }
     if let NarProvider::Local = route.provider {
-        let Some(storage) = &state.local_storage else {
+        let Some(cache) = &state.local_storage else {
             invalidate_route(&state.routes, path);
             write_fixed_with_body_conn(
                 stream,
@@ -2953,7 +2983,7 @@ async fn substituter_nar_conn(
             return Ok(keep_alive);
         };
         let opened = match tokio::task::block_in_place(|| {
-            storage.open_nar_range(
+            cache.storage.open_nar_range(
                 NarFileName::raw(route.identity.hash()),
                 0..route.identity.size().get(),
             )
@@ -5137,6 +5167,148 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_read_through_only_advertises_verified_durable_nars() {
+        use crate::cache::{
+            narinfo::{NarInfoMetadata, TrustedPublicKeys},
+            storage::{CacheCreation, Directory, NarUploadPolicy, SupportedStorageBackend},
+        };
+        use data_encoding::BASE64;
+        use ed25519_dalek::{Signer, SigningKey};
+        use narjar::nar_encode::{Encoder, Event};
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let mut encoder = Encoder::new(Vec::new()).unwrap();
+        encoder.push(Event::BeginDirectory).unwrap();
+        encoder.push(Event::EndDirectory).unwrap();
+        let (raw, summary) = encoder.finish().unwrap();
+        let identity = NarIdentity::new(
+            NarHash::from_digest(summary.raw_sha256),
+            summary.raw_size.into(),
+        );
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let keys = Arc::new(
+            TrustedPublicKeys::parse(&format!(
+                "peer:{}",
+                BASE64.encode(key.verifying_key().as_bytes())
+            ))
+            .unwrap(),
+        );
+        let mut metadata = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-test", store.as_str()),
+            None,
+            None,
+            identity,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let unsigned = metadata
+            .serialize(NarRepresentation::Raw(identity))
+            .unwrap();
+        let signature = key.sign(metadata.claims().fingerprint().as_bytes());
+        metadata.add_signature(format!("peer:{}", BASE64.encode(&signature.to_bytes())));
+        let signed = metadata
+            .serialize(NarRepresentation::Raw(identity))
+            .unwrap();
+        let mut corrupt = raw.clone();
+        corrupt[0] ^= 1;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = Directory::open(root.path()).unwrap();
+        let mut storage = CacheCreation::prepare(&dir, SupportedStorageBackend::FLAT)
+            .and_then(CacheCreation::create_or_complete)
+            .unwrap();
+        storage
+            .configure_advertisement_leases(std::num::NonZeroU64::new(5187600).unwrap(), 0)
+            .unwrap();
+        let mut state = scripted_state(
+            vec![host("peer=100.64.0.2")],
+            FetchMode::Http,
+            Arc::new(Semaphore::new(4)),
+            1024,
+        );
+        state.local_storage = Some(LocalCache {
+            storage: Arc::new(storage),
+            fill: Some(PeerFill {
+                keys: Arc::clone(&keys),
+                policy: NarUploadPolicy::new(1024, 0),
+                encoding: WireEncoding::Raw,
+            }),
+        });
+        let (client, server) = loopback_stream_pair().await;
+        let peer_body = raw.clone();
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let mut replies = [unsigned, signed.clone(), corrupt, signed, peer_body].into_iter();
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                let body = replies.next().expect("unexpected peer request");
+                assert_eq!(
+                    request.uri().path().ends_with(".narinfo"),
+                    body.starts_with(b"StorePath:")
+                );
+                send_bytes(
+                    &mut respond,
+                    http::StatusCode::OK,
+                    "application/octet-stream",
+                    &body,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let (sender, driver) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(driver);
+        locked(&state.http2_pool).insert("peer".into(), sender);
+        locked(&state.usable).insert("peer".into());
+        let query = format!("/{}.narinfo", store.as_str());
+        let path = format!("/nar/{}", nar_route_id(&store, identity));
+        // An unsigned claim cannot trigger a download. Corrupt bytes must not create a route.
+        for expected in [404, 404, 200] {
+            let (mut client, mut server) = loopback_stream_pair().await;
+            substituter_narinfo(&mut server, &state, &query, true)
+                .await
+                .unwrap();
+            let (status, _, body) = read_http1_response(&mut client).await;
+            assert_eq!(status, expected);
+            let local = &state.local_storage.as_ref().unwrap().storage;
+            assert_eq!(local.open_narinfo(&store).unwrap().is_some(), status == 200);
+            assert_eq!(
+                locked(&state.routes).get(&path, Instant::now()).is_some(),
+                status == 200
+            );
+            if status == 200 {
+                assert!(String::from_utf8(body).unwrap().contains(&path[1..]));
+                keys.validate(&store, local.read_peer_narinfo(&store).unwrap().unwrap())
+                    .unwrap();
+            }
+        }
+
+        drop(state);
+        driver.abort();
+        peer.abort();
+        // Reopen the cache without any peer or route table, as after a restart.
+        let storage = Storage::open(&dir, SupportedStorageBackend::FLAT).unwrap();
+        assert!(matches!(
+            storage.advertisement_evidence(store).unwrap(),
+            crate::cache::storage::AdvertisementEvidence::Recorded
+        ));
+        let mut restarted =
+            scripted_state(vec![], FetchMode::Http, Arc::new(Semaphore::new(0)), 1024);
+        restarted.local_storage = Some(LocalCache {
+            storage: Arc::new(storage),
+            fill: None,
+        });
+        let (mut client, mut server) = loopback_stream_pair().await;
+        substituter_nar(&mut server, &restarted, &path, true)
+            .await
+            .unwrap();
+        let (status, _, bytes) = read_http1_response(&mut client).await;
+        assert_eq!(status, 200);
+        assert_eq!(bytes, raw);
+    }
+
     #[tokio::test]
     async fn expired_mesh_connect_does_not_start_blocking_name_resolution() {
         let host = host("peer=cache.example:9722");
@@ -5281,7 +5453,10 @@ mod tests {
             max_nar_bytes: 1024 * 1024,
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 1024 * 1024,
-            local_storage: Some(Arc::clone(&storage)),
+            local_storage: Some(LocalCache {
+                storage: Arc::clone(&storage),
+                fill: None,
+            }),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -5380,10 +5555,25 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mdns_http_provider_serves_a_verified_narinfo_and_nar() {
+        exercise_mdns_provider(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_read_through_stores_compressed_mdns_downloads_as_verified_raw_nars() {
+        exercise_mdns_provider(true).await;
+    }
+
+    async fn exercise_mdns_provider(read_through: bool) {
+        use crate::cache::{
+            narinfo::TrustedPublicKeys,
+            storage::{CacheCreation, Directory, NarUploadPolicy, SupportedStorageBackend},
+        };
         use crate::{
             cache::narinfo::NarInfoMetadata,
             discovery::advertisement::{AdvertisedCache, CacheOrigin, SetupPage},
         };
+        use data_encoding::BASE64;
+        use ed25519_dalek::{Signer, SigningKey};
         use narjar::nar_encode::{Encoder, Event};
         use narjar::object::CompressionCodec;
 
@@ -5411,7 +5601,7 @@ mod tests {
         )
         .expect("compress NAR");
         let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").expect("store hash");
-        let metadata = NarInfoMetadata::from_store_metadata(
+        let mut metadata = NarInfoMetadata::from_store_metadata(
             format!("/nix/store/{}-package", store.as_str()),
             None,
             None,
@@ -5420,6 +5610,14 @@ mod tests {
             vec!["cache.example:AAAA".to_owned()],
         )
         .expect("narinfo metadata");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        if read_through {
+            let signature = key.sign(metadata.claims().fingerprint().as_bytes());
+            metadata.replace_signatures(vec![format!(
+                "peer:{}",
+                BASE64.encode(&signature.to_bytes())
+            )]);
+        }
         let narinfo = metadata
             .serialize(NarRepresentation::compressed(encoded_identity, identity))
             .expect("serialize narinfo");
@@ -5474,6 +5672,7 @@ mod tests {
                 provider_encoded,
             ]
             .into_iter()
+            .take(if read_through { 2 } else { 4 })
             .enumerate()
             {
                 let (mut stream, _) = provider.accept().await.expect("accept provider request");
@@ -5500,7 +5699,7 @@ mod tests {
             }
         });
 
-        let state = MeshState {
+        let mut state = MeshState {
             hosts: Vec::new(),
             own: own_hostname(),
             allow: Mutex::new(NameAllow {
@@ -5530,6 +5729,26 @@ mod tests {
             index: None,
         };
 
+        let root = tempfile::tempdir().unwrap();
+        if read_through {
+            let directory = Directory::open(root.path()).unwrap();
+            let storage = CacheCreation::prepare(&directory, SupportedStorageBackend::FLAT)
+                .and_then(CacheCreation::create_or_complete)
+                .unwrap();
+            let keys = TrustedPublicKeys::parse(&format!(
+                "peer:{}",
+                BASE64.encode(key.verifying_key().as_bytes())
+            ))
+            .unwrap();
+            state.local_storage = Some(LocalCache {
+                storage: Arc::new(storage),
+                fill: Some(PeerFill {
+                    keys: Arc::new(keys),
+                    policy: NarUploadPolicy::new(1024 * 1024, 0),
+                    encoding: WireEncoding::Raw,
+                }),
+            });
+        }
         let (mut client, mut server) = loopback_stream_pair().await;
         substituter_narinfo(
             &mut server,
@@ -5563,6 +5782,15 @@ mod tests {
         let (headers, served) = split_http_response(&response);
         assert!(headers.starts_with(b"HTTP/1.1 200"));
         assert_eq!(served, raw);
+        if read_through {
+            provider_task.await.unwrap();
+            let cache = state.local_storage.as_ref().unwrap();
+            let bytes = cache.narinfo(&store).unwrap().unwrap();
+            let (_, representation, _) =
+                NarInfoClaims::parse_external_transport(&store, &bytes).unwrap();
+            assert_eq!(representation, NarRepresentation::Raw(identity));
+            return;
+        }
 
         let (mut client, mut server) = loopback_stream_pair().await;
         substituter_narinfo(

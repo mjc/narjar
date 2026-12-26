@@ -73,6 +73,18 @@
       peerSubstituter.mdns = true;
     };
   };
+  readThrough = overrides:
+    evaluate {
+      services.narjar =
+        lib.recursiveUpdate {
+          enable = true;
+          peerSubstituter = {
+            mdns = true;
+            readThrough = true;
+          };
+        }
+        overrides;
+    };
   meshCommand = mesh.systemd.services.narjar.serviceConfig.ExecStart;
   mdnsCommand = mdns.systemd.services.narjar.serviceConfig.ExecStart;
 in
@@ -131,6 +143,19 @@ in
   assert !(lib.hasInfix "trusted=true" meshCommand);
   assert mesh.nix.settings.substituters == defaults.nix.settings.substituters;
   assert valid mdns;
+  assert !(lib.hasInfix "--peer-substituter-read-through" mdnsCommand);
+  assert valid (readThrough {});
+  assert lib.hasInfix "--peer-substituter-read-through" (readThrough {}).systemd.services.narjar.serviceConfig.ExecStart;
+  assert !valid (readThrough {
+    nativeStore.enable = true;
+    dynamicUser = false;
+  });
+  assert !valid (readThrough {
+    dataDir = "/nix/store/cache";
+    dynamicUser = false;
+  });
+  assert !valid (readThrough {auth.readTokens = "/run/secrets/read";});
+  assert !valid (readThrough {peerSubstituter.mdns = false;});
   assert lib.hasInfix "--peer-substituter-mdns" mdnsCommand;
   assert !(lib.hasInfix "--advertise" mdnsCommand);
   assert builtins.elem "AF_NETLINK" mdns.systemd.services.narjar.serviceConfig.RestrictAddressFamilies;
@@ -213,5 +238,4 @@ in
         };
       };
     })
-  ];
-  "peer share options evaluated"
+  ]; "peer share options evaluated"

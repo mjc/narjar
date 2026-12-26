@@ -185,3 +185,28 @@ fn native_store_rejects_compressed_or_chunked_output() {
         );
     }
 }
+
+#[test]
+fn peer_read_through_requires_an_explicit_dedicated_cache_and_peer_source() {
+    let flag = "--peer-substituter-read-through";
+    let mdns = "--peer-substituter-mdns";
+    assert!(!parse_serve_config(&[mdns]).unwrap().peer_read_through);
+    assert!(parse_serve_config(&[mdns, flag]).unwrap().peer_read_through);
+    assert!(parse_serve_config(&[flag, "--store-mesh-listen", "127.0.0.1:9722"]).is_err());
+    let error = parse_serve_config(&[
+        flag,
+        mdns,
+        "--serve-source",
+        "native-store",
+        "--native-store-dir",
+        "/nix/store",
+        "--native-state-dir",
+        "/nix/var/nix",
+        "--native-roots-dir",
+        "/var/lib/narjar-roots",
+        "--native-min-lease-seconds",
+        "60",
+    ])
+    .unwrap_err();
+    assert!(error.contains("separate flat-cache"));
+}

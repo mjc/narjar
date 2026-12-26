@@ -48,6 +48,8 @@ pub(crate) struct ServeConfig {
     pub(crate) peerix_endpoint: Option<crate::peerix_endpoint::EndpointSettings>,
     #[cfg(unix)]
     pub(crate) store_mesh: Option<crate::store_mesh::MeshSettings>,
+    #[cfg(unix)]
+    pub(crate) peer_read_through: bool,
 }
 
 /// Prepared source selection; native-store output is inherently flat/raw.
@@ -424,6 +426,9 @@ pub(crate) struct ServeArgs {
     /// Browse LAN cache advertisements and use them as peer substituters.
     #[arg(long, env = "NARJAR_PEER_SUBSTITUTER_MDNS")]
     peer_substituter_mdns: bool,
+    /// Store verified peer NARs in the dedicated public cache before advertising them.
+    #[arg(long, env = "NARJAR_PEER_SUBSTITUTER_READ_THROUGH")]
+    peer_substituter_read_through: bool,
     #[arg(
         long,
         env = "NARJAR_STATS_INVENTORY_INTERVAL_SECONDS",
@@ -539,6 +544,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
         if !args.store_mesh_host.is_empty()
             || args.store_mesh_listen.is_some()
             || args.peer_substituter_mdns
+            || args.peer_substituter_read_through
         {
             return Err("the peer substituter requires a unix host".to_owned());
         }
@@ -549,6 +555,15 @@ impl TryFrom<ServeArgs> for ServeConfig {
         let peerix_endpoint = peerix_endpoint_settings(&args);
         #[cfg(unix)]
         let store_mesh = store_mesh_settings(&args)?;
+        #[cfg(unix)]
+        if args.peer_substituter_read_through {
+            if !matches!(source, ServeSource::FlatCache { .. }) {
+                return Err("peer read-through requires a separate flat-cache source".to_owned());
+            }
+            if args.store_mesh_host.is_empty() && !args.peer_substituter_mdns {
+                return Err("peer read-through requires a mesh host or mDNS browsing".to_owned());
+            }
+        }
         Ok(Self {
             hosting: args.hosting.prepare(source.minimum_advertisement_lease())?,
             track_access: args.track_access,
@@ -573,6 +588,8 @@ impl TryFrom<ServeArgs> for ServeConfig {
             peerix_endpoint,
             #[cfg(unix)]
             store_mesh,
+            #[cfg(unix)]
+            peer_read_through: args.peer_substituter_read_through,
         })
     }
 }

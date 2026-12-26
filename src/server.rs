@@ -499,7 +499,44 @@ struct ServerResources {
     trusted_keys: Arc<TrustedPublicKeys>,
 }
 
+#[cfg(unix)]
+fn check_peer_cache_path(
+    data: &std::path::Path,
+    shared: Option<&std::path::Path>,
+) -> Result<(), Error> {
+    let canonical = |path: &std::path::Path| {
+        path.canonicalize()
+            .map_err(|error| Error::runtime(format!("cannot resolve {}: {error}", path.display())))
+    };
+    let cache = canonical(data)?;
+    let shared = shared.map(canonical).transpose()?;
+    let nix = std::path::Path::new("/nix/store");
+    let resolved_nix = nix
+        .try_exists()
+        .map_err(|e| Error::runtime(e.to_string()))?
+        .then(|| canonical(nix))
+        .transpose()?;
+    for store in [Some(nix), resolved_nix.as_deref(), shared.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if cache.starts_with(store) || store.starts_with(&cache) {
+            return Err(Error::usage(
+                "peer read-through requires a data directory separate from the Nix store",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn initialize_server_resources(config: &ServeConfig) -> Result<ServerResources, Error> {
+    #[cfg(unix)]
+    if config.peer_read_through {
+        check_peer_cache_path(
+            &config.data_dir,
+            config.peer_share.as_ref().map(|p| p.store_root.as_path()),
+        )?;
+    }
     let root_directory =
         Directory::open(&config.data_dir).map_err(|error| Error::runtime(error.to_string()))?;
     let mut storage =
@@ -515,6 +552,24 @@ fn initialize_server_resources(config: &ServeConfig) -> Result<ServerResources, 
         })?
         .into_parts();
     let trusted_keys = Arc::new(trusted_keys);
+    #[cfg(unix)]
+    if config.peer_read_through {
+        if authorizer.read_visibility() != crate::cache::auth::ReadVisibility::Public
+            || trusted_keys.is_empty()
+        {
+            return Err(Error::usage(
+                "peer read-through requires public reads and trusted public keys",
+            ));
+        }
+        storage
+            .configure_advertisement_leases(
+                std::num::NonZeroU64::new(crate::store_mesh::NAR_ROUTE_TTL.as_secs()).unwrap(),
+                config.min_free_bytes,
+            )
+            .map_err(|error| {
+                Error::runtime(format!("cannot configure peer cache retention: {error}"))
+            })?;
+    }
     let source = match &config.source {
         ServeSource::FlatCache { .. } => ReadSource::FlatCache,
         #[cfg(unix)]
@@ -806,6 +861,12 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .as_ref()
             .map(|refresh| Arc::clone(&refresh.index)),
     )?;
+    let upload_policy = NarUploadPolicy::with_limits(
+        config.max_encoded_nar_bytes.get(),
+        config.max_nar_bytes.get(),
+        config.max_decoder_memory_bytes.get(),
+        config.min_free_bytes,
+    );
     let self_mdns_names = Arc::new(Mutex::new(
         config.hosting.initial_mdns_fullname().into_iter().collect(),
     ));
@@ -814,7 +875,16 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         (
             crate::cache::auth::ReadVisibility::Public,
             ReadSource::FlatCache | ReadSource::ReadThrough(_),
-        ) => Some(Arc::clone(&storage)),
+        ) => Some(crate::store_mesh::LocalCache {
+            storage: Arc::clone(&storage),
+            fill: config
+                .peer_read_through
+                .then(|| crate::store_mesh::PeerFill {
+                    keys: Arc::clone(&trusted_keys),
+                    policy: upload_policy,
+                    encoding: config.egress_compression(),
+                }),
+        }),
         (_, ReadSource::NativeStore(_)) => None,
         (crate::cache::auth::ReadVisibility::Private, _) => None,
     };
@@ -869,12 +939,6 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
 
     let min_free_bytes = config.min_free_bytes;
     let egress_compression = config.egress_compression();
-    let upload_policy = NarUploadPolicy::with_limits(
-        config.max_encoded_nar_bytes.get(),
-        config.max_nar_bytes.get(),
-        config.max_decoder_memory_bytes.get(),
-        config.min_free_bytes,
-    );
     let max_encoded_nar_bytes = config.max_encoded_nar_bytes.get();
     let max_in_flight = config.max_in_flight.get();
     metrics.configure_pressure_limits(
@@ -1150,7 +1214,7 @@ fn start_store_mesh(
     share: Option<Arc<crate::peer_share::ShareIndex>>,
     listener: SocketAddr,
     self_names: crate::discovery::hosting::SelfMdnsNames,
-    local_storage: Option<Arc<Storage>>,
+    local_storage: Option<crate::store_mesh::LocalCache>,
     metrics: Arc<crate::cache::metrics::Metrics>,
 ) -> Result<Option<crate::store_mesh::StoreMesh>, Error> {
     let Some(settings) = config.store_mesh.clone() else {
@@ -1397,6 +1461,71 @@ mod tests {
             .join()
             .expect("refresh thread");
         assert!(listener.accept().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_cache_rejects_overlapping_store_paths_including_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("store");
+        let cache = root.path().join("cache");
+        std::fs::create_dir_all(store.join("nested")).unwrap();
+        std::fs::create_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(&store, root.path().join("alias")).unwrap();
+        for path in [
+            store.clone(),
+            root.path().join("alias/nested"),
+            root.path().to_owned(),
+        ] {
+            assert!(super::check_peer_cache_path(&path, Some(&store)).is_err());
+        }
+        super::check_peer_cache_path(&cache, Some(&store)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_read_through_requires_trust_and_public_reads_before_installing_leases() {
+        use crate::cache::storage::SupportedStorageBackend;
+        use crate::config::{ServeArgs, ServeConfig};
+        use clap::{Args, Command, FromArgMatches};
+        use data_encoding::BASE64;
+        use ed25519_dalek::SigningKey;
+        let key = SigningKey::from_bytes(&[5; 32]);
+        for (private, trusted) in [(true, true), (false, false), (false, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let data = root.path().join("cache");
+            crate::operator::initialize_cache(
+                data.clone(),
+                0,
+                private,
+                SupportedStorageBackend::FLAT,
+            )
+            .unwrap();
+            if trusted {
+                std::fs::write(
+                    data.join("trusted-public-keys"),
+                    format!("peer:{}\n", BASE64.encode(key.verifying_key().as_bytes())),
+                )
+                .unwrap();
+            }
+            let matches = ServeArgs::augment_args(Command::new("serve"))
+                .try_get_matches_from([
+                    "serve",
+                    "--data-dir",
+                    data.to_str().unwrap(),
+                    "--peer-substituter-mdns",
+                    "--peer-substituter-read-through",
+                    "--min-free-bytes",
+                    "0",
+                ])
+                .unwrap();
+            let config =
+                ServeConfig::try_from(ServeArgs::from_arg_matches(&matches).unwrap()).unwrap();
+            let accepted = !private && trusted;
+            let resources = super::initialize_server_resources(&config);
+            assert_eq!(resources.is_ok(), accepted, "{:?}", resources.err());
+            assert_eq!(data.join(".narjar-advertisements").exists(), accepted);
+        }
     }
 
     #[test]

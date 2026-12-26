@@ -390,6 +390,7 @@
       (toString cfg.peerixEndpoint.stallSeconds)
     ]
     ++ lib.optionals cfg.peerSubstituter.mdns ["--peer-substituter-mdns"]
+    ++ lib.optionals cfg.peerSubstituter.readThrough ["--peer-substituter-read-through"]
     ++ lib.optionals (cfg.peerixEndpoint.stateDir != null) [
       "--peerix-endpoint-state-dir"
       cfg.peerixEndpoint.stateDir
@@ -398,7 +399,8 @@
       lib.mapAttrsToList (name: target: [
         "--store-mesh-host"
         "${name}=${target}"
-      ]) cfg.storeMesh.hosts
+      ])
+      cfg.storeMesh.hosts
     )
     ++ lib.optionals (cfg.storeMesh.listen != null) [
       "--store-mesh-listen"
@@ -690,6 +692,7 @@ in {
     };
 
     peerSubstituter = {
+      readThrough = lib.mkEnableOption "saving verified peer NARs in a dedicated public Narjar cache before returning narinfo";
       mdns = lib.mkEnableOption "mDNS cache peers for the local Nix substituter";
     };
 
@@ -929,6 +932,20 @@ in {
       {
         assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.hosts);
         message = "services.narjar.storeMesh.hosts values are private LAN or Tailscale addresses or hostnames";
+      }
+      {
+        assertion =
+          !cfg.peerSubstituter.readThrough
+          || (
+            !cfg.nativeStore.enable
+            && !cfg.edge.enable
+            && cfg.auth.readTokens == null
+            && (cfg.storeMesh.hosts != {} || cfg.peerSubstituter.mdns)
+            && isCanonicalAbsoluteDirectory cfg.dataDir
+            && !pathsOverlap cfg.dataDir "/nix/store"
+            && (!cfg.p2p.enable || !pathsOverlap cfg.dataDir cfg.p2p.storeDir)
+          );
+        message = "Peer read-through requires a dedicated public Narjar cache outside the Nix store and a mesh host or mDNS browsing.";
       }
       {
         assertion = cfg.storeMesh.listen == null || cfg.storeMesh.listen != "";

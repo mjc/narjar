@@ -590,6 +590,30 @@ With a host map or `--peer-substituter-mdns`, serve starts one loopback substitu
 
 The loopback substituter checks visible local cache entries first, then the configured mesh hosts and mDNS HTTP caches. `--peer-substituter-mdns` enables in-daemon browsing independently of `--advertise`; it defaults off. The NixOS option `services.narjar.peerSubstituter.mdns` enables the same behavior and adds `AF_NETLINK` to the service sandbox. It does not configure Nix's substituters. `GET` and `HEAD` are supported; other methods return `405`.
 
+By default the loopback substituter streams peer downloads without saving
+them. Nix can remember a successful lookup after a peer deletes the path.
+The in-memory route table cannot preserve those bytes across a restart.
+
+On a host with a dedicated public Narjar cache, set
+`services.narjar.peerSubstituter.readThrough = true;` or pass
+`--peer-substituter-read-through` to `serve`. Configure a mesh host or mDNS
+browsing and install the peers' trusted public keys in the cache. Use the
+default `flat-cache` source with either flat or chunked storage. Native-store,
+private-read and upstream edge configurations cannot enable this option.
+
+A peer narinfo lookup now downloads the NAR before returning success, even
+if Nix never asks for the body. Narjar checks the signature, size and hash,
+then publishes the NAR and its metadata in `dataDir`. The public cache can
+serve those paths to other clients. A failed fill gives Nix a cache miss.
+Narjar never imports a peer download into `/nix/store` or creates a Nix GC
+root for it.
+
+Enabling this option activates the [retention policy](#retention-and-client-caching)
+for the entire cache directory. Leases last at least 60 days plus one hour.
+The policy persists on disk after the option is switched off. GC also keeps
+older publications with no lease record. Allow enough space for these paths
+before enabling peer read-through on an existing cache.
+
 `--store-mesh-listen ADDR` serves this machine over HTTP/2 without enabling peer fetching by itself. Its `/nix-cache-info` remains separate from the loopback endpoint. `GET /{hash}.narinfo` returns an offered narinfo when the document has one relative `URL: nar/...` without a query string and declares `Compression: none`. Any `FileHash` and `FileSize` fields must match the raw NAR identity. `GET /nar/...` streams the NAR without a `Content-Length`; clients must accept a clean HTTP/2 end-of-stream. A path the share decision left out is a miss. A client is accepted only when its source address is a Tailscale address of a host in the map. A MagicDNS name is resolved at startup and again about once a minute. A lookup that fails keeps the last addresses for that name. A name that resolves to a new address stops accepting the old one. A name that has never resolved is tried again within a few seconds. `/log/` is not served.
 
 `services.narjar.storeMesh.hosts` and `services.narjar.storeMesh.listen` pass those values through to serve. An empty host map and an unset listen address leave the integration off.
