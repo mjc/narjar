@@ -37,6 +37,7 @@ mod transfer;
 mod upstream;
 use nar_stream::open_upload_reader;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_store_nar<W: std::io::Write>(
     path: &std::path::Path,
     output: W,
@@ -45,8 +46,26 @@ pub(crate) fn write_store_nar<W: std::io::Write>(
     Ok((summary.raw_sha256, summary.raw_size))
 }
 
+pub(crate) fn write_store_nar_cancellable<W: std::io::Write>(
+    path: &std::path::Path,
+    output: W,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Result<([u8; 32], u64), String> {
+    let summary = nar_stream::write_nar_with_stop(path, output, Some(stopping))
+        .map_err(|error| error.to_string())?;
+    Ok((summary.raw_sha256, summary.raw_size))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hash_store_nar(path: &std::path::Path) -> Result<([u8; 32], u64), String> {
     write_store_nar(path, std::io::sink())
+}
+
+pub(crate) fn hash_store_nar_cancellable(
+    path: &std::path::Path,
+    stopping: &std::sync::atomic::AtomicBool,
+) -> Result<([u8; 32], u64), String> {
+    write_store_nar_cancellable(path, std::io::sink(), stopping)
 }
 use payload::measure_encoded_nar;
 use plan::dependency_waves;

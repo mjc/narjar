@@ -1159,7 +1159,10 @@ fn start_peer_share(
     let Some(settings) = config.peer_share.clone() else {
         return Ok(None);
     };
-    let index = Arc::new(crate::peer_share::ShareIndex::new(settings));
+    let index = Arc::new(crate::peer_share::ShareIndex::new_with_stopping(
+        settings,
+        Arc::clone(&stopping),
+    ));
     index.populate_basenames();
     let watcher =
         match crate::peer_share::ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping))

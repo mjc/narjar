@@ -370,7 +370,7 @@ fn open_native_path_lookup_database(
         NativeStoreIssue::Database,
     )?;
     database
-        .execute("PRAGMA busy_timeout = 30000")
+        .execute("PRAGMA busy_timeout = 30000; PRAGMA cache_size = -512; PRAGMA mmap_size = 0")
         .map_err(|error| {
             NativeStoreValidationError::new(
                 NativeStoreIssue::Database,

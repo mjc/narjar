@@ -37,7 +37,7 @@ impl NixStorePath {
         &self.value
     }
 
-    fn basename(&self) -> &str {
+    pub(crate) fn basename(&self) -> &str {
         self.value
             .strip_prefix("/nix/store/")
             .expect("validated store paths retain their prefix")

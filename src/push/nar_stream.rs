@@ -3,6 +3,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use super::{NarInfoMetadata, PushError, payload::write_encoded_nar};
@@ -13,9 +14,17 @@ use narjar::object::{ContentIdentity, NarRepresentation};
 const FILE_BUFFER_SIZE: usize = 64 * 1024;
 
 pub(super) fn write_nar<W: Write>(path: &Path, output: W) -> Result<EncodeSummary, PushError> {
+    write_nar_with_stop(path, output, None)
+}
+
+pub(super) fn write_nar_with_stop<W: Write>(
+    path: &Path,
+    output: W,
+    stopping: Option<&AtomicBool>,
+) -> Result<EncodeSummary, PushError> {
     let mut encoder =
         Encoder::new(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
-    emit_path(&mut encoder, path)
+    emit_path(&mut encoder, path, stopping)
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish()
@@ -71,13 +80,28 @@ fn nar_producer_error(error: PushError) -> io::Error {
     )
 }
 
-fn emit_path<W: Write>(encoder: &mut Encoder<W>, path: &Path) -> io::Result<()> {
+fn check_stopping(stopping: Option<&AtomicBool>) -> io::Result<()> {
+    if stopping.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "NAR serialization cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_path<W: Write>(
+    encoder: &mut Encoder<W>,
+    path: &Path,
+    stopping: Option<&AtomicBool>,
+) -> io::Result<()> {
+    check_stopping(stopping)?;
     let metadata = fs::symlink_metadata(path)?;
     let file_type = metadata.file_type();
     if file_type.is_dir() {
-        emit_directory(encoder, path)
+        emit_directory(encoder, path, stopping)
     } else if file_type.is_file() {
-        emit_regular_file(encoder, path, metadata.len())
+        emit_regular_file(encoder, path, metadata.len(), stopping)
     } else if file_type.is_symlink() {
         emit_symlink(encoder, path)
     } else {
@@ -88,7 +112,11 @@ fn emit_path<W: Write>(encoder: &mut Encoder<W>, path: &Path) -> io::Result<()> 
     }
 }
 
-fn emit_directory<W: Write>(encoder: &mut Encoder<W>, path: &Path) -> io::Result<()> {
+fn emit_directory<W: Write>(
+    encoder: &mut Encoder<W>,
+    path: &Path,
+    stopping: Option<&AtomicBool>,
+) -> io::Result<()> {
     encoder
         .push(Event::BeginDirectory)
         .map_err(encode_io_error)?;
@@ -101,15 +129,21 @@ fn emit_directory<W: Write>(encoder: &mut Encoder<W>, path: &Path) -> io::Result
     });
 
     for entry in entries {
+        check_stopping(stopping)?;
         encoder
             .push(Event::Entry(entry.nar_name().as_bytes()))
             .map_err(encode_io_error)?;
-        emit_path(encoder, &path.join(entry.filesystem_name()))?;
+        emit_path(encoder, &path.join(entry.filesystem_name()), stopping)?;
     }
     encoder.push(Event::EndDirectory).map_err(encode_io_error)
 }
 
-fn emit_regular_file<W: Write>(encoder: &mut Encoder<W>, path: &Path, size: u64) -> io::Result<()> {
+fn emit_regular_file<W: Write>(
+    encoder: &mut Encoder<W>,
+    path: &Path,
+    size: u64,
+    stopping: Option<&AtomicBool>,
+) -> io::Result<()> {
     #[cfg(unix)]
     let executable =
         std::os::unix::fs::MetadataExt::mode(&fs::symlink_metadata(path)?) & 0o111 != 0;
@@ -122,6 +156,7 @@ fn emit_regular_file<W: Write>(encoder: &mut Encoder<W>, path: &Path, size: u64)
     let mut file = File::open(path)?;
     let mut buffer = [0; FILE_BUFFER_SIZE];
     loop {
+        check_stopping(stopping)?;
         let length = file.read(&mut buffer)?;
         if length == 0 {
             break;

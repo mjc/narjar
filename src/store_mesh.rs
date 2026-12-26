@@ -1542,9 +1542,9 @@ async fn serve_connection(
     let mut connection = match tokio::time::timeout(
         stall,
         h2::server::Builder::new()
-            .initial_window_size(1024 * 1024)
-            .initial_connection_window_size(4 * 1024 * 1024)
-            .max_concurrent_streams(128)
+            .initial_window_size(256 * 1024)
+            .initial_connection_window_size(1024 * 1024)
+            .max_concurrent_streams(64)
             .handshake::<_, Bytes>(io),
     )
     .await
@@ -1830,6 +1830,9 @@ async fn serve_nar(
     let Some(hash) = index.hash_for_nar_request(query) else {
         return send_status(respond, http::StatusCode::NOT_FOUND).await;
     };
+    let Some(stream_permit) = index.acquire_nar_stream_permit(stall).await else {
+        return send_status(respond, http::StatusCode::NOT_FOUND).await;
+    };
     let response = http::Response::builder()
         .status(http::StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/x-nix-nar")
@@ -1841,6 +1844,7 @@ async fn serve_nar(
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let writing = Arc::clone(&index);
     let joined = tokio::task::spawn_blocking(move || {
+        let _stream_permit = stream_permit;
         let mut writer = ChanWriter::new(tx);
         writing.write_nar(&hash, &mut writer)?;
         writer
@@ -4003,8 +4007,8 @@ where
     let (client, connection) = tokio::time::timeout_at(
         deadline,
         h2::client::Builder::new()
-            .initial_window_size(1024 * 1024)
-            .initial_connection_window_size(4 * 1024 * 1024)
+            .initial_window_size(256 * 1024)
+            .initial_connection_window_size(1024 * 1024)
             .handshake::<_, Bytes>(stream),
     )
     .await
