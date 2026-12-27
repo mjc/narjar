@@ -13,7 +13,7 @@ use narjar::object::{NarRepresentation, WireEncoding};
 use ureq::{Agent, http::StatusCode};
 
 use crate::{
-    cache::narinfo::{MAX_NARINFO_BYTES, NarInfoClaims, NarInfoMetadata},
+    cache::narinfo::{MAX_NARINFO_BYTES, NarInfoClaims, NarInfoMetadata, TrustedPublicKeys},
     error::Error,
     http_url::HttpUrl,
     operator::netrc_authorization,
@@ -25,6 +25,8 @@ mod nar_stream;
 mod payload;
 #[path = "plan.rs"]
 mod plan;
+#[path = "queue.rs"]
+mod queue;
 #[path = "root.rs"]
 mod root;
 #[path = "signing.rs"]
@@ -175,6 +177,9 @@ struct NativeCopyOptions {
     netrc_file: Option<PathBuf>,
     insecure_http: bool,
     destination_narinfo: DestinationNarinfoPolicy,
+    destination_keys: Option<TrustedPublicKeys>,
+    verify_nar: bool,
+    verify_claims: bool,
     ignore_conflicts: bool,
     compression: WireEncoding,
     timeout_seconds: NonZeroU64,
@@ -184,11 +189,32 @@ struct NativeCopyOptions {
 
 impl NativeCopyOptions {
     fn from_args(args: &Push) -> Result<Self, Error> {
+        let target = args
+            .to
+            .clone()
+            .ok_or_else(|| Error::usage("--to is required for uploading store paths"))?;
+        Self::from_args_with_target(args, target, args.verify_nar || args.drain)
+    }
+
+    fn from_args_with_target(
+        args: &Push,
+        target: HttpUrl,
+        verify_nar: bool,
+    ) -> Result<Self, Error> {
         let trusted_upstreams = TrustedUpstreams::from_configuration(
             &args.trusted_upstreams,
             &args.trusted_upstream_keys,
         )
         .map_err(Error::runtime)?;
+        let destination_keys = if args.destination_keys.is_empty() {
+            None
+        } else {
+            Some(
+                TrustedPublicKeys::parse(&args.destination_keys.join(" ")).map_err(|error| {
+                    Error::runtime(format!("invalid --destination-key: {error}"))
+                })?,
+            )
+        };
         for (name, seconds) in [
             ("--timeout-seconds", args.timeout_seconds),
             ("--response-timeout-seconds", args.response_timeout_seconds),
@@ -203,10 +229,13 @@ impl NativeCopyOptions {
             }
         }
         Ok(Self {
-            target: args.to.clone(),
+            target,
             netrc_file: args.netrc_file.clone(),
             insecure_http: args.insecure_http,
             destination_narinfo: DestinationNarinfoPolicy::from_refresh_flag(args.refresh),
+            destination_keys,
+            verify_nar,
+            verify_claims: verify_nar || args.destination_keys.iter().any(|k| !k.is_empty()),
             ignore_conflicts: args.ignore_conflicts,
             compression: args.compression,
             timeout_seconds: args.timeout_seconds,
@@ -228,8 +257,14 @@ impl PreparedPush {
 }
 
 pub(crate) fn run(args: Push) -> Result<(), Error> {
+    if queue::is_queue_mode(&args) {
+        return queue::run(args);
+    }
+    if args.paths.is_empty() {
+        return Err(Error::usage("at least one STORE_PATH is required"));
+    }
     let copy_options = NativeCopyOptions::from_args(&args)?;
-    let prepared = prepare_push(&args)?;
+    let prepared = prepare_push_paths(&args.paths, args.signing_key_file.as_deref())?;
     let worker_count = args.jobs.get().min(prepared.total_paths());
     let report = run_dependency_waves(&prepared.waves, &copy_options, args.jobs)?;
     println!(
@@ -245,12 +280,15 @@ pub(crate) fn run(args: Push) -> Result<(), Error> {
     Ok(())
 }
 
-fn prepare_push(args: &Push) -> Result<PreparedPush, Error> {
-    let (roots, mut metadata) = StoreRoots::hold_while_reading_metadata(&args.paths, |state_dir| {
-        LocalStore::open(state_dir)?.closure_paths(&args.paths)
+fn prepare_push_paths(
+    paths: &[String],
+    signing_key_file: Option<&std::path::Path>,
+) -> Result<PreparedPush, Error> {
+    let (roots, mut metadata) = StoreRoots::hold_while_reading_metadata(paths, |state_dir| {
+        LocalStore::open(state_dir)?.closure_paths(paths)
     })
     .map_err(Error::runtime)?;
-    if let Some(key_file) = args.signing_key_file.as_deref() {
+    if let Some(key_file) = signing_key_file {
         sign_metadata(key_file, &mut metadata).map_err(Error::runtime)?;
     }
     Ok(PreparedPush {
@@ -359,6 +397,9 @@ struct DestinationClient {
     agent: Agent,
     response_timeout: Duration,
     authorization: Option<String>,
+    destination_keys: Option<TrustedPublicKeys>,
+    verify_nar: bool,
+    verify_claims: bool,
 }
 
 impl DestinationClient {
@@ -372,6 +413,9 @@ impl DestinationClient {
             agent,
             response_timeout,
             authorization,
+            destination_keys: options.destination_keys.clone(),
+            verify_nar: options.verify_nar,
+            verify_claims: options.verify_claims,
         })
     }
 
@@ -440,17 +484,29 @@ impl DestinationClient {
         )?;
         match response {
             transfer::GetResponse::Found(body) => {
-                let state = match NarInfoClaims::parse_external_narinfo(info.claims().store(), body)
-                {
-                    Ok(claims) => {
-                        if claims.store_path() == info.claims().store_path() {
-                            DestinationNarinfoState::Present
-                        } else {
-                            DestinationNarinfoState::DifferentStorePath
+                let state =
+                    match NarInfoClaims::parse_external_transport(info.claims().store(), &body) {
+                        Ok((claims, _payload, download_url)) => {
+                            let claims_mismatch = if self.verify_claims {
+                                info.claims().compare_logical_claims(&claims).is_err()
+                            } else {
+                                claims.store_path() != info.claims().store_path()
+                            };
+                            if claims_mismatch {
+                                DestinationNarinfoState::DifferentStorePath
+                            } else if self.destination_keys.as_ref().is_some_and(|keys| {
+                                keys.verify_external_narinfo(info.claims().store(), body)
+                                    .is_err()
+                            }) {
+                                DestinationNarinfoState::DifferentStorePath
+                            } else if self.verify_nar && !self.is_nar_fetchable(&download_url)? {
+                                DestinationNarinfoState::Missing
+                            } else {
+                                DestinationNarinfoState::Present
+                            }
                         }
-                    }
-                    Err(_) => DestinationNarinfoState::Unusable,
-                };
+                        Err(_) => DestinationNarinfoState::Unusable,
+                    };
                 Ok(state)
             }
             transfer::GetResponse::Missing => Ok(DestinationNarinfoState::Missing),
@@ -460,6 +516,18 @@ impl DestinationClient {
             )
             .into()),
         }
+    }
+
+    fn is_nar_fetchable(&self, download_url: &str) -> Result<bool, PushError> {
+        let trimmed = download_url.trim_start_matches('/');
+        let segments = trimmed.split('/').collect::<Vec<_>>();
+        if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+            return Ok(false);
+        }
+        let url = self.base_url.endpoint(&segments);
+        let status =
+            transfer::head_or_range_status(&self.agent, &url, self.authorization.as_deref())?;
+        Ok(status.is_success() || status == StatusCode::PARTIAL_CONTENT)
     }
 }
 
@@ -697,6 +765,9 @@ mod tests {
                     compression,
                     timeout_seconds: NonZeroU64::new(5).unwrap(),
                     response_timeout_seconds: NonZeroU64::new(600).unwrap(),
+                    destination_keys: None,
+                    verify_nar: false,
+                    verify_claims: false,
                     trusted_upstreams: TrustedUpstreams::from_configuration(&[], &[]).unwrap(),
                 };
                 let client = DestinationClient {
@@ -708,6 +779,9 @@ mod tests {
                         .into(),
                     response_timeout: Duration::from_secs(600),
                     authorization: None,
+                    destination_keys: None,
+                    verify_nar: false,
+                    verify_claims: false,
                 };
                 let lookup = CacheLookup::new(
                     &client,
@@ -810,6 +884,9 @@ mod tests {
             agent,
             response_timeout: Duration::from_secs(600),
             authorization: None,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: false,
         };
         let result = client.accept_upload_response(
             super::UploadArtifact::Narinfo,
@@ -824,6 +901,157 @@ mod tests {
         server
             .join()
             .expect("narinfo verification server should exit");
+    }
+
+    #[test]
+    fn narinfo_state_rejects_mismatched_nar_hash_and_untrusted_sig_and_checks_head() {
+        use crate::cache::narinfo::TrustedPublicKeys;
+        use narjar::object::{NarHash, NarIdentity, NarSize};
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let info = test_narinfo_metadata(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-package",
+            Vec::new(),
+        );
+        let wrong_info = NarInfoMetadata::from_store_metadata(
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-package".to_owned(),
+            None,
+            None,
+            NarIdentity::new(
+                NarHash::parse("11nvfd133isi40l4id6if932mbwc7mxgwxd8x625xqhjdz6mpzai").unwrap(),
+                NarSize::new(289_656),
+            ),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let wrong_body = wrong_info
+            .serialize(NarRepresentation::Raw(wrong_info.claims().identity()))
+            .unwrap();
+        let ok_body = info
+            .serialize(NarRepresentation::Raw(info.claims().identity()))
+            .unwrap();
+
+        // 1. Mismatched NarHash with matching StorePath must classify as conflict.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body_clone = wrong_body.clone();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            let _ = s.read(&mut buf).unwrap();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            )
+            .unwrap();
+            s.write_all(&body_clone).unwrap();
+        });
+        let client = DestinationClient {
+            base_url: http_url(format!("http://{address}")),
+            agent: Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            response_timeout: Duration::from_secs(5),
+            authorization: None,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: true,
+        };
+        assert_eq!(
+            client.narinfo_state(&info).unwrap(),
+            super::DestinationNarinfoState::DifferentStorePath
+        );
+        server.join().unwrap();
+
+        // 2. Untrusted signature when destination_keys is configured must classify as conflict.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body_clone = ok_body.clone();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0; 1024];
+            let _ = s.read(&mut buf).unwrap();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            )
+            .unwrap();
+            s.write_all(&body_clone).unwrap();
+        });
+        let trusted =
+            TrustedPublicKeys::parse("dest-key:kX6jGri7uReYkBEkk5jS440o6se9HE2B3LHfDhR/egE=")
+                .unwrap();
+        let client = DestinationClient {
+            base_url: http_url(format!("http://{address}")),
+            agent: Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            response_timeout: Duration::from_secs(5),
+            authorization: None,
+            destination_keys: Some(trusted),
+            verify_nar: false,
+            verify_claims: true,
+        };
+        assert_eq!(
+            client.narinfo_state(&info).unwrap(),
+            super::DestinationNarinfoState::DifferentStorePath
+        );
+        server.join().unwrap();
+
+        // 3. Matching narinfo with unfetchable NAR (HEAD 404) must classify as Missing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body_clone = ok_body.clone();
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if idx == 0 {
+                    assert!(req.starts_with("GET /0123456789abcdfghijklmnpqrsvwxyz.narinfo"));
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_clone.len()
+                    )
+                    .unwrap();
+                    s.write_all(&body_clone).unwrap();
+                } else {
+                    assert!(req.starts_with("HEAD /nar/"));
+                    s.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                }
+            }
+        });
+        let client = DestinationClient {
+            base_url: http_url(format!("http://{address}")),
+            agent: Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into(),
+            response_timeout: Duration::from_secs(5),
+            authorization: None,
+            destination_keys: None,
+            verify_nar: true,
+            verify_claims: true,
+        };
+        assert_eq!(
+            client.narinfo_state(&info).unwrap(),
+            super::DestinationNarinfoState::Missing
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -864,6 +1092,9 @@ mod tests {
                 .into(),
             response_timeout: Duration::from_secs(600),
             authorization: None,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: false,
         };
 
         let error = client
@@ -1001,6 +1232,9 @@ mod tests {
                     .into(),
                 response_timeout: Duration::from_secs(600),
                 authorization: Some("dGVzdDp0b2tlbg==".to_owned()),
+                destination_keys: None,
+                verify_nar: false,
+                verify_claims: false,
             };
             let upstreams = TrustedUpstreams::from_configuration(&[], &[]).unwrap();
             let lookup =
@@ -1077,6 +1311,9 @@ mod tests {
                 .into(),
             response_timeout: Duration::from_secs(600),
             authorization: None,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: false,
         };
         let lookup = CacheLookup::new(&client, DestinationNarinfoPolicy::ReuseExisting, &upstreams);
         let result = lookup.classify(&info);

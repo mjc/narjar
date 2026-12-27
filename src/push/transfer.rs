@@ -17,7 +17,7 @@ const MAX_IGNORED_RESPONSE_BODY_BYTES: u64 = 64 * 1024;
 type Response = ureq::http::Response<ureq::Body>;
 
 #[derive(Clone, Copy)]
-pub(super) enum LookupPurpose {
+pub(crate) enum LookupPurpose {
     Destination,
     UpstreamProbe,
 }
@@ -25,6 +25,7 @@ pub(super) enum LookupPurpose {
 #[derive(Clone, Copy)]
 enum RequestKind {
     Get(LookupPurpose),
+    Head,
     Put,
 }
 
@@ -37,7 +38,7 @@ struct RetryState {
 impl RetryState {
     fn new(kind: RequestKind) -> Self {
         let (status, gateway, transport) = match kind {
-            RequestKind::Get(LookupPurpose::Destination) => (2, 7, 2),
+            RequestKind::Get(LookupPurpose::Destination) | RequestKind::Head => (2, 7, 2),
             RequestKind::Get(LookupPurpose::UpstreamProbe) => (0, 0, 0),
             RequestKind::Put => (2, 2, 0),
         };
@@ -89,23 +90,24 @@ impl RequestKind {
         match (self, response.status()) {
             (_, StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT)
             | (
-                Self::Get(_),
+                Self::Get(_) | Self::Head,
                 StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER,
             ) => resolve_response_redirect(self, url, response, redirects).map(Some),
-            (Self::Get(_) | Self::Put, _) => Ok(None),
+            (Self::Get(_) | Self::Head | Self::Put, _) => Ok(None),
         }
     }
 
     fn method(self) -> ureq::http::Method {
         match self {
             Self::Get(_) => ureq::http::Method::GET,
+            Self::Head => ureq::http::Method::HEAD,
             Self::Put => ureq::http::Method::PUT,
         }
     }
 
     fn restart_after_delay(self, original: &HttpUrl, current: &mut HttpUrl, delay: Duration) {
         match self {
-            Self::Get(_) => current.clone_from(original),
+            Self::Get(_) | Self::Head => current.clone_from(original),
             Self::Put => {}
         }
         thread::sleep(delay);
@@ -113,7 +115,7 @@ impl RequestKind {
 
     fn discard_redirect_body(self, url: &HttpUrl, response: Response) -> Result<(), PushError> {
         match self {
-            Self::Get(_) => Ok(()),
+            Self::Get(_) | Self::Head => Ok(()),
             Self::Put => finish_upload_response(url, response).map(|_| ()),
         }
     }
@@ -181,7 +183,38 @@ pub(super) fn request_status(
     })
 }
 
-pub(super) fn get_bounded(
+pub(crate) fn head_or_range_status(
+    agent: &Agent,
+    url: &HttpUrl,
+    authorization: Option<&str>,
+) -> Result<StatusCode, PushError> {
+    let (_, response) = send_with_retries(RequestKind::Head, url, |request_url| {
+        crate::http_client::get_retrying_stale_reset(|| {
+            configure_request(agent.head(request_url.as_str()), authorization, None).call()
+        })
+        .map_err(|error| format!("HEAD {request_url} failed: {error}").into())
+    })?;
+    let status = response.status();
+    if status != StatusCode::METHOD_NOT_ALLOWED && status != StatusCode::NOT_IMPLEMENTED {
+        return Ok(status);
+    }
+    drop(response);
+    let (_, response) = send_with_retries(
+        RequestKind::Get(LookupPurpose::Destination),
+        url,
+        |request_url| {
+            crate::http_client::get_retrying_stale_reset(|| {
+                configure_request(agent.get(request_url.as_str()), authorization, None)
+                    .header("Range", "bytes=0-0")
+                    .call()
+            })
+            .map_err(|error| format!("GET {request_url} (Range) failed: {error}").into())
+        },
+    )?;
+    Ok(response.status())
+}
+
+pub(crate) fn get_bounded(
     agent: &Agent,
     url: &HttpUrl,
     authorization: Option<&str>,

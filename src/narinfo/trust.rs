@@ -19,7 +19,7 @@ use super::{
 
 const MAX_TRUST_FILE_BYTES: u64 = 1024 * 1024;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TrustedPublicKeys(BTreeMap<String, VerifyingKey>);
 
 impl TrustedPublicKeys {
