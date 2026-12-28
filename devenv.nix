@@ -4,6 +4,9 @@ let
   fuzzToolchain = pkgs.rust-bin.nightly.latest.default;
 in
 {
+  # The C module already includes clangd. ccls fails with Clang 23.
+  languages.c.lsp.enable = false;
+
   languages.rust = {
     enable = true;
     toolchainFile = ./rust-toolchain.toml;
@@ -24,7 +27,7 @@ in
     # cargo-fuzz requires nightly-only compiler flags. Keep this snapshot
     # separate from the stable toolchain used for normal builds.
     fuzzToolchain
-  ] ++ lib.optionals stdenv.isLinux [
+  ] ++ lib.optionals stdenv.hostPlatform.isLinux [
     util-linux
     perf
     inferno
