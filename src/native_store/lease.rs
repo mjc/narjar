@@ -168,7 +168,10 @@ impl NativeStoreLease {
             .state
             .lock()
             .map_err(|_| NativeStoreLeaseError::Poisoned)?;
-        if !state.record_paths.contains(&self.record_path) {
+        let Some(digest) = lease_record_digest(&self.record_path) else {
+            return Err(NativeStoreLeaseError::InvalidRecord);
+        };
+        if !state.record_paths.contains(&digest) {
             return Err(NativeStoreLeaseError::InvalidRecord);
         }
         let _cross_process_lock = SidecarLock::acquire(&self.roots_dir)?;
@@ -214,8 +217,8 @@ struct LeaseManagerState {
     record_scan: Option<RecordPathScan>,
     capacity_rejections: u64,
     expired_released: u64,
-    record_paths: BTreeSet<PathBuf>,
-    cleanup_cursor: Option<PathBuf>,
+    record_paths: BTreeSet<[u8; 32]>,
+    cleanup_cursor: Option<[u8; 32]>,
 }
 
 enum RecordPathIndex {
@@ -261,33 +264,37 @@ impl RecordPathIndex {
 }
 
 impl LeaseManagerState {
-    fn cleanup_candidates(&mut self, limit: usize) -> Vec<PathBuf> {
-        let candidates: Vec<_> = match self.cleanup_cursor.as_ref() {
+    fn cleanup_candidates(&mut self, roots_dir: &Path, limit: usize) -> Vec<PathBuf> {
+        let digests: Vec<[u8; 32]> = match self.cleanup_cursor.as_ref() {
             Some(cursor) => self
                 .record_paths
-                .range::<PathBuf, _>((
+                .range::<[u8; 32], _>((
                     std::ops::Bound::Excluded(cursor),
                     std::ops::Bound::Unbounded,
                 ))
-                .chain(self.record_paths.range::<PathBuf, _>(..=cursor))
+                .chain(self.record_paths.range::<[u8; 32], _>(..=cursor))
                 .take(limit)
-                .cloned()
+                .copied()
                 .collect(),
-            None => self.record_paths.iter().take(limit).cloned().collect(),
+            None => self.record_paths.iter().take(limit).copied().collect(),
         };
-        self.cleanup_cursor = candidates
-            .last()
-            .cloned()
-            .or_else(|| self.cleanup_cursor.clone());
-        candidates
+        self.cleanup_cursor = digests.last().copied().or(self.cleanup_cursor);
+        digests
+            .into_iter()
+            .map(|digest| record_path_for_digest(roots_dir, &digest))
+            .collect()
     }
 
     fn record_removed(&mut self, path: &Path) {
-        self.record_paths.remove(path);
+        if let Some(digest) = lease_record_digest(path) {
+            self.record_paths.remove(&digest);
+        }
     }
 
-    fn record_added(&mut self, path: PathBuf) {
-        self.record_paths.insert(path);
+    fn record_added(&mut self, path: &Path) {
+        if let Some(digest) = lease_record_digest(path) {
+            self.record_paths.insert(digest);
+        }
     }
 }
 
@@ -460,7 +467,7 @@ impl NativeStoreLeaseManager {
                     )?;
                     expiry
                 };
-                state.record_added(paths.record.clone());
+                state.record_added(&paths.record);
                 Ok(renewed_expiry)
             }
             PersistedLeaseState::Pending => Err(NativeStoreLeaseError::InvalidRecord),
@@ -800,12 +807,13 @@ impl NativeStoreLeaseManager {
         let _gc_read_lock = self.acquire_gc_read_lock()?;
         remove_stale_temporary_records(&self.roots_dir)?;
         remove_empty_orphan_lease_directories(&self.roots_dir)?;
-        let record_paths = read_record_paths(&self.roots_dir)?;
-        state.record_paths = record_paths.iter().cloned().collect();
+        let record_digests = read_record_digests(&self.roots_dir)?;
+        state.record_paths = record_digests.iter().copied().collect();
         let capacity = read_capacity_record(&self.roots_dir)?;
         state.record_index.refresh(capacity.generation);
         let mut cleanup_remaining = MAX_EXPIRY_CLEANUP_PER_CALL;
-        record_paths.into_iter().try_for_each(|record_path| {
+        record_digests.into_iter().try_for_each(|digest| {
+            let record_path = record_path_for_digest(&self.roots_dir, &digest);
             self.recover_record_at_path(&record_path, now, &mut cleanup_remaining, state)
         })?;
 
@@ -1046,7 +1054,7 @@ impl NativeStoreLeaseManager {
             &paths.record,
             &LeaseRecord::pending(path, pending_expiry),
         )?;
-        state.record_added(paths.record.clone());
+        state.record_added(&paths.record);
         let current_path = NativeStorePath::validate(&self.store_dir, &path.absolute_path)?;
         if current_path != *path {
             return Err(NativeStoreLeaseError::InvalidStorePath);
@@ -1150,7 +1158,7 @@ impl NativeStoreLeaseManager {
         (|| {
             let _gc_read_lock = self.acquire_gc_read_lock()?;
             state
-                .cleanup_candidates(maximum_to_remove)
+                .cleanup_candidates(&self.roots_dir, maximum_to_remove)
                 .into_iter()
                 .try_for_each(|record_path| {
                     let Some(record) = read_optional_record(&record_path, &self.store_dir)? else {
@@ -1308,46 +1316,47 @@ fn set_flock_lock_with_mode(
     lock_file(file, lock_mode).map_err(NativeStoreLeaseError::Io)
 }
 
-fn read_record_paths(roots_dir: &Path) -> Result<Vec<PathBuf>, NativeStoreLeaseError> {
+fn read_record_digests(roots_dir: &Path) -> Result<Vec<[u8; 32]>, NativeStoreLeaseError> {
     fs::read_dir(roots_dir)
         .map_err(NativeStoreLeaseError::Io)?
-        .try_fold(Vec::new(), |mut paths, entry| {
+        .try_fold(Vec::new(), |mut digests, entry| {
             let entry = entry.map_err(NativeStoreLeaseError::Io)?;
-            if let Some(path) = record_path_from_directory_entry(entry)? {
-                paths.push(path);
+            if let Some(digest) = record_digest_from_directory_entry(entry)? {
+                digests.push(digest);
             }
-            Ok(paths)
+            Ok(digests)
         })
 }
 
 fn read_record_path_batch(
     entries: &mut fs::ReadDir,
     maximum_entries: usize,
-) -> Result<(Vec<PathBuf>, bool), NativeStoreLeaseError> {
-    let (paths, entries_read) = std::iter::from_fn(|| entries.next())
+) -> Result<(Vec<[u8; 32]>, bool), NativeStoreLeaseError> {
+    let (digests, entries_read) = std::iter::from_fn(|| entries.next())
         .take(maximum_entries)
-        .try_fold((Vec::new(), 0), |(mut paths, entries_read), entry| {
+        .try_fold((Vec::new(), 0), |(mut digests, entries_read), entry| {
             let entry = entry.map_err(NativeStoreLeaseError::Io)?;
-            if let Some(path) = record_path_from_directory_entry(entry)? {
-                paths.push(path);
+            if let Some(digest) = record_digest_from_directory_entry(entry)? {
+                digests.push(digest);
             }
-            Ok::<_, NativeStoreLeaseError>((paths, entries_read + 1))
+            Ok::<_, NativeStoreLeaseError>((digests, entries_read + 1))
         })?;
-    Ok((paths, entries_read < maximum_entries))
+    Ok((digests, entries_read < maximum_entries))
 }
 
-fn record_path_from_directory_entry(
+fn record_digest_from_directory_entry(
     entry: fs::DirEntry,
-) -> Result<Option<PathBuf>, NativeStoreLeaseError> {
-    if !is_lease_directory_name(&entry.file_name()) {
+) -> Result<Option<[u8; 32]>, NativeStoreLeaseError> {
+    let file_name = entry.file_name();
+    let Some(digest) = parse_lease_directory_digest(&file_name) else {
         return Ok(None);
-    }
+    };
     let directory = entry.path();
     match fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.is_dir() => {
             let record = directory.join(RECORD_FILE);
             match fs::symlink_metadata(&record) {
-                Ok(_) => Ok(Some(record)),
+                Ok(_) => Ok(Some(digest)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(NativeStoreLeaseError::Io(error)),
             }
@@ -1362,7 +1371,7 @@ fn remove_empty_orphan_lease_directories(roots_dir: &Path) -> Result<(), NativeS
     let orphan_directories = fs::read_dir(roots_dir)
         .map_err(NativeStoreLeaseError::Io)?
         .filter_map(|entry| match entry {
-            Ok(entry) if is_lease_directory_name(&entry.file_name()) => {
+            Ok(entry) if parse_lease_directory_digest(&entry.file_name()).is_some() => {
                 let directory = entry.path();
                 match fs::symlink_metadata(&directory) {
                     Ok(metadata) if metadata.is_dir() => {}
@@ -1399,12 +1408,25 @@ fn remove_empty_orphan_lease_directories(roots_dir: &Path) -> Result<(), NativeS
     Ok(())
 }
 
-fn is_lease_directory_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
-        name.strip_prefix(LEASE_PREFIX).is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-    })
+fn parse_lease_directory_digest(name: &std::ffi::OsStr) -> Option<[u8; 32]> {
+    let hex = name.to_str()?.strip_prefix(LEASE_PREFIX)?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut digest = [0u8; 32];
+    HEXLOWER.decode_mut(hex.as_bytes(), &mut digest).ok()?;
+    Some(digest)
+}
+
+fn lease_record_digest(record_path: &Path) -> Option<[u8; 32]> {
+    let parent_name = record_path.parent()?.file_name()?;
+    parse_lease_directory_digest(parent_name)
+}
+
+fn record_path_for_digest(roots_dir: &Path, digest: &[u8; 32]) -> PathBuf {
+    roots_dir
+        .join(format!("{LEASE_PREFIX}{}", HEXLOWER.encode(digest)))
+        .join(RECORD_FILE)
 }
 
 fn read_optional_record(
@@ -2515,7 +2537,12 @@ mod tests {
             .enumerate()
             .skip(MAX_EXPIRY_CLEANUP_PER_CALL)
             .filter_map(|(_, entry)| entry.ok())
-            .filter_map(|entry| record_path_from_directory_entry(entry).ok().flatten())
+            .filter_map(|entry| {
+                record_digest_from_directory_entry(entry)
+                    .ok()
+                    .flatten()
+                    .map(|digest| record_path_for_digest(&fixture.roots_dir, &digest))
+            })
             .find(|record_path| {
                 seeded_paths
                     .iter()
@@ -3316,7 +3343,7 @@ mod tests {
         {
             let mut state = fixture.manager.lock_state().expect("lease state");
             // A bounded cross-manager refresh has not reached this live record.
-            state.record_paths.remove(&paths.record);
+            state.record_removed(&paths.record);
             state.record_index = RecordPathIndex::NeedsRefresh(0);
             fixture
                 .manager

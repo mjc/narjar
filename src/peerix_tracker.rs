@@ -28,6 +28,7 @@ pub(crate) const DEFAULT_UPSTREAM: &str = "https://sophronesis.dev/peerix";
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HASHES: usize = 200_000;
+const MAX_TOTAL_PACKAGES: usize = 250_000;
 const MAX_TRACKED_ROWS: usize = 10_000;
 const MAX_TOKEN_LEN: usize = 256;
 const MAX_RELAY_URL_LEN: usize = 512;
@@ -51,10 +52,116 @@ pub(crate) struct Tracker {
 struct State {
     local_peers: HashMap<String, PeerRow>,
     learned_peers: HashMap<String, PeerRow>,
-    local_packages: HashMap<String, HashSet<String>>,
+    local_packages: HashMap<String, HashSet<StoreHash>>,
+    total_packages: usize,
     learned_providers: HashMap<String, Vec<ProviderRow>>,
     local_iroh: HashMap<String, IrohRow>,
     learned_iroh: HashMap<String, IrohRow>,
+}
+
+impl State {
+    fn prune_expired_local_peers(&mut self, now: SystemTime) {
+        let expired: Vec<String> = self
+            .local_peers
+            .iter()
+            .filter(|(_, row)| !is_fresh(row.last_seen, now))
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for peer_id in expired {
+            self.local_peers.remove(&peer_id);
+            if let Some(removed) = self.local_packages.remove(&peer_id) {
+                self.total_packages = self.total_packages.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn replace_packages(
+        &mut self,
+        peer_id: String,
+        hashes: Vec<StoreHash>,
+        max_hashes: usize,
+        max_total: usize,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let next: HashSet<StoreHash> = hashes.into_iter().collect();
+        if next.len() > max_hashes {
+            return Err((StatusCode::BAD_REQUEST, "too many hashes"));
+        }
+        let existing_len = self.local_packages.get(&peer_id).map_or(0, HashSet::len);
+        if next.is_empty() {
+            if self.local_packages.remove(&peer_id).is_some() {
+                self.total_packages = self.total_packages.saturating_sub(existing_len);
+            }
+            return Ok(());
+        }
+        if !self.local_packages.contains_key(&peer_id)
+            && self.local_packages.len() >= MAX_TRACKED_ROWS
+        {
+            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        let projected_total = self
+            .total_packages
+            .saturating_sub(existing_len)
+            .saturating_add(next.len());
+        if projected_total > max_total {
+            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        self.total_packages = projected_total;
+        self.local_packages.insert(peer_id, next);
+        Ok(())
+    }
+
+    fn apply_delta(
+        &mut self,
+        peer_id: String,
+        added: Vec<StoreHash>,
+        removed: Vec<StoreHash>,
+        max_hashes: usize,
+        max_total: usize,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        let removing: HashSet<StoreHash> = removed.into_iter().collect();
+        let adding: HashSet<StoreHash> = added.into_iter().collect();
+        let existing = self.local_packages.get(&peer_id);
+        let existing_len = existing.map_or(0, HashSet::len);
+        let removed_hits = existing
+            .map(|set| removing.iter().filter(|hash| set.contains(*hash)).count())
+            .unwrap_or(0);
+        let kept_len = existing_len.saturating_sub(removed_hits);
+        let added_new = adding
+            .iter()
+            .filter(|hash| {
+                removing.contains(*hash) || !existing.is_some_and(|set| set.contains(*hash))
+            })
+            .count();
+        let next_len = kept_len.saturating_add(added_new);
+        if next_len > max_hashes {
+            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        if next_len == 0 {
+            if self.local_packages.remove(&peer_id).is_some() {
+                self.total_packages = self.total_packages.saturating_sub(existing_len);
+            }
+            return Ok(());
+        }
+        if existing.is_none() && self.local_packages.len() >= MAX_TRACKED_ROWS {
+            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        let projected_total = self
+            .total_packages
+            .saturating_sub(existing_len)
+            .saturating_add(next_len);
+        if projected_total > max_total {
+            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        let packages = self.local_packages.entry(peer_id).or_default();
+        for hash in removing {
+            packages.remove(&hash);
+        }
+        for hash in adding {
+            packages.insert(hash);
+        }
+        self.total_packages = projected_total;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -130,6 +237,7 @@ impl Tracker {
         let iroh = get(iroh_url);
         let mut errors = Vec::new();
         let mut state = self.lock();
+        state.prune_expired_local_peers(now);
         match peers {
             Ok(bytes) => match parse_peer_list(&bytes, now) {
                 Ok(rows) => state.learned_peers = rows,
@@ -179,8 +287,12 @@ impl Tracker {
             Action::IrohAnnounce => self.post_json(&mut request, |tracker, request, body| {
                 tracker.announce_iroh(request, &body, SystemTime::now())
             }),
-            Action::Batch => self.post_json(&mut request, |tracker, _, body| tracker.batch(&body)),
-            Action::Delta => self.post_json(&mut request, |tracker, _, body| tracker.delta(&body)),
+            Action::Batch => self.post_json(&mut request, |tracker, _, body| {
+                tracker.batch(&body, SystemTime::now())
+            }),
+            Action::Delta => self.post_json(&mut request, |tracker, _, body| {
+                tracker.delta(&body, SystemTime::now())
+            }),
             Action::Peers => Outcome::Json(StatusCode::OK, self.peers_document(SystemTime::now())),
             Action::IrohPeers => {
                 Outcome::Json(StatusCode::OK, self.iroh_document(SystemTime::now()))
@@ -241,24 +353,21 @@ impl Tracker {
         peer_id: String,
         addr: String,
         port: u16,
-        packages: Option<Vec<String>>,
+        packages: Option<Vec<StoreHash>>,
         libp2p_peer_id: Option<String>,
         now: SystemTime,
     ) -> Result<(), (StatusCode, &'static str)> {
         let mut state = self.lock();
+        state.prune_expired_local_peers(now);
         if !state.local_peers.contains_key(&peer_id) && state.local_peers.len() >= MAX_TRACKED_ROWS
         {
             return Err((StatusCode::BAD_REQUEST, "tracker is full"));
         }
-        let replacing_packages = packages.as_ref().is_some_and(|hashes| !hashes.is_empty());
-        if replacing_packages
-            && !state.local_packages.contains_key(&peer_id)
-            && state.local_packages.len() >= MAX_TRACKED_ROWS
-        {
-            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        if let Some(hashes) = packages.filter(|hashes| !hashes.is_empty()) {
+            state.replace_packages(peer_id.clone(), hashes, MAX_HASHES, MAX_TOTAL_PACKAGES)?;
         }
         state.local_peers.insert(
-            peer_id.clone(),
+            peer_id,
             PeerRow {
                 addr,
                 port,
@@ -266,11 +375,6 @@ impl Tracker {
                 libp2p_peer_id,
             },
         );
-        if let Some(hashes) = packages.filter(|hashes| !hashes.is_empty()) {
-            state
-                .local_packages
-                .insert(peer_id, hashes.into_iter().collect());
-        }
         Ok(())
     }
 
@@ -305,7 +409,17 @@ impl Tracker {
         Ok(json!({"status": "ok"}))
     }
 
-    fn batch(&self, body: &Value) -> Result<Value, (StatusCode, &'static str)> {
+    fn batch(&self, body: &Value, now: SystemTime) -> Result<Value, (StatusCode, &'static str)> {
+        self.batch_with_limits(body, now, MAX_HASHES, MAX_TOTAL_PACKAGES)
+    }
+
+    fn batch_with_limits(
+        &self,
+        body: &Value,
+        now: SystemTime,
+        max_hashes: usize,
+        max_total: usize,
+    ) -> Result<Value, (StatusCode, &'static str)> {
         let peer_id = required_token(body.get("peer_id"))
             .ok_or((StatusCode::BAD_REQUEST, "peer_id required"))?;
         let hashes = match body.get("hashes") {
@@ -314,18 +428,22 @@ impl Tracker {
         };
         let count = hashes.len();
         let mut state = self.lock();
-        if !state.local_packages.contains_key(&peer_id)
-            && state.local_packages.len() >= MAX_TRACKED_ROWS
-        {
-            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
-        }
-        state
-            .local_packages
-            .insert(peer_id, hashes.into_iter().collect());
+        state.prune_expired_local_peers(now);
+        state.replace_packages(peer_id, hashes, max_hashes, max_total)?;
         Ok(json!({"status": "ok", "count": count}))
     }
 
-    fn delta(&self, body: &Value) -> Result<Value, (StatusCode, &'static str)> {
+    fn delta(&self, body: &Value, now: SystemTime) -> Result<Value, (StatusCode, &'static str)> {
+        self.delta_with_limits(body, now, MAX_HASHES, MAX_TOTAL_PACKAGES)
+    }
+
+    fn delta_with_limits(
+        &self,
+        body: &Value,
+        now: SystemTime,
+        max_hashes: usize,
+        max_total: usize,
+    ) -> Result<Value, (StatusCode, &'static str)> {
         let peer_id = required_token(body.get("peer_id"))
             .ok_or((StatusCode::BAD_REQUEST, "peer_id required"))?;
         let added = match body.get("added") {
@@ -339,18 +457,8 @@ impl Tracker {
         let added_count = added.len();
         let removed_count = removed.len();
         let mut state = self.lock();
-        if !state.local_packages.contains_key(&peer_id)
-            && state.local_packages.len() >= MAX_TRACKED_ROWS
-        {
-            return Err((StatusCode::BAD_REQUEST, "tracker is full"));
-        }
-        let packages = state.local_packages.entry(peer_id).or_default();
-        for hash in &removed {
-            packages.remove(hash);
-        }
-        for hash in added {
-            packages.insert(hash);
-        }
+        state.prune_expired_local_peers(now);
+        state.apply_delta(peer_id, added, removed, max_hashes, max_total)?;
         Ok(json!({
             "status": "ok",
             "added": added_count,
@@ -430,17 +538,19 @@ impl Tracker {
                 }
             }
         }
-        for (peer_id, hashes) in &state.local_packages {
-            if !hashes.contains(hash) {
-                continue;
+        if let Ok(parsed_hash) = StoreHash::parse(hash) {
+            for (peer_id, hashes) in &state.local_packages {
+                if !hashes.contains(&parsed_hash) {
+                    continue;
+                }
+                let Some(row) = state.local_peers.get(peer_id) else {
+                    continue;
+                };
+                if !is_fresh(row.last_seen, now) {
+                    continue;
+                }
+                providers.insert(peer_id.clone(), provider_json(peer_id, row));
             }
-            let Some(row) = state.local_peers.get(peer_id) else {
-                continue;
-            };
-            if !is_fresh(row.last_seen, now) {
-                continue;
-            }
-            providers.insert(peer_id.clone(), provider_json(peer_id, row));
         }
         let mut providers: Vec<_> = providers.into_values().collect();
         providers.sort_by(|left, right| peer_field(left).cmp(peer_field(right)));
@@ -666,14 +776,14 @@ fn learned_direct_addrs(value: Option<&Value>) -> Vec<String> {
 
 fn optional_hash_list(
     value: Option<&Value>,
-) -> Result<Option<Vec<String>>, (StatusCode, &'static str)> {
+) -> Result<Option<Vec<StoreHash>>, (StatusCode, &'static str)> {
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(value) => parse_hash_list(value).map(Some),
     }
 }
 
-fn parse_hash_list(value: &Value) -> Result<Vec<String>, (StatusCode, &'static str)> {
+fn parse_hash_list(value: &Value) -> Result<Vec<StoreHash>, (StatusCode, &'static str)> {
     let Some(list) = value.as_array() else {
         return Err((StatusCode::BAD_REQUEST, "hashes must be a list"));
     };
@@ -687,7 +797,7 @@ fn parse_hash_list(value: &Value) -> Result<Vec<String>, (StatusCode, &'static s
         };
         let hash =
             StoreHash::parse(text).map_err(|_| (StatusCode::BAD_REQUEST, "invalid store hash"))?;
-        hashes.push(hash.as_str().to_owned());
+        hashes.push(hash);
     }
     Ok(hashes)
 }
@@ -1133,7 +1243,7 @@ mod tests {
                 "local".to_owned(),
                 "203.0.113.10".to_owned(),
                 1,
-                Some(vec![HASH.to_owned()]),
+                Some(vec![super::StoreHash::parse(HASH).unwrap()]),
                 None,
                 seen + Duration::from_secs(60),
             )
@@ -1297,7 +1407,7 @@ mod tests {
                 "peer".to_owned(),
                 "203.0.113.4".to_owned(),
                 1,
-                Some(vec![HASH.to_owned()]),
+                Some(vec![super::StoreHash::parse(HASH).unwrap()]),
                 None,
                 SystemTime::now(),
             )
@@ -1305,7 +1415,10 @@ mod tests {
         let mut hashes = vec![Value::from(HASH); MAX_HASHES];
         hashes.push(Value::from(OTHER));
         let error = tracker
-            .batch(&json!({"peer_id":"peer","hashes":hashes}))
+            .batch(
+                &json!({"peer_id":"peer","hashes":hashes}),
+                SystemTime::now(),
+            )
             .unwrap_err();
         assert_eq!(error.1, "too many hashes");
         assert_eq!(
@@ -1657,5 +1770,81 @@ mod tests {
         };
         assert_eq!(settings.upstream.as_str(), "https://example.test/peerix");
         assert_eq!(settings.timeout, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn delta_enforces_per_peer_cap_and_allows_idempotent_updates() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let now = SystemTime::now();
+        let h1 = "00000000000000000000000000000001";
+        let h2 = "00000000000000000000000000000002";
+        let h3 = "00000000000000000000000000000003";
+
+        tracker
+            .delta_with_limits(&json!({"peer_id":"p1","added":[h1, h2]}), now, 2, 10)
+            .unwrap();
+        let err = tracker
+            .delta_with_limits(&json!({"peer_id":"p1","added":[h3]}), now, 2, 10)
+            .unwrap_err();
+        assert_eq!(err.1, "tracker is full");
+        // Idempotent re-add of existing hash still succeeds.
+        tracker
+            .delta_with_limits(&json!({"peer_id":"p1","added":[h1]}), now, 2, 10)
+            .unwrap();
+        // Simultaneous remove + add stays within cap.
+        tracker
+            .delta_with_limits(
+                &json!({"peer_id":"p1","removed":[h1],"added":[h3]}),
+                now,
+                2,
+                10,
+            )
+            .unwrap();
+        let state = tracker.lock();
+        assert_eq!(state.total_packages, 2);
+        let set = state.local_packages.get("p1").unwrap();
+        assert!(!set.contains(&super::StoreHash::parse(h1).unwrap()));
+        assert!(set.contains(&super::StoreHash::parse(h2).unwrap()));
+        assert!(set.contains(&super::StoreHash::parse(h3).unwrap()));
+    }
+
+    #[test]
+    fn package_caps_enforce_aggregate_limit_and_reclaim_on_expiry() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let h1 = "00000000000000000000000000000001";
+        let h2 = "00000000000000000000000000000002";
+        let h3 = "00000000000000000000000000000003";
+
+        tracker
+            .record_announce(
+                "p1".to_owned(),
+                "203.0.113.1".to_owned(),
+                1,
+                None,
+                None,
+                now,
+            )
+            .unwrap();
+        tracker
+            .batch_with_limits(&json!({"peer_id":"p1","hashes":[h1, h2]}), now, 10, 3)
+            .unwrap();
+        tracker
+            .delta_with_limits(&json!({"peer_id":"p2","added":[h3]}), now, 10, 3)
+            .unwrap();
+        let err = tracker
+            .delta_with_limits(&json!({"peer_id":"p2","added":[h1]}), now, 10, 3)
+            .unwrap_err();
+        assert_eq!(err.1, "tracker is full");
+
+        // After p1 expires, its packages are reclaimed and p2 can grow.
+        let later = now + PEER_TTL + Duration::from_secs(1);
+        tracker
+            .delta_with_limits(&json!({"peer_id":"p2","added":[h1, h2]}), later, 10, 3)
+            .unwrap();
+        let state = tracker.lock();
+        assert!(!state.local_peers.contains_key("p1"));
+        assert!(!state.local_packages.contains_key("p1"));
+        assert_eq!(state.total_packages, 3);
     }
 }

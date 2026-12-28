@@ -122,7 +122,7 @@ impl PeerFill {
         let metadata = self
             .keys
             .verify_external_narinfo_for_transfer(hash, normalized.to_vec())
-            .map_err(|_| "invalid or untrusted peer narinfo")?
+            .map_err(|error| format!("invalid or untrusted peer narinfo: {error}"))?
             .into_publication();
         let identity = metadata.claims().identity();
         if route.identity != identity || route.representation.identity() != identity {
