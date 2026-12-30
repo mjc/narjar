@@ -907,13 +907,13 @@ mod tests {
         let io_timeout_was_clamped = io_limited.configure_read(&stream).unwrap();
         assert!(request_timeout_was_clamped);
         assert!(!io_timeout_was_clamped);
-        assert!(matches!(
+        std::assert_matches!(
             io_limited.read_error(
                 io::Error::from(io::ErrorKind::WouldBlock),
                 io_timeout_was_clamped,
             ),
             Ok(error) if error.kind() == io::ErrorKind::WouldBlock
-        ));
+        );
         assert!(
             request_limited
                 .read_error(
@@ -1145,10 +1145,10 @@ mod tests {
             .read_to_end(&mut Vec::new())
             .expect_err("slow-drip body must exceed its absolute request deadline");
 
-        assert!(matches!(
+        std::assert_matches!(
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ));
+        );
         assert!(
             RequestIo::is_control_error(&error),
             "absolute deadline should remain identifiable after an early socket timeout"
@@ -1339,10 +1339,10 @@ mod tests {
             ))
             .expect_err("a non-reading client must not hold a response past its deadline");
 
-        assert!(matches!(
+        std::assert_matches!(
             failure.error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ));
+        );
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -1389,7 +1389,7 @@ mod tests {
             sender
                 .join()
                 .expect("read first response")
-                .windows(b"Connection: close\r\n".len())
+                .array_windows()
                 .any(|window| window == b"Connection: close\r\n")
         );
     }
@@ -1409,7 +1409,7 @@ mod tests {
             sender
                 .join()
                 .expect("read rejection")
-                .windows(b"Connection: close\r\n".len())
+                .array_windows()
                 .any(|window| window == b"Connection: close\r\n")
         );
     }
@@ -1442,7 +1442,7 @@ mod tests {
         let response = sender.join().expect("read rejection");
         assert!(
             response
-                .windows(b"Connection: close\r\n".len())
+                .array_windows()
                 .any(|window| window == b"Connection: close\r\n")
         );
     }
@@ -1557,7 +1557,7 @@ mod tests {
         let response = sender.join().expect("read file response");
         assert!(
             response
-                .windows(b"Connection: keep-alive\r\n".len())
+                .array_windows()
                 .any(|window| window == b"Connection: keep-alive\r\n")
         );
     }

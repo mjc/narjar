@@ -1628,7 +1628,7 @@ async fn handle_request(
 }
 
 fn narinfo_hash(path: &str) -> Option<StoreHash> {
-    let name = path.strip_prefix('/')?.strip_suffix(".narinfo")?;
+    let name = path.strip_circumfix('/', ".narinfo")?;
     StoreHash::parse(name).ok()
 }
 
@@ -1664,13 +1664,14 @@ fn nar_route_id(store_hash: &StoreHash, identity: NarIdentity) -> String {
 }
 
 fn parse_nar_route(path: &str) -> Option<(StoreHash, NarIdentity)> {
-    let name = path.strip_prefix("/nar/narjar-")?.strip_suffix(".nar")?;
-    let (prefix, size) = name.rsplit_once('-')?;
+    let name = path.strip_circumfix("/nar/narjar-", ".nar")?;
+    let (prefix, size_text) = name.rsplit_once('-')?;
     let (store_hash, nar_hash) = prefix.split_once('-')?;
     let store_hash = StoreHash::parse(store_hash).ok()?;
     let nar_hash = NarHash::parse(nar_hash).ok()?;
-    let size = size.parse::<u64>().ok()?;
-    if size.to_string() != name.rsplit_once('-')?.1 {
+    let size = size_text.parse::<u64>().ok()?;
+    let mut buffer = std::fmt::NumBuffer::new();
+    if size.format_into(&mut buffer) != size_text {
         return None;
     }
     Some((store_hash, NarIdentity::new(nar_hash, NarSize::new(size))))
@@ -1951,10 +1952,14 @@ async fn send_bytes(
     body: &[u8],
     stall: Duration,
 ) -> Result<(), String> {
+    let mut len_buffer = std::fmt::NumBuffer::new();
     let response = http::Response::builder()
         .status(status)
         .header(http::header::CONTENT_TYPE, content_type)
-        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .header(
+            http::header::CONTENT_LENGTH,
+            body.len().format_into(&mut len_buffer),
+        )
         .body(())
         .map_err(|error| error.to_string())?;
     let mut stream = respond
@@ -4917,10 +4922,10 @@ mod tests {
         };
         let mut resolved = resolver.empty();
         resolved.push("[::ffff:192.0.2.20]:8080".parse().unwrap());
-        assert!(matches!(
+        std::assert_matches!(
             resolver.permitted_addresses(&resolved),
             Err(UreqError::HostNotFound)
-        ));
+        );
 
         let peer = "192.0.2.20:8081".parse().unwrap();
         resolved.push(peer);
@@ -5130,14 +5135,14 @@ mod tests {
             &MdnsFetchError::Peer,
             attempt_is_share,
         ));
-        assert!(matches!(
+        std::assert_matches!(
             peer_provider_error_outcome(true),
             crate::cache::metrics::PeerSubstituterOutcome::Miss
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             peer_provider_error_outcome(false),
             crate::cache::metrics::PeerSubstituterOutcome::Failure
-        ));
+        );
         assert!(matches!(
             mdns_ureq_error(UreqError::Timeout(ureq::Timeout::Global)),
             MdnsFetchError::Deadline
@@ -5150,14 +5155,14 @@ mod tests {
 
     #[test]
     fn mesh_dial_timeout_and_peer_refusal_keep_distinct_classification() {
-        assert!(matches!(
+        std::assert_matches!(
             mesh_dial_error(io::Error::from(io::ErrorKind::TimedOut), "peer"),
             MeshFetchError::Deadline
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             mesh_dial_error(io::Error::from(io::ErrorKind::ConnectionRefused), "peer"),
             MeshFetchError::Peer(_)
-        ));
+        );
     }
 
     #[test]
@@ -5580,7 +5585,7 @@ mod tests {
                 tokio::time::Instant::now() + Duration::from_millis(50),
             )
             .await;
-        assert!(matches!(timed_out, Err(FillError::QueueTimeout)));
+        std::assert_matches!(timed_out, Err(FillError::QueueTimeout));
 
         // Releasing the permit lets a queued fill succeed even though
         // blocking_peer_io still has 0 available permits.
@@ -6005,7 +6010,10 @@ mod tests {
                 let (mut stream, _) = provider.accept().await.expect("accept provider request");
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                while !request
+                    .array_windows::<4>()
+                    .any(|window| window == b"\r\n\r\n")
+                {
                     let count = stream.read(&mut buffer).await.expect("read request");
                     assert_ne!(count, 0, "request headers must complete");
                     request.extend_from_slice(&buffer[..count]);
@@ -6195,7 +6203,10 @@ mod tests {
                 let (mut stream, _) = provider.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                while !request
+                    .array_windows::<4>()
+                    .any(|window| window == b"\r\n\r\n")
+                {
                     let count = stream.read(&mut buffer).await.unwrap();
                     assert_ne!(count, 0);
                     request.extend_from_slice(&buffer[..count]);
@@ -7286,14 +7297,14 @@ mod tests {
             bounded_connect_timeout(Duration::from_secs(1), PEER_CONNECT_TIMEOUT),
             (Duration::from_secs(1), false)
         );
-        assert!(matches!(
+        std::assert_matches!(
             mesh_dial_error_with_cap(io::Error::from(io::ErrorKind::TimedOut), "peer", true),
             MeshFetchError::Peer(_)
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             mesh_dial_error_with_cap(io::Error::from(io::ErrorKind::TimedOut), "peer", false),
             MeshFetchError::Deadline
-        ));
+        );
         assert!(matches!(
             mdns_ureq_error_with_cap(UreqError::Timeout(ureq::Timeout::Connect), true),
             MdnsFetchError::Peer
@@ -7420,7 +7431,7 @@ mod tests {
         let mut raw = Vec::new();
         let mut buf = [0_u8; 4096];
         let header_end = loop {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            if let Some(pos) = raw.array_windows::<4>().position(|w| w == b"\r\n\r\n") {
                 break pos + 4;
             }
             let n = stream.read(&mut buf).await.expect("read header");

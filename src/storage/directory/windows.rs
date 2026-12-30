@@ -51,10 +51,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let directory = Directory::open(root.path()).unwrap();
         let first = ProcessLock::acquire(&directory, LeaseCreation::CreateIfMissing).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             ProcessLock::acquire(&directory, LeaseCreation::Existing),
             Err(StorageError::Locked)
-        ));
+        );
         assert!(std::fs::remove_file(root.path().join("lock")).is_err());
         drop(first);
         assert!(ProcessLock::acquire(&directory, LeaseCreation::Existing).is_ok());
@@ -73,19 +73,19 @@ mod tests {
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        assert!(matches!(
+        std::assert_matches!(
             ProcessLock::acquire(&original, LeaseCreation::Existing),
             Err(StorageError::Locked)
-        ));
+        );
         drop(held);
         std::fs::rename(&path, parent.path().join("moved")).unwrap();
         let held = ProcessLock::acquire(&original, LeaseCreation::CreateIfMissing).unwrap();
         std::fs::create_dir(&path).unwrap();
         let replacement = Directory::open(&path).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             ProcessLock::acquire(&original, LeaseCreation::Existing),
             Err(StorageError::Locked)
-        ));
+        );
         let independent =
             ProcessLock::acquire(&replacement, LeaseCreation::CreateIfMissing).unwrap();
         drop(held);
@@ -159,10 +159,10 @@ mod tests {
             "the selected child actually acquired the lease"
         );
         let directory = Directory::open(root.path()).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             ProcessLock::acquire(&directory, LeaseCreation::Existing),
             Err(StorageError::Locked)
-        ));
+        );
         child.0.kill().unwrap();
         child.0.wait().unwrap();
         assert!(ProcessLock::acquire(&directory, LeaseCreation::Existing).is_ok());

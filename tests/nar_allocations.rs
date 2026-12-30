@@ -5,7 +5,6 @@ mod nar_fixture;
 
 use nar_fixture::Node;
 use narjar::nar::{Decoder, Event};
-use std::convert::Infallible;
 
 #[global_allocator]
 static ALLOCATOR: allocations::CountingAllocator = allocations::CountingAllocator;
@@ -16,7 +15,7 @@ fn regular_file_grammar_and_payload_decode_without_heap_allocations() {
     // Fixture construction and a sink that retains bytes would obscure that fact.
     let (bytes, expected) = Node::File(64 * 1024 + 17).encode(Vec::new());
     let (actual, measured) = allocations::measure(|| {
-        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()))
     });
     let actual = actual.expect("valid regular file");
     assert_eq!(actual.raw_sha256, expected.raw_sha256);
@@ -36,7 +35,7 @@ fn generated_nested_and_symlink_fixtures_preserve_summary_identity() {
     });
     let (bytes, expected) = node.encode(Vec::new());
     let actual = Decoder::new(bytes.as_slice())
-        .decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        .decode(&mut |_: Event<'_>| Ok::<(), !>(()))
         .expect("nested fixture");
     assert_eq!(actual.raw_sha256, expected.raw_sha256);
     assert_eq!(actual.entries, 20);
@@ -47,7 +46,7 @@ fn generated_nested_and_symlink_fixtures_preserve_summary_identity() {
 fn sibling_names_reuse_two_buffers_instead_of_allocating_per_entry() {
     let (bytes, expected) = Node::directory(4096, |_| Node::File(0)).encode(Vec::new());
     let (actual, measured) = allocations::measure(|| {
-        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()))
     });
     assert_eq!(
         actual.expect("ordered siblings").raw_sha256,
@@ -64,7 +63,7 @@ fn symlink_targets_reuse_one_buffer_across_sibling_nodes() {
     let (bytes, expected) =
         Node::directory(4096, |_| Node::Symlink(b"../target".to_vec())).encode(Vec::new());
     let (actual, measured) = allocations::measure(|| {
-        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()))
     });
     let actual = actual.expect("valid symlinks");
     assert_eq!(actual.symlinks, 4096);
@@ -102,7 +101,7 @@ fn oversized_sibling_names_do_not_accumulate_down_a_short_named_subtree() {
     let (bytes, expected) = node.encode(Vec::new());
     let ((_, encoded), encoder_heap) = allocations::measure(|| node.encode(std::io::sink()));
     let (decoded, decoder_heap) = allocations::measure(|| {
-        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()))
     });
     assert_eq!(encoded, expected);
     assert_eq!(

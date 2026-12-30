@@ -1946,22 +1946,22 @@ mod tests {
 
     #[test]
     fn request_read_failures_keep_disconnect_timeout_and_malformed_distinct() {
-        assert!(matches!(
+        std::assert_matches!(
             request_read_failure_outcome(io::ErrorKind::UnexpectedEof),
             ConnectionOutcome::Disconnected
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             request_read_failure_outcome(io::ErrorKind::TimedOut),
             ConnectionOutcome::TimedOut
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             request_read_failure_outcome(io::ErrorKind::ConnectionAborted),
             ConnectionOutcome::Disconnected
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             request_read_failure_outcome(io::ErrorKind::InvalidData),
             ConnectionOutcome::MalformedRequest
-        ));
+        );
     }
 
     #[test]
@@ -2026,10 +2026,10 @@ mod tests {
             Err((_, error)) => error,
         };
 
-        assert!(matches!(
+        std::assert_matches!(
             error.kind(),
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ));
+        );
         client.join().expect("client should finish");
     }
 

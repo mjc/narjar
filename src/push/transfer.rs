@@ -718,15 +718,15 @@ mod tests {
         let warmup: HttpUrl = format!("http://{address}/warmup.narinfo").parse().unwrap();
         let present: HttpUrl = format!("http://{address}/present.narinfo").parse().unwrap();
 
-        assert!(matches!(
+        std::assert_matches!(
             get_bounded(&agent, &warmup, None, 1024, LookupPurpose::UpstreamProbe,).unwrap(),
             GetResponse::Missing
-        ));
+        );
 
         let response = get_bounded(&agent, &present, None, 1024, LookupPurpose::UpstreamProbe)
             .expect("a stale pooled keep-alive close should retry once on a fresh connection");
         server.join().unwrap();
-        assert!(matches!(response, GetResponse::Found(body) if body == b"ok!"));
+        std::assert_matches!(response, GetResponse::Found(body) if body == b"ok!");
 
         let reset_twice_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let reset_twice_addr = reset_twice_listener.local_addr().unwrap();

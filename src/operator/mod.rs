@@ -1302,8 +1302,8 @@ pub(crate) fn netrc_authorization(
 fn netrc_authorization_from_str(text: &str, host: &str) -> Result<String, Error> {
     let words: Vec<_> = text.split_whitespace().collect();
     let machine = words
-        .windows(2)
-        .position(|pair| pair == ["machine", host])
+        .array_windows::<2>()
+        .position(|pair| pair == &["machine", host])
         .ok_or_else(|| Error::runtime("netrc has no matching machine"))?;
     let remaining = &words[machine + 2..];
     let entry_end = remaining
@@ -1312,12 +1312,12 @@ fn netrc_authorization_from_str(text: &str, host: &str) -> Result<String, Error>
         .unwrap_or(remaining.len());
     let fields = &remaining[..entry_end];
     let login = fields
-        .windows(2)
+        .array_windows::<2>()
         .find(|pair| pair[0] == "login")
         .map(|pair| pair[1])
         .ok_or_else(|| Error::runtime("netrc entry has no login"))?;
     let password = fields
-        .windows(2)
+        .array_windows::<2>()
         .find(|pair| pair[0] == "password")
         .map(|pair| pair[1])
         .ok_or_else(|| Error::runtime("netrc entry has no password"))?;

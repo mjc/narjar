@@ -354,10 +354,10 @@ fn assert_edge_waits_for_the_exact_payload(end: PayloadEnd) {
     let error = request
         .read(&mut first)
         .expect_err("no positive or partial response before payload completion");
-    assert!(matches!(
+    std::assert_matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    ));
+    );
     assert!(!edge.data_dir.join(format!("{STORE_HASH}.narinfo")).exists());
 
     // Connection capacity is smaller than the worker pool. The downloading

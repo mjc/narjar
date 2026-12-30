@@ -299,10 +299,10 @@ mod tests {
         assert_eq!(setup.listen, "127.0.0.1:5000".parse().unwrap());
         assert_eq!(setup.key_name, "narjar");
         assert_eq!(setup.priority, 30);
-        assert!(matches!(
+        std::assert_matches!(
             setup.storage_backend,
             crate::cache::storage::StorageBackend::Flat
-        ));
+        );
         assert!(!setup.private_read);
     }
 

@@ -341,10 +341,10 @@ mod tests {
             Ok(_) => panic!("a partial request must still hit its header timeout"),
             Err((_, error)) => error,
         };
-        assert!(matches!(
+        std::assert_matches!(
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-        ));
+        );
     }
 
     #[test]

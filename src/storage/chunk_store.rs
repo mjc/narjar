@@ -2523,7 +2523,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(previous_end, input.len() as u64);
         lengths.sort_unstable();
-        assert!(lengths.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!(lengths.array_windows::<2>().any(|pair| pair[0] != pair[1]));
 
         let after_creation = activity.snapshot(StorageBackend::Chunked);
         assert_eq!(
@@ -2778,10 +2778,10 @@ mod tests {
 
         let invalid_start = 54_321;
         let invalid_end = 12_345;
-        assert!(matches!(
+        std::assert_matches!(
             store.read_range(hash, invalid_start..invalid_end, 1_000_000, &mut range),
             Err(ChunkStoreError::InvalidRange { .. })
-        ));
+        );
     }
 
     #[test]
@@ -2801,8 +2801,8 @@ mod tests {
                 "injected manifest directory sync failure",
             ))
         });
-        assert!(matches!(result, Err(ChunkStoreError::Io(error))
-            if error.to_string() == "injected manifest directory sync failure"));
+        std::assert_matches!(result, Err(ChunkStoreError::Io(error))
+            if error.to_string() == "injected manifest directory sync failure");
         assert_eq!(
             store
                 .acquire_durable_manifest(hash)
@@ -3020,10 +3020,10 @@ mod tests {
             NarSize::new(input.len() as u64),
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             store.store_nar(Cursor::new(input), identity, ChunkProfile::MinCdcHash4V2),
             Err(ChunkStoreError::NarHashMismatch { .. })
-        ));
+        );
     }
 
     #[test]
@@ -3037,14 +3037,14 @@ mod tests {
             NarSize::new(input.len() as u64),
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             store.store_nar(
                 Cursor::new(&input),
                 wrong_identity,
                 ChunkProfile::MinCdcHash4V2
             ),
             Err(ChunkStoreError::NarHashMismatch { .. })
-        ));
+        );
         assert_eq!(
             fs::read_dir(directory.path().join(super::super::MANIFEST_DIRECTORY))
                 .unwrap()
@@ -3110,7 +3110,7 @@ mod tests {
             NarSize::new(input.len() as u64),
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             store.store_nar(
                 FailingReader {
                     bytes: input,
@@ -3120,7 +3120,7 @@ mod tests {
                 ChunkProfile::MinCdcHash4V2
             ),
             Err(ChunkStoreError::Io(error)) if error.raw_os_error() == Some(crate::cache::test_support::InjectedIoFailure::ReadFailure.code())
-        ));
+        );
         assert!(store.open_manifest(expected.hash()).unwrap().is_none());
         assert_eq!(
             fs::read_dir(directory.path().join(super::super::MANIFEST_DIRECTORY))
@@ -3538,12 +3538,12 @@ mod tests {
         bytes[last] ^= 1;
         fs::write(&manifest_path, bytes).unwrap();
 
-        assert!(matches!(
+        std::assert_matches!(
             store.validate_manifest(hash),
             Err(ChunkStoreError::Manifest(
                 super::super::chunked::ManifestError::ChecksumMismatch
             ))
-        ));
+        );
     }
 
     #[test]

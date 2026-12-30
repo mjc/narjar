@@ -2829,7 +2829,11 @@ fn fill_duration_histogram_scrapes_keep_buckets_cumulative_during_concurrent_fil
             .filter(|line| line.starts_with("narjar_edge_fill_duration_seconds_bucket"))
             .map(|line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
             .collect::<Vec<_>>();
-        assert!(bucket_counts.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            bucket_counts
+                .array_windows::<2>()
+                .all(|pair| pair[0] <= pair[1])
+        );
         let count = metrics
             .lines()
             .find(|line| line.starts_with("narjar_edge_fill_duration_seconds_count "))

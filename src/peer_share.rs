@@ -2972,10 +2972,7 @@ mod tests {
             },
         );
         server.join().unwrap();
-        assert!(
-            matches!(outcome, RefreshOutcome::Complete(None)),
-            "{outcome:?}"
-        );
+        std::assert_matches!(outcome, RefreshOutcome::Complete(None), "{outcome:?}");
         let text =
             String::from_utf8(index.narinfo(&StoreHash::parse(OTHER).unwrap()).unwrap()).unwrap();
         assert!(text.contains("Sig: test:"));
@@ -3181,7 +3178,7 @@ mod tests {
         let error = index
             .write_nar(&StoreHash::parse(HASH).unwrap(), std::io::sink())
             .unwrap_err();
-        assert!(matches!(error, ShareServeError::Miss));
+        std::assert_matches!(error, ShareServeError::Miss);
         assert!(root.path().join(basename).is_file());
     }
 
@@ -3193,7 +3190,7 @@ mod tests {
         let error = index
             .write_nar(&StoreHash::parse(HASH).unwrap(), &mut served)
             .unwrap_err();
-        assert!(matches!(error, ShareServeError::Mismatch));
+        std::assert_matches!(error, ShareServeError::Mismatch);
         assert!(!served.is_empty());
     }
 
@@ -3203,7 +3200,7 @@ mod tests {
         let hash = StoreHash::parse(HASH).unwrap();
         std::fs::remove_file(root.path().join(format!("{HASH}-package"))).unwrap();
         let error = index.write_nar(&hash, &mut Vec::new()).unwrap_err();
-        assert!(matches!(error, ShareServeError::Failed(_)));
+        std::assert_matches!(error, ShareServeError::Failed(_));
         assert_eq!(index.narinfo(&hash).as_deref(), Some(narinfo.as_slice()));
     }
 
@@ -3831,7 +3828,7 @@ mod tests {
                 MAX_OFFERED_BYTES,
             )
             .unwrap();
-        assert!(matches!(outcome, RefreshOutcome::Complete(None)));
+        std::assert_matches!(outcome, RefreshOutcome::Complete(None));
         assert!(index.narinfo(&StoreHash::parse(HASH).unwrap()).is_some());
     }
 

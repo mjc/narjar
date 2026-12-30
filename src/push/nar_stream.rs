@@ -187,7 +187,6 @@ fn encode_io_error(error: narjar::nar_encode::EncodeError) -> io::Error {
 #[cfg(unix)]
 mod tests {
     use std::{
-        convert::Infallible,
         fs,
         io::{self, Read, Write},
     };
@@ -232,7 +231,7 @@ mod tests {
         assert_eq!(summary.symlinks, 1);
 
         let mut names = Vec::<Vec<u8>>::new();
-        let mut sink = |event: Event<'_>| -> Result<(), Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             if let Event::Entry { name } = event {
                 names.push(name.to_vec());
             }

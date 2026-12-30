@@ -15,13 +15,13 @@ mod native_names;
 use nar_fixture::Node;
 use narjar::nar::{Decoder, Event};
 use sha2::{Digest, Sha256};
-use std::{convert::Infallible, hint::black_box, io};
+use std::{hint::black_box, io};
 
 fn decode(bytes: &[u8]) -> narjar::nar::DecodeSummary {
     Decoder::new(bytes)
         .decode(&mut |event: Event<'_>| {
             black_box(event);
-            Ok::<(), Infallible>(())
+            Ok::<(), !>(())
         })
         .expect("valid fixture")
 }

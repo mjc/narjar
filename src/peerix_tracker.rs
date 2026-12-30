@@ -1583,7 +1583,10 @@ mod tests {
                 Ok(0) => break,
                 Ok(count) => {
                     bytes.extend_from_slice(&chunk[..count]);
-                    if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                    if bytes
+                        .array_windows::<4>()
+                        .any(|window| window == b"\r\n\r\n")
+                    {
                         break;
                     }
                 }

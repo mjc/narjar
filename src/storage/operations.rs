@@ -2064,16 +2064,13 @@ mod durability_tests {
                 .unwrap();
             let lock = storage.destination_lock(storage.destination_key(&destination));
             let result = storage.open_destination_with_directory_sync(&destination, |_| {
-                assert!(matches!(
-                    lock.try_lock(),
-                    Err(std::sync::TryLockError::WouldBlock)
-                ));
+                std::assert_matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock));
                 Err(io::Error::other(
                     "injected acquisition directory sync failure",
                 ))
             });
-            assert!(matches!(result, Err(StorageError::Io(error))
-                if error.to_string() == "injected acquisition directory sync failure"));
+            std::assert_matches!(result, Err(StorageError::Io(error))
+                if error.to_string() == "injected acquisition directory sync failure");
             assert!(
                 storage
                     .open_durable_destination(&destination)

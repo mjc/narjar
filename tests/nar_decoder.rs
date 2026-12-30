@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -92,16 +91,16 @@ fn metadata_lengths_exceeding_the_remaining_budget_are_rejected_before_allocatio
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
             Decoder::with_limits(bytes.as_slice(), limits)
-                .decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+                .decode(&mut |_: Event<'_>| Ok::<(), !>(()))
         }))
         .expect("declared metadata lengths must return errors, not panic during allocation");
-        assert!(matches!(
+        std::assert_matches!(
             result,
             Err(DecodeError::LimitExceeded {
                 what: "raw size",
                 ..
             })
-        ));
+        );
     }
 }
 
@@ -118,16 +117,14 @@ fn metadata_budget_includes_padding_before_reading_the_value() {
         max_total_bytes: bytes.len() as u64 + 1,
         ..Limits::default()
     };
-    let result = Decoder::with_limits(bytes.as_slice(), limits)
-        .decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()));
-    assert!(
-        matches!(
-            result,
-            Err(DecodeError::LimitExceeded {
-                what: "raw size",
-                ..
-            })
-        ),
+    let result =
+        Decoder::with_limits(bytes.as_slice(), limits).decode(&mut |_: Event<'_>| Ok::<(), !>(()));
+    std::assert_matches!(
+        result,
+        Err(DecodeError::LimitExceeded {
+            what: "raw size",
+            ..
+        }),
         "the missing value must not be read when its padded length already exceeds the budget: {result:?}"
     );
 }
@@ -147,12 +144,12 @@ fn impossible_metadata_allocations_return_a_memory_error() {
         ..Limits::default()
     };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Decoder::with_limits(bytes.as_slice(), limits)
-            .decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()))
+        Decoder::with_limits(bytes.as_slice(), limits).decode(&mut |_: Event<'_>| Ok::<(), !>(()))
     }))
     .expect("an unrepresentable allocation must not panic");
-    assert!(
-        matches!(result, Err(DecodeError::Io(ref error)) if error.kind() == io::ErrorKind::OutOfMemory)
+    std::assert_matches!(
+        result,
+        Err(DecodeError::Io(ref error)) if error.kind() == io::ErrorKind::OutOfMemory
     );
 }
 
@@ -161,7 +158,7 @@ fn empty_symlink_targets_are_rejected_without_delivering_a_symlink() {
     let bytes = archive(symlink(b""));
     let mut events = Events::default();
     let result = Decoder::new(bytes.as_slice()).decode(&mut events);
-    assert!(matches!(result, Err(DecodeError::NonCanonical(_))));
+    std::assert_matches!(result, Err(DecodeError::NonCanonical(_)));
     assert!(events.symlinks.is_empty());
 }
 
@@ -223,7 +220,7 @@ fn configured_depth_decoding_does_not_depend_on_the_thread_stack() {
                         Event::EndDirectory => ends += 1,
                         _ => {}
                     }
-                    Ok::<(), Infallible>(())
+                    Ok::<(), !>(())
                 };
                 let decoded = Decoder::with_limits(bytes.as_slice(), limits.clone())
                     .decode(&mut sink)
@@ -238,14 +235,14 @@ fn configured_depth_decoding_does_not_depend_on_the_thread_stack() {
                     ..limits
                 };
                 let result = Decoder::with_limits(bytes.as_slice(), lower)
-                    .decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()));
-                assert!(matches!(
+                    .decode(&mut |_: Event<'_>| Ok::<(), !>(()));
+                std::assert_matches!(
                     result,
                     Err(DecodeError::LimitExceeded {
                         what: "directory depth",
                         ..
                     })
-                ));
+                );
             })
             .unwrap()
             .join()
@@ -261,32 +258,31 @@ fn stack_tokens_preserve_the_grammar_limit_and_input_error_boundaries() {
         let token = vec![b'x'; length];
         let mut bytes = string(b"nix-archive-1");
         bytes.extend(string(&token));
-        let result =
-            Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()));
-        assert!(
-            matches!(result, Err(DecodeError::Invalid(_))),
+        let result = Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()));
+        std::assert_matches!(
+            result,
+            Err(DecodeError::Invalid(_)),
             "length {length}: {result:?}"
         );
 
         // Truncation takes precedence over mismatched-token classification.
         bytes.truncate(bytes.len() - 1);
-        let result =
-            Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()));
-        assert!(
-            matches!(result, Err(DecodeError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof)
+        let result = Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()));
+        std::assert_matches!(
+            result,
+            Err(DecodeError::Io(ref error)) if error.kind() == io::ErrorKind::UnexpectedEof
         );
     }
     let bytes = (257_u64).to_le_bytes();
-    let result =
-        Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), Infallible>(()));
-    assert!(matches!(
+    let result = Decoder::new(bytes.as_slice()).decode(&mut |_: Event<'_>| Ok::<(), !>(()));
+    std::assert_matches!(
         result,
         Err(DecodeError::LimitExceeded {
             what: "string length",
             limit: 256,
             actual: 257
         })
-    ));
+    );
 }
 
 #[derive(Default)]
@@ -338,7 +334,7 @@ impl EventSink for IoFailure {
 struct NeverFailure;
 
 impl EventSink for NeverFailure {
-    type Error = Infallible;
+    type Error = !;
 
     fn event(&mut self, _event: Event<'_>) -> Result<(), Self::Error> {
         Ok(())
@@ -479,7 +475,7 @@ fn streams_multiple_files_in_bounded_chunks() {
         if let Event::FileChunk(chunk) = event {
             chunks.push(chunk.len());
         }
-        Ok::<(), Infallible>(())
+        Ok::<(), !>(())
     };
 
     decoder
@@ -501,10 +497,10 @@ fn decoder_preserves_each_event_sink_error_type() {
     let error = decoder
         .decode(&mut EncodeFailure)
         .expect_err("the encoder sink should fail");
-    assert!(matches!(
+    std::assert_matches!(
         &error,
         DecodeError::Sink(EncodeError::Invalid("test encoder failure"))
-    ));
+    );
     assert!(
         std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<EncodeError>())
@@ -516,10 +512,10 @@ fn decoder_preserves_each_event_sink_error_type() {
     let error = decoder
         .decode(&mut IoFailure)
         .expect_err("the I/O sink should fail");
-    assert!(matches!(
+    std::assert_matches!(
         &error,
         DecodeError::Sink(error) if error.kind() == io::ErrorKind::BrokenPipe
-    ));
+    );
     assert!(
         std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<io::Error>())
@@ -528,7 +524,7 @@ fn decoder_preserves_each_event_sink_error_type() {
     );
 
     let decoder = Decoder::new(io::Cursor::new(&data));
-    let result: Result<_, DecodeError<Infallible>> = decoder.decode(&mut NeverFailure);
+    let result: Result<_, DecodeError<!>> = decoder.decode(&mut NeverFailure);
     assert!(result.is_ok(), "the never sink cannot fail");
 }
 
@@ -541,14 +537,14 @@ fn closure_sinks_use_their_declared_error_types() {
     let error = decoder
         .decode(&mut encode_sink)
         .expect_err("the encoding closure should fail");
-    assert!(matches!(
+    std::assert_matches!(
         error,
         DecodeError::Sink(EncodeError::Invalid("closure failure"))
-    ));
+    );
 
     let decoder = Decoder::new(io::Cursor::new(&data));
-    let mut infallible_sink = |_: Event<'_>| Ok::<(), Infallible>(());
-    let result: Result<_, DecodeError<Infallible>> = decoder.decode(&mut infallible_sink);
+    let mut infallible_sink = |_: Event<'_>| Ok::<(), !>(());
+    let result: Result<_, DecodeError<!>> = decoder.decode(&mut infallible_sink);
     assert!(result.is_ok(), "the infallible closure cannot fail");
 }
 
@@ -559,21 +555,21 @@ fn infallible_sink_does_not_hide_decoder_errors() {
     let mut truncated = data.clone();
     truncated.pop();
     let decoder = Decoder::new(io::Cursor::new(truncated));
-    let result: Result<_, DecodeError<Infallible>> = decoder.decode(&mut NeverFailure);
-    assert!(matches!(result, Err(DecodeError::Io(_))));
+    let result: Result<_, DecodeError<!>> = decoder.decode(&mut NeverFailure);
+    std::assert_matches!(result, Err(DecodeError::Io(_)));
 
     let invalid = archive(node(b"unknown", Vec::new()));
     let decoder = Decoder::new(io::Cursor::new(invalid));
-    let result: Result<_, DecodeError<Infallible>> = decoder.decode(&mut NeverFailure);
-    assert!(matches!(result, Err(DecodeError::Invalid(_))));
+    let result: Result<_, DecodeError<!>> = decoder.decode(&mut NeverFailure);
+    std::assert_matches!(result, Err(DecodeError::Invalid(_)));
 
     let limits = Limits {
         max_total_bytes: (data.len() - 1) as u64,
         ..Limits::default()
     };
     let decoder = Decoder::with_limits(io::Cursor::new(data), limits);
-    let result: Result<_, DecodeError<Infallible>> = decoder.decode(&mut NeverFailure);
-    assert!(matches!(result, Err(DecodeError::LimitExceeded { .. })));
+    let result: Result<_, DecodeError<!>> = decoder.decode(&mut NeverFailure);
+    std::assert_matches!(result, Err(DecodeError::LimitExceeded { .. }));
 }
 
 #[test]
@@ -585,10 +581,10 @@ fn sink_failure_after_progress_stops_event_delivery() {
         .decode(&mut sink)
         .expect_err("the later sink event should fail");
 
-    assert!(matches!(
+    std::assert_matches!(
         error,
         DecodeError::Sink(EncodeError::Invalid("late sink failure"))
-    ));
+    );
     assert_eq!(sink.events, 2, "no event should follow the failed chunk");
 }
 
@@ -691,10 +687,10 @@ fn rejecting_later_borrowed_metadata_preserves_the_sink_error_and_stops_events()
         let error = Decoder::new(data.as_slice())
             .decode(&mut sink)
             .expect_err("sink refused metadata");
-        assert!(matches!(
+        std::assert_matches!(
             error,
             DecodeError::Sink(EncodeError::Invalid("metadata sink failure"))
-        ));
+        );
         assert_eq!(
             calls,
             if fail_on_entry { 4 } else { 5 },
@@ -707,51 +703,51 @@ fn rejecting_later_borrowed_metadata_preserves_the_sink_error_and_stops_events()
 fn reused_metadata_buffers_preserve_name_target_and_depth_limits() {
     for name in [b"".as_slice(), b".", b"..", b"a/b", b"a\0b"] {
         let data = archive(directory([(name, symlink(b"target"))]));
-        assert!(matches!(
+        std::assert_matches!(
             Decoder::new(data.as_slice()).decode(&mut Events::default()),
             Err(DecodeError::NonCanonical(_))
-        ));
+        );
     }
     let duplicate = archive(directory([
         (b"a".as_slice(), regular(b"", false)),
         (b"a".as_slice(), regular(b"", false)),
     ]));
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::new(duplicate.as_slice()).decode(&mut Events::default()),
         Err(DecodeError::NonCanonical(_))
-    ));
+    );
 
     let invalid_target = archive(symlink(b"a\0b"));
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::new(invalid_target.as_slice()).decode(&mut Events::default()),
         Err(DecodeError::NonCanonical(_))
-    ));
+    );
     let long_target = archive(symlink(b"long"));
     let limits = Limits {
         max_symlink_target_bytes: 3,
         ..Limits::default()
     };
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::with_limits(long_target.as_slice(), limits).decode(&mut Events::default()),
         Err(DecodeError::LimitExceeded {
             what: "string length",
             limit: 3,
             actual: 4
         })
-    ));
+    );
     let long_name = archive(directory([(b"long".as_slice(), regular(b"", false))]));
     let limits = Limits {
         max_name_bytes: 3,
         ..Limits::default()
     };
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::with_limits(long_name.as_slice(), limits).decode(&mut Events::default()),
         Err(DecodeError::LimitExceeded {
             what: "string length",
             limit: 3,
             actual: 4
         })
-    ));
+    );
 
     // Unlike upstream's fixed 64-level implementation, our configured bound
     // remains authoritative. No capacity optimization may silently lower it.
@@ -759,7 +755,7 @@ fn reused_metadata_buffers_preserve_name_target_and_depth_limits() {
         directory([(b"nested".as_slice(), child)])
     });
     let data = archive(root);
-    let mut sink = |_: Event<'_>| Ok::<(), Infallible>(());
+    let mut sink = |_: Event<'_>| Ok::<(), !>(());
     let limits = Limits {
         max_depth: 80,
         ..Limits::default()
@@ -771,14 +767,14 @@ fn reused_metadata_buffers_preserve_name_target_and_depth_limits() {
         max_depth: 79,
         ..Limits::default()
     };
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::with_limits(data.as_slice(), limits).decode(&mut sink),
         Err(DecodeError::LimitExceeded {
             what: "directory depth",
             limit: 79,
             actual: 80
         })
-    ));
+    );
 }
 
 #[test]
@@ -789,10 +785,10 @@ fn rejects_noncanonical_directory_order() {
     ]));
     let decoder = Decoder::new(io::Cursor::new(data));
     let mut events = Events::default();
-    assert!(matches!(
+    std::assert_matches!(
         decoder.decode(&mut events),
         Err(DecodeError::NonCanonical(_))
-    ));
+    );
 }
 
 #[test]
@@ -804,10 +800,10 @@ fn rejects_file_before_reading_an_oversized_payload() {
     };
     let decoder = Decoder::with_limits(io::Cursor::new(data), limits);
     let mut events = Events::default();
-    assert!(matches!(
+    std::assert_matches!(
         decoder.decode(&mut events),
         Err(DecodeError::LimitExceeded { .. })
-    ));
+    );
 }
 
 #[test]
@@ -867,8 +863,9 @@ fn non_interrupted_reader_errors_remain_io_errors_at_each_read_boundary() {
         let error = Decoder::new(reader)
             .decode(&mut Events::default())
             .expect_err("a non-interruption source error must propagate");
-        assert!(
-            matches!(error, DecodeError::Io(ref error) if error.kind() == io::ErrorKind::BrokenPipe),
+        std::assert_matches!(
+            error,
+            DecodeError::Io(ref error) if error.kind() == io::ErrorKind::BrokenPipe,
             "source error at offset {error_offset} must remain an I/O error: {error:?}"
         );
     }
@@ -881,14 +878,14 @@ fn trailing_bytes_remain_a_structural_error_after_eof_retries() {
     data.push(b'!');
     let mut events = Events::default();
 
-    assert!(matches!(
+    std::assert_matches!(
         Decoder::new(ScriptedReader::with_actions(
             data,
             [(archive_length, ReadAction::interruptions(3))],
         ))
         .decode(&mut events),
         Err(DecodeError::Invalid(message)) if message == "trailing bytes after root node"
-    ));
+    );
 }
 
 #[test]
@@ -902,10 +899,10 @@ fn rejects_nonzero_string_padding() {
     data[start + marker.len() - 1] = 1;
     let decoder = Decoder::new(io::Cursor::new(data));
     let mut events = Events::default();
-    assert!(matches!(
+    std::assert_matches!(
         decoder.decode(&mut events),
         Err(DecodeError::NonCanonical("non-zero string padding"))
-    ));
+    );
 }
 
 #[test]
@@ -917,26 +914,26 @@ fn enforces_total_bytes_and_depth_limits() {
     };
     let decoder = Decoder::with_limits(io::Cursor::new(data.clone()), limits);
     let mut events = Events::default();
-    assert!(matches!(
+    std::assert_matches!(
         decoder.decode(&mut events),
         Err(DecodeError::LimitExceeded {
             what: "raw size",
             ..
         })
-    ));
+    );
 
     let limits = Limits {
         max_depth: 0,
         ..Limits::default()
     };
     let decoder = Decoder::with_limits(io::Cursor::new(data), limits);
-    assert!(matches!(
+    std::assert_matches!(
         decoder.decode(&mut events),
         Err(DecodeError::LimitExceeded {
             what: "directory depth",
             ..
         })
-    ));
+    );
 }
 
 #[test]

@@ -144,10 +144,10 @@ mod tests {
     fn insert_rejects_invalid_labels_without_mutating_the_file() {
         let mut tokens = TokenFile::default();
 
-        assert!(matches!(
+        std::assert_matches!(
             tokens.insert("not a label", [0; super::TOKEN_BYTES]),
             Err(Error::InvalidLabel)
-        ));
+        );
         assert!(tokens.0.is_empty());
     }
 

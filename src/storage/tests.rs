@@ -437,10 +437,10 @@ fn request_expiration_before_nar_commit_leaves_no_published_payload() {
         },
     );
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-    ));
+    );
     assert!(
         !directory
             .path()
@@ -504,10 +504,10 @@ fn request_cancellation_while_waiting_for_nar_publication_lock_prevents_visibili
     cancelled.store(true, Ordering::Release);
     drop(publication_guard);
 
-    assert!(matches!(
+    std::assert_matches!(
         publisher.join().expect("join the publisher"),
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted
-    ));
+    );
     assert!(!storage.layout().nar_path(identity.hash()).exists());
 }
 
@@ -542,10 +542,10 @@ fn request_expiration_after_chunk_finalization_prevents_manifest_visibility() {
         },
     );
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-    ));
+    );
     assert!(
         !directory
             .path()
@@ -599,10 +599,10 @@ fn request_expiration_before_identical_chunked_ingestion_receipt_prevents_visibi
         },
     );
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-    ));
+    );
     assert!(
         directory
             .path()
@@ -971,10 +971,10 @@ fn chunked_serving_rejects_a_corrupt_chunk_before_emitting_bytes() {
     fs::write(chunk, bytes).unwrap();
 
     let snapshot = storage.collection.snapshot().unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         storage.verify_read_through_payloads(NarRepresentation::Raw(identity)),
         Err(StorageError::NarMismatch)
-    ));
+    );
 
     let mut opened = storage
         .open_nar_range(name, 0..raw.len() as u64)
@@ -1008,10 +1008,10 @@ fn flat_canonical_nar_rejects_same_size_corruption() {
         storage.open_verified_canonical_nar(NarRepresentation::Raw(identity)),
         Err(StorageError::NarMismatch)
     ));
-    assert!(matches!(
+    std::assert_matches!(
         storage.verify_read_through_payloads(NarRepresentation::Raw(identity)),
         Err(StorageError::NarMismatch)
-    ));
+    );
     assert!(matches!(
         storage.open_nar_range(name, 0..raw.len() as u64),
         Err(StorageError::NarMismatch)
@@ -1124,10 +1124,10 @@ fn compressed_delivery_rejects_same_size_corruption() {
         EncodedIdentity::new(CompressionCodec::Zstd, name.file_hash(), encoded_size),
         identity,
     );
-    assert!(matches!(
+    std::assert_matches!(
         storage.verify_read_through_payloads(expected),
         Err(StorageError::NarMismatch)
-    ));
+    );
     assert!(matches!(
         storage.open_nar_range(name, 0..encoded_size.get()),
         Err(StorageError::NarMismatch)
@@ -1360,10 +1360,10 @@ fn conflicting_immutable_publications_do_not_accumulate_recovery_records() {
         .unwrap();
 
     for _ in 0..4 {
-        assert!(matches!(
+        std::assert_matches!(
             storage.publish(PublishTarget::Nar(name), Cursor::new(b"different")),
             Err(StorageError::Conflict)
-        ));
+        );
         assert_eq!(transaction_record_count(&storage), 0);
         assert_eq!(storage.temporary_objects(), 0);
         assert!(!storage.recovery_required().unwrap());
@@ -1493,10 +1493,10 @@ fn a_failed_temporary_cleanup_preserves_the_original_publication_error() {
         },
     );
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset
-    ));
+    );
     assert_eq!(transaction_record_count(&storage), 1);
     assert!(storage.recovery_required().unwrap());
     let temporary_path = fs::read_dir(&temporary_directory)
@@ -2391,10 +2391,10 @@ fn request_expiration_before_ingestion_receipt_publication_keeps_receipt_hidden(
         }
     });
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-    ));
+    );
     assert_eq!(
         fs::read(storage.layout().nar_path(raw_hash)).unwrap(),
         raw,
@@ -2736,10 +2736,10 @@ fn missing_compressed_derivative_must_reproduce_its_receipt_identity() {
     fs::write(receipt_path, wrong_receipt.bytes())
         .expect("test should rewrite the receipt identity");
 
-    assert!(matches!(
+    std::assert_matches!(
         storage.compressed_representation_for_test(identity, CompressionCodec::Zstd, 0),
         Err(StorageError::NarMismatch)
-    ));
+    );
 }
 
 #[test]
@@ -2831,7 +2831,7 @@ fn concurrent_requests_coalesce_compressed_derivative_generation() {
         .map(|worker| worker.join().expect("worker should not panic"))
         .collect::<Vec<_>>();
 
-    assert!(outputs.windows(2).all(|pair| pair[0] == pair[1]));
+    assert!(outputs.array_windows::<2>().all(|pair| pair[0] == pair[1]));
     assert_eq!(storage.egress_generations(), 1);
     let activity = storage.activity_snapshot();
     assert_eq!(activity.egress_generations_succeeded, 1);
@@ -3513,10 +3513,10 @@ fn recovery_keeps_evidence_when_published_destination_is_missing() {
         .expect("published transition");
     drop(transaction);
 
-    assert!(matches!(
+    std::assert_matches!(
         storage.finish_recovery(),
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound
-    ));
+    );
     assert!(
         storage
             .recovery_required()
@@ -3727,13 +3727,13 @@ fn publication_is_immutable_idempotent_and_pair_gated() {
             .expect("retry identical NAR"),
         PublishOutcome::Identical
     );
-    assert!(matches!(
+    std::assert_matches!(
         storage.publish(
             PublishTarget::Nar(NarFileName::raw(nar)),
             Cursor::new(b"different"),
         ),
         Err(StorageError::Conflict)
-    ));
+    );
     assert!(storage.open_narinfo(&store).unwrap().is_none());
 
     assert_eq!(
@@ -3748,10 +3748,10 @@ fn publication_is_immutable_idempotent_and_pair_gated() {
             .expect("retry identical narinfo"),
         PublishOutcome::Identical
     );
-    assert!(matches!(
+    std::assert_matches!(
         storage.publish_narinfo_unchecked(&store, nar, Cursor::new(b"different")),
         Err(StorageError::Conflict)
-    ));
+    );
 
     let mut nar_file = storage
         .open_nar(NarFileName::raw(nar))
@@ -4166,10 +4166,10 @@ fn destination_capacity_rejects_inode_exhaustion() {
         read_only: false,
     };
 
-    assert!(matches!(
+    std::assert_matches!(
         space.required_capacity(1),
         Err(StorageError::InsufficientInodes)
-    ));
+    );
 }
 
 #[test]
@@ -4184,10 +4184,10 @@ fn staging_capacity_without_inode_counts_preserves_byte_and_read_only_checks() {
     let reservation = reserve_staging_bytes_for_test(&budget, 10, 90, || Ok(space))
         .expect("unknown inode counts must not pretend the filesystem is exhausted");
     assert_eq!(budget.lock().unwrap().outstanding_bytes(), 90);
-    assert!(matches!(
+    std::assert_matches!(
         reserve_staging_bytes_for_test(&budget, 10, 1, || Ok(space)),
         Err(StorageError::InsufficientSpace)
-    ));
+    );
     drop(reservation);
     assert_eq!(budget.lock().unwrap().outstanding_bytes(), 0);
     let read_only = StorageCapacity {
@@ -4214,10 +4214,10 @@ fn read_only_filesystems_are_not_ready() {
         read_only: true,
     };
 
-    assert!(matches!(
+    std::assert_matches!(
         space.required_capacity(1),
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ReadOnlyFilesystem
-    ));
+    );
 }
 
 #[test]
@@ -4302,11 +4302,11 @@ fn staging_admission_rejects_read_only_and_inode_exhausted_filesystems() {
         let error = reserve_staging_bytes_for_test(&reservations, 10, 1, || Ok(space))
             .expect_err("staging admission must retain all filesystem capability checks");
         match expected {
-            super::StorageReadiness::ReadOnly => assert!(matches!(
+            super::StorageReadiness::ReadOnly => std::assert_matches!(
                 error, StorageError::Io(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem
-            )),
+            ),
             super::StorageReadiness::NoInodes => {
-                assert!(matches!(error, StorageError::InsufficientInodes))
+                std::assert_matches!(error, StorageError::InsufficientInodes)
             }
             _ => panic!("test fixture must describe a capacity failure"),
         }
@@ -4487,10 +4487,10 @@ fn process_lock_is_exclusive_and_released_on_drop() {
     let first = initialize_storage(directory.path()).expect("acquire first process lock");
 
     assert!(directory.path().join("lock").is_file());
-    assert!(matches!(
+    std::assert_matches!(
         initialize_storage(directory.path()),
         Err(StorageError::Locked)
-    ));
+    );
 
     drop(first);
     initialize_storage(directory.path()).expect("reacquire released process lock");
@@ -4543,10 +4543,10 @@ fn process_lock_replacement_probe() {
             initialize_storage(Path::new(&path))
                 .expect("lock should be available after lease release");
         }
-        Ok("held") => assert!(matches!(
+        Ok("held") => std::assert_matches!(
             initialize_storage(Path::new(&path)),
             Err(StorageError::Locked)
-        )),
+        ),
         other => panic!("unexpected lock probe expectation: {other:?}"),
     }
     println!("narjar-lock-probe-ran");
@@ -4586,7 +4586,7 @@ fn reconciliation_is_deterministic_bounded_and_reports_manual_changes() {
         .iter()
         .map(|entry| entry.relative_path().to_owned())
         .collect();
-    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(paths.array_windows::<2>().all(|pair| pair[0] < pair[1]));
     assert!(full.entries().iter().any(|entry| {
         entry.relative_path() == Path::new("manual") && entry.class() == ReconcileClass::UnknownFile
     }));

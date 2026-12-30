@@ -16,7 +16,7 @@
 //! Encode and decode a NAR stream without materializing a filesystem tree:
 //!
 //! ```
-//! use std::{convert::Infallible, io::Cursor};
+//! use std::io::Cursor;
 //! use narjar::{
 //!     nar::{Decoder, Event as DecodeEvent},
 //!     nar_encode::{Encoder, Event},
@@ -27,7 +27,7 @@
 //! encoder.push(Event::EndDirectory)?;
 //! let (bytes, encoded) = encoder.finish()?;
 //!
-//! let mut sink = |_: DecodeEvent<'_>| -> Result<(), Infallible> { Ok(()) };
+//! let mut sink = |_: DecodeEvent<'_>| -> Result<(), !> { Ok(()) };
 //! let decoded = Decoder::new(Cursor::new(bytes)).decode(&mut sink)?;
 //! assert_eq!(decoded.raw_sha256, encoded.raw_sha256);
 //! # Ok::<(), Box<dyn std::error::Error>>(())

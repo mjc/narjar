@@ -747,7 +747,6 @@ struct Counters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::convert::Infallible;
 
     #[test]
     fn grammar_reads_reuse_one_buffer_and_ignore_previous_token_tails() {
@@ -758,11 +757,11 @@ mod tests {
             bytes.resize(bytes.len() + (8 - token.len() % 8) % 8, 0);
         }
         let mut decoder = Decoder::new(bytes.as_slice());
-        let first = decoder.read_control_token::<Infallible>().unwrap();
+        let first = decoder.read_control_token::<!>().unwrap();
         let buffer = first.as_bytes().as_ptr();
         assert_eq!(first.as_bytes(), b"nix-archive-1");
         for expected in [b"(".as_slice(), b"", b"type"] {
-            let token = decoder.read_control_token::<Infallible>().unwrap();
+            let token = decoder.read_control_token::<!>().unwrap();
             assert_eq!(token.as_bytes(), expected);
             assert_eq!(
                 token.as_bytes().as_ptr(),
@@ -786,15 +785,15 @@ mod error_contract_tests {
     fn a1_error_messages_and_leaf_sources() {
         let cases: &[(&dyn std::error::Error, &str)] = &[
             (
-                &DecodeError::<std::convert::Infallible>::Invalid("detail".into()),
+                &DecodeError::<!>::Invalid("detail".into()),
                 "invalid NAR: detail",
             ),
             (
-                &DecodeError::<std::convert::Infallible>::NonCanonical("detail"),
+                &DecodeError::<!>::NonCanonical("detail"),
                 "non-canonical NAR: detail",
             ),
             (
-                &DecodeError::<std::convert::Infallible>::LimitExceeded {
+                &DecodeError::<!>::LimitExceeded {
                     what: "bytes",
                     limit: 8,
                     actual: 9,
@@ -825,8 +824,7 @@ mod error_contract_tests {
     #[test]
     fn a1_decode_infallible_and_sink_sources_keep_io_layer() {
         use std::error::Error as _;
-        let error: DecodeError<std::convert::Infallible> =
-            DecodeError::Io(io::Error::other("read failure"));
+        let error: DecodeError<!> = DecodeError::Io(io::Error::other("read failure"));
         assert_eq!(error.to_string(), "NAR input: read failure");
         assert!(error.source().unwrap().is::<io::Error>());
         assert!(error.source().unwrap().source().is_none());

@@ -648,10 +648,10 @@ mod error_contract_tests {
             cancelled,
         );
         assert_eq!(control.check(), Err(PublicationAbortReason::Cancelled));
-        assert!(matches!(
+        std::assert_matches!(
             StorageError::from(control.check_io().unwrap_err()),
             StorageError::Aborted(PublicationAbortReason::Cancelled)
-        ));
+        );
 
         let expired = PublicationControl::bounded(
             Instant::now() - std::time::Duration::from_secs(1),
@@ -724,13 +724,13 @@ mod error_contract_tests {
         assert!(source.is::<io::Error>());
         assert_eq!(source.to_string(), "read failure");
         assert!(source.source().is_none());
-        assert!(matches!(
+        std::assert_matches!(
             StorageError::from(io::Error::other(DecodedSizeLimitExceeded)),
             StorageError::DecodedSizeLimitExceeded
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             StorageError::from(io::Error::other(DecoderMemoryLimitExceeded)),
             StorageError::DecoderMemoryLimitExceeded
-        ));
+        );
     }
 }

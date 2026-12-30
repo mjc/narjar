@@ -674,10 +674,10 @@ mod tests {
             });
             // The reader must finish while the collector still owns retirement.
             reader.join().unwrap();
-            assert!(matches!(
+            std::assert_matches!(
                 coordinator.lock().unwrap().phase,
                 CollectionPhase::Deleting(_)
-            ));
+            );
         });
         drop(permit);
         assert!(coordinator.reader(retired).unwrap().is_some());

@@ -112,8 +112,8 @@ fn read_pressure_hint(root: &File) -> io::Result<FreeSpaceThresholds> {
         ));
     }
     file.read_exact(&mut bytes)?;
-    let minimum = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let target = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    let minimum = u64::from_le_bytes(*bytes[8..16].as_array::<8>().unwrap());
+    let target = u64::from_le_bytes(*bytes[16..24].as_array::<8>().unwrap());
     if &bytes[..8] != PRESSURE_MAGIC || target < minimum {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

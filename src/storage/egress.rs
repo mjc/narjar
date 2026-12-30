@@ -1049,10 +1049,10 @@ mod durability_tests {
             },
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             result,
             Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-        ));
+        );
         let published_derivatives = fs::read_dir(directory.path().join("nar"))
             .unwrap()
             .filter_map(Result::ok)
@@ -1130,10 +1130,10 @@ mod durability_tests {
             },
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             result,
             Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-        ));
+        );
         let published_derivatives = fs::read_dir(directory.path().join("nar"))
             .unwrap()
             .filter_map(Result::ok)
@@ -1188,10 +1188,10 @@ mod durability_tests {
             },
         );
 
-        assert!(matches!(
+        std::assert_matches!(
             result,
             Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
-        ));
+        );
         let published_derivatives = fs::read_dir(directory.path().join("nar"))
             .unwrap()
             .filter_map(Result::ok)

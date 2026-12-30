@@ -662,10 +662,10 @@ mod tests {
         let before = fs::read(&record_path).unwrap();
         assert_eq!(before, NEW_RECORD);
         let destination = super::StorePath::parse(std::path::Path::new("nar/item.nar")).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             transaction.transition(super::PublicationState::Linked(destination.clone())),
             Err(super::StorageError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
-        ));
+        );
         assert_eq!(transaction.state, super::PublicationState::Streaming);
         assert_eq!(fs::read(&record_path).unwrap(), before);
 
@@ -678,10 +678,10 @@ mod tests {
         let before = fs::read(&record_path).unwrap();
         let different_destination =
             super::StorePath::parse(std::path::Path::new("nar/different.nar")).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             transaction.transition(super::PublicationState::Published(different_destination)),
             Err(super::StorageError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput
-        ));
+        );
         assert_eq!(
             transaction.state,
             super::PublicationState::Linked(destination.clone())

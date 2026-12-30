@@ -138,8 +138,7 @@ fn authorization_token_hash(request: &Request) -> Option<[u8; TOKEN_BYTES]> {
         return None;
     }
     let decoded = BASE64.decode(encoded.as_bytes()).ok()?;
-    let separator = decoded.iter().position(|&byte| byte == b':')?;
-    let token = decoded.get(separator + 1..)?;
+    let (_, token) = decoded.split_once(|&byte| byte == b':')?;
     if token.is_empty() {
         return None;
     }

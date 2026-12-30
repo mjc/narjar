@@ -40,7 +40,7 @@ fn source_preparation_checks_all_native_options_before_output_policy() {
         match present {
             15 => {
                 let source = native.expect("complete native options should prepare");
-                assert!(matches!(source, ServeSource::NativeStore(_)));
+                std::assert_matches!(source, ServeSource::NativeStore(_));
                 assert_eq!(source.storage_backend(), SupportedStorageBackend::FLAT);
                 assert_eq!(source.egress_compression(), WireEncoding::Raw);
             }
@@ -58,7 +58,7 @@ fn source_preparation_checks_all_native_options_before_output_policy() {
             options,
         );
         match present {
-            0 => assert!(matches!(cache.unwrap(), ServeSource::FlatCache { .. })),
+            0 => std::assert_matches!(cache.unwrap(), ServeSource::FlatCache { .. }),
             _ => assert_eq!(
                 cache.unwrap_err(),
                 SourcePreparationError::NativeOptionsForCache,

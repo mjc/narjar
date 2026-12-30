@@ -815,7 +815,7 @@ mod tests {
         let args = ServeArgs::from_arg_matches(&matches).expect("serve arguments should parse");
         let config = ServeConfig::try_from(args).expect("flat-cache config should validate");
 
-        assert!(matches!(config.source, ServeSource::FlatCache { .. }));
+        std::assert_matches!(config.source, ServeSource::FlatCache { .. });
         assert_eq!(config.storage_backend(), SupportedStorageBackend::FLAT);
         assert_eq!(config.egress_compression(), WireEncoding::Raw);
         assert!(config.peerix_tracker.is_none());

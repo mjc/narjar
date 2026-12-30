@@ -603,10 +603,10 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("backend mismatch"),
         };
-        assert!(matches!(
+        std::assert_matches!(
             error.get_ref().unwrap().downcast_ref::<ControlFailure>(),
             Some(ControlFailure::BackendMismatch)
-        ));
+        );
         let mut invalid = options();
         invalid.max_bytes = Some(1);
         invalid.target_bytes = Some(2);
@@ -614,10 +614,10 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("invalid policy"),
         };
-        assert!(matches!(
+        std::assert_matches!(
             error.get_ref().unwrap().downcast_ref::<ControlFailure>(),
             Some(ControlFailure::Policy(_))
-        ));
+        );
         service
             .finish(Instant::now() + Duration::from_secs(5))
             .unwrap();
@@ -647,12 +647,12 @@ mod tests {
                 Err(error) => error,
                 Ok(_) => panic!("busy collector"),
             };
-            assert!(matches!(
+            std::assert_matches!(
                 second.get_ref().unwrap().downcast_ref::<ControlFailure>(),
                 Some(ControlFailure::Busy)
-            ));
+            );
             drop(release);
-            assert!(matches!(
+            std::assert_matches!(
                 first
                     .join()
                     .unwrap()
@@ -662,7 +662,7 @@ mod tests {
                     .unwrap()
                     .downcast_ref::<ControlFailure>(),
                 Some(ControlFailure::Changed)
-            ));
+            );
         });
         service
             .finish(Instant::now() + Duration::from_secs(5))
@@ -730,10 +730,10 @@ mod tests {
         let error = collect(root.path(), options(), RetryPolicy::default())
             .err()
             .unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             error.get_ref().unwrap().downcast_ref::<ControlFailure>(),
             Some(ControlFailure::Changed)
-        ));
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         service
             .finish(Instant::now() + Duration::from_secs(5))

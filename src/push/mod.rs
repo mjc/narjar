@@ -1648,7 +1648,10 @@ mod tests {
                 let read = stream.read(&mut buffer).expect("read GET request");
                 assert_ne!(read, 0, "GET request ended before its headers");
                 request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                if request
+                    .array_windows::<4>()
+                    .any(|window| window == b"\r\n\r\n")
+                {
                     return String::from_utf8(request).expect("GET request should be UTF-8");
                 }
             }
@@ -1732,8 +1735,9 @@ mod tests {
                     let read = stream.read(&mut buffer).expect("read upload request");
                     assert_ne!(read, 0, "upload request ended before its body");
                     request.extend_from_slice(&buffer[..read]);
-                    let Some(header_end) =
-                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    let Some(header_end) = request
+                        .array_windows::<4>()
+                        .position(|window| window == b"\r\n\r\n")
                     else {
                         continue;
                     };
@@ -1741,10 +1745,9 @@ mod tests {
                     let content_length = request[..header_end]
                         .split(|&byte| byte == b'\n')
                         .find_map(|line| {
-                            let separator = line.iter().position(|&byte| byte == b':')?;
-                            let (name, value) = line.split_at(separator);
+                            let (name, value) = line.split_once(|&byte| byte == b':')?;
                             name.eq_ignore_ascii_case(b"content-length")
-                                .then(|| &value[1..])
+                                .then_some(value)
                                 .and_then(|value| std::str::from_utf8(value).ok())
                                 .and_then(|value| value.trim().parse::<usize>().ok())
                         })
@@ -1812,17 +1815,18 @@ mod tests {
                 let read = stream.read(&mut buffer).expect("read redirect request");
                 assert_ne!(read, 0, "redirect request ended before its body");
                 request.extend_from_slice(&buffer[..read]);
-                let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                let Some(header_end) = request
+                    .array_windows::<4>()
+                    .position(|window| window == b"\r\n\r\n")
                 else {
                     continue;
                 };
                 let content_length = request[..header_end]
                     .split(|&byte| byte == b'\n')
                     .find_map(|line| {
-                        let separator = line.iter().position(|&byte| byte == b':')?;
-                        let (name, value) = line.split_at(separator);
+                        let (name, value) = line.split_once(|&byte| byte == b':')?;
                         name.eq_ignore_ascii_case(b"content-length")
-                            .then(|| &value[1..])
+                            .then_some(value)
                             .and_then(|value| std::str::from_utf8(value).ok())
                             .and_then(|value| value.trim().parse::<usize>().ok())
                     })
@@ -1918,18 +1922,18 @@ mod tests {
                     let read = stream.read(&mut buffer).expect("read content-type request");
                     assert_ne!(read, 0, "content-type request ended before its headers");
                     request.extend_from_slice(&buffer[..read]);
-                    let Some(header_end) =
-                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    let Some(header_end) = request
+                        .array_windows::<4>()
+                        .position(|window| window == b"\r\n\r\n")
                     else {
                         continue;
                     };
                     let content_length = request[..header_end]
                         .split(|&byte| byte == b'\n')
                         .find_map(|line| {
-                            let separator = line.iter().position(|&byte| byte == b':')?;
-                            let (name, value) = line.split_at(separator);
+                            let (name, value) = line.split_once(|&byte| byte == b':')?;
                             name.eq_ignore_ascii_case(b"content-length")
-                                .then(|| &value[1..])
+                                .then_some(value)
                                 .and_then(|value| std::str::from_utf8(value).ok())
                                 .and_then(|value| value.trim().parse::<usize>().ok())
                         })
@@ -1944,7 +1948,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().expect("accept content-type request");
                 let request = read_request(&mut stream);
                 let header_end = request
-                    .windows(4)
+                    .array_windows::<4>()
                     .position(|window| window == b"\r\n\r\n")
                     .expect("content-type request should contain headers");
                 let headers = String::from_utf8_lossy(&request[..header_end]);

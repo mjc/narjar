@@ -108,7 +108,7 @@ mod tests {
         let mut frame = Vec::new();
         write_frame(&mut frame, &value).unwrap();
         assert_eq!(read_frame::<(u64, String)>(&frame[..]).unwrap(), value);
-        let length = u32::from_be_bytes(frame[4..8].try_into().unwrap());
+        let length = u32::from_be_bytes(*frame[4..8].as_array::<4>().unwrap());
         frame[4..8].copy_from_slice(&(length + 1).to_be_bytes());
         frame.push(0);
         assert_eq!(

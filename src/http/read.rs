@@ -1375,7 +1375,7 @@ mod tests {
 
     fn response_parts(response: &[u8]) -> (&str, &[u8]) {
         let boundary = response
-            .windows(4)
+            .array_windows::<4>()
             .position(|window| window == b"\r\n\r\n")
             .unwrap();
         let headers = std::str::from_utf8(&response[..boundary]).unwrap();
@@ -1460,14 +1460,11 @@ mod tests {
 
     #[test]
     fn peerix_paths_are_ordinary_cache_misses() {
-        assert!(matches!(
-            CacheRoute::classify("/peerix/peers"),
-            RouteMatch::Missing
-        ));
-        assert!(matches!(
+        std::assert_matches!(CacheRoute::classify("/peerix/peers"), RouteMatch::Missing);
+        std::assert_matches!(
             CacheRoute::classify("/peerix/find/0123456789abcdfghijklmnpqrsvwxyz"),
             RouteMatch::Missing
-        ));
+        );
     }
 
     #[test]
@@ -1484,36 +1481,36 @@ mod tests {
 
     #[test]
     fn legacy_main_prefix_maps_to_cache_routes() {
-        assert!(matches!(
+        std::assert_matches!(
             CacheRoute::classify("/main/nix-cache-info"),
             RouteMatch::Found(CacheRoute::CacheInfo)
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             CacheRoute::classify("/main/00000000000000000000000000000000.narinfo"),
             RouteMatch::Found(CacheRoute::NarInfo(_))
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             CacheRoute::classify(
                 "/main/nar/0000000000000000000000000000000000000000000000000000.nar"
             ),
             RouteMatch::Found(CacheRoute::Nar(name)) if name.encoding() == WireEncoding::Raw
-        ));
+        );
     }
 
     #[test]
     fn encoded_nar_routes_preserve_the_requested_encoding() {
-        assert!(matches!(
+        std::assert_matches!(
             CacheRoute::classify("/nar/0000000000000000000000000000000000000000000000000000.nar.xz"),
             RouteMatch::Found(CacheRoute::Nar(name))
                 if name.encoding() == WireEncoding::Compressed(CompressionCodec::Xz)
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             CacheRoute::classify(
                 "/nar/0000000000000000000000000000000000000000000000000000.nar.zst"
             ),
             RouteMatch::Found(CacheRoute::Nar(name))
                 if name.encoding() == WireEncoding::Compressed(CompressionCodec::Zstd)
-        ));
+        );
     }
 
     #[test]
@@ -1521,26 +1518,17 @@ mod tests {
         let nar = "/nar/0000000000000000000000000000000000000000000000000000.nar";
         let narinfo = "/00000000000000000000000000000000.narinfo";
 
-        assert!(matches!(request_route("/metrics"), MetricsRoute::Metrics));
-        assert!(matches!(
-            request_route("/main/metrics"),
-            MetricsRoute::Metrics
-        ));
-        assert!(matches!(request_route(nar), MetricsRoute::Nar));
-        assert!(matches!(
+        std::assert_matches!(request_route("/metrics"), MetricsRoute::Metrics);
+        std::assert_matches!(request_route("/main/metrics"), MetricsRoute::Metrics);
+        std::assert_matches!(request_route(nar), MetricsRoute::Nar);
+        std::assert_matches!(
             request_route("/main/nar/0000000000000000000000000000000000000000000000000000.nar"),
             MetricsRoute::Nar
-        ));
-        assert!(matches!(request_route(narinfo), MetricsRoute::NarInfo));
-        assert!(matches!(
-            request_route("/nar/not-a-hash.nar"),
-            MetricsRoute::Invalid
-        ));
-        assert!(matches!(request_route("/stats"), MetricsRoute::Missing));
-        assert!(matches!(
-            request_route("/unrecognized"),
-            MetricsRoute::Missing
-        ));
+        );
+        std::assert_matches!(request_route(narinfo), MetricsRoute::NarInfo);
+        std::assert_matches!(request_route("/nar/not-a-hash.nar"), MetricsRoute::Invalid);
+        std::assert_matches!(request_route("/stats"), MetricsRoute::Missing);
+        std::assert_matches!(request_route("/unrecognized"), MetricsRoute::Missing);
     }
     #[test]
     fn readiness_responses_preserve_each_bounded_failure_reason() {

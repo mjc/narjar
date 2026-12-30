@@ -224,9 +224,9 @@ fn parse_header(bytes: &[u8]) -> Result<(ChunkManifest, usize), ManifestError> {
         return Err(ManifestError::InvalidHeader);
     }
     let profile = ChunkProfile::from_id(bytes[9])?;
-    let hash = NarHash::from_digest(bytes[12..44].try_into().unwrap());
-    let size = u64::from_le_bytes(bytes[44..52].try_into().unwrap());
-    let count = u64::from_le_bytes(bytes[52..60].try_into().unwrap());
+    let hash = NarHash::from_digest(*bytes[12..44].as_array::<32>().unwrap());
+    let size = u64::from_le_bytes(*bytes[44..52].as_array::<8>().unwrap());
+    let count = u64::from_le_bytes(*bytes[52..60].as_array::<8>().unwrap());
     let records = usize::try_from(count)
         .map_err(|_| ManifestError::LengthOverflow)?
         .checked_mul(MANIFEST_RECORD_BYTES)
@@ -245,8 +245,8 @@ pub(crate) fn parse_record(bytes: &[u8]) -> Result<ChunkDescriptor, ManifestErro
         return Err(ManifestError::Truncated);
     }
     Ok(ChunkDescriptor::new(
-        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
-        ChunkHash::from_digest(bytes[8..].try_into().unwrap()),
+        u64::from_le_bytes(*bytes[..8].as_array::<8>().unwrap()),
+        ChunkHash::from_digest(*bytes[8..].as_array::<32>().unwrap()),
     ))
 }
 

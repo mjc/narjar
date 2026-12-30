@@ -3230,13 +3230,13 @@ mod tests {
         metrics.record_population_scan(StorageBackend::Flat, Ok(counts), started_at, 2.5);
 
         let first = metrics.snapshot().inventory;
-        assert!(matches!(
+        std::assert_matches!(
             first,
             super::SampleState::Measured { ref value, .. }
                 if value.structurally_valid_narinfo_entries == 4
                     && value.narinfo_claimed_nar_bytes == 360
                     && value.raw_bytes == 900
-        ));
+        );
         let exposition = metrics.render(true, None, 0, 0);
         assert!(
             exposition.contains("narjar_cache_population_sample_available{state=\"measured\"} 1")
@@ -3270,13 +3270,13 @@ mod tests {
             0.0,
         );
         let refreshed = metrics.snapshot().inventory;
-        assert!(matches!(
+        std::assert_matches!(
             refreshed,
             super::SampleState::Stale { ref value, .. }
                 if value.backend == StorageBackend::Flat
                     && value.structurally_valid_narinfo_entries == 4
                     && value.raw_bytes == 900
-        ));
+        );
         let exposition = metrics.render(true, None, 0, 0);
         assert!(exposition.contains("narjar_cache_population_sample_available{state=\"stale\"} 1"));
         assert!(exposition.contains("narjar_cache_population_refresh_failed 1"));
@@ -3342,10 +3342,10 @@ mod tests {
         );
 
         let snapshot = metrics.snapshot();
-        assert!(matches!(
+        std::assert_matches!(
             &snapshot.inventory,
             super::SampleState::Stale { value, .. } if value.raw_bytes == 900
-        ));
+        );
         let attempt = snapshot
             .inventory_attempt
             .as_ref()
@@ -3557,20 +3557,20 @@ mod tests {
         let metrics = Metrics::default();
         metrics.sample_filesystem_sidecar(&sample_path, &storage_root);
         let snapshot = metrics.snapshot();
-        assert!(matches!(
+        std::assert_matches!(
             snapshot.filesystem,
             SampleState::Measured { ref value, .. } if value.used_bytes == 20
-        ));
+        );
 
         std::fs::remove_file(&sample_path).expect("sample should be removed");
         symlink(temporary.path().join("missing"), &sample_path)
             .expect("sample symlink should be created");
         metrics.sample_filesystem_sidecar(&sample_path, &storage_root);
         let snapshot = metrics.snapshot();
-        assert!(matches!(
+        std::assert_matches!(
             snapshot.filesystem,
             SampleState::Stale { ref value, .. } if value.used_bytes == 20
-        ));
+        );
         assert!(
             render_prometheus(&snapshot).contains("narjar_zfs_sample_available{state=\"stale\"} 0")
         );
@@ -3680,10 +3680,10 @@ mod tests {
         std::fs::write(&sample_path, serde_json::to_vec(&stale_sample).unwrap()).unwrap();
         metrics.sample_filesystem_sidecar(&sample_path, &storage_root);
         let stale = metrics.snapshot();
-        assert!(matches!(
+        std::assert_matches!(
             stale.filesystem,
             SampleState::Stale { ref value, .. } if value.used_bytes == 20
-        ));
+        );
         assert!(
             render_prometheus(&stale).contains("narjar_zfs_sample_available{state=\"stale\"} 0")
         );
@@ -4013,14 +4013,14 @@ mod tests {
             value: 3_000_u64,
         };
         let stale = super::next_sample_state(&measured, Err(()), 20, "test_read_failed");
-        assert!(matches!(
+        std::assert_matches!(
             stale,
             super::SampleState::Stale {
                 sampled_at_unix_seconds: 10,
                 value: 3_000,
                 ..
             }
-        ));
+        );
 
         let unavailable = super::next_sample_state(
             &super::SampleState::<u64>::NeverSampled,
@@ -4028,10 +4028,7 @@ mod tests {
             20,
             "test_read_failed",
         );
-        assert!(matches!(
-            unavailable,
-            super::SampleState::Unavailable { .. }
-        ));
+        std::assert_matches!(unavailable, super::SampleState::Unavailable { .. });
     }
 
     #[test]
@@ -4347,10 +4344,7 @@ mod tests {
         std::fs::rename(&parked, &staging).unwrap();
 
         assert_eq!(sampled.pressure.readiness, StorageReadiness::ProbeFailed);
-        assert!(matches!(
-            sampled.pressure.capacity,
-            SampleState::Stale { .. }
-        ));
+        std::assert_matches!(sampled.pressure.capacity, SampleState::Stale { .. });
     }
 
     #[test]
@@ -4387,13 +4381,13 @@ mod tests {
         metrics.record_capacity_sample(Err(StorageError::InsufficientSpace), 10, 105);
         let stale = metrics.snapshot();
         assert_eq!(stale.pressure.readiness, StorageReadiness::ProbeFailed);
-        assert!(matches!(
+        std::assert_matches!(
             stale.pressure.capacity,
             SampleState::Stale {
                 sampled_at_unix_seconds: 100,
                 ..
             }
-        ));
+        );
         let stale = render_prometheus(&stale);
         assert!(stale.contains("narjar_storage_capacity_sample_state{state=\"stale\"} 1\n"));
         assert!(stale.contains("narjar_storage_estimated_headroom_bytes 5\n"));

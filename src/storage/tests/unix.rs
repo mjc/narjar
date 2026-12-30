@@ -82,10 +82,10 @@ fn failed_destination_rollback_retains_recovery_evidence() {
         },
     );
     fs::set_permissions(&nar_directory, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.to_string() == "injected destination sync failure"
-    ));
+    );
     assert!(storage.layout().nar_path(hash).exists());
     assert_eq!(transaction_record_count(&storage), 1);
     assert!(storage.recovery_required().unwrap());
@@ -114,10 +114,10 @@ fn a_failed_journal_completion_preserves_the_original_publication_error() {
     );
     fs::set_permissions(&transactions, fs::Permissions::from_mode(0o700)).unwrap();
 
-    assert!(matches!(
+    std::assert_matches!(
         result,
         Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::ConnectionAborted
-    ));
+    );
     assert!(storage.layout().nar_path(hash).exists());
     assert_eq!(storage.temporary_objects(), 0);
     assert_eq!(transaction_record_count(&storage), 1);
@@ -174,10 +174,10 @@ fn process_lock_excludes_a_second_process_using_a_directory_alias() {
 fn initialization_rejects_a_writable_data_root_before_creating_layout_files() {
     let directory = TestDir::new();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o777)).unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         Directory::open(directory.path()),
         Err(error) if error.kind() == io::ErrorKind::InvalidData
-    ));
+    );
     assert_eq!(directory_entry_count(directory.path()), 0);
 }
 

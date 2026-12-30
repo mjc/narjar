@@ -77,10 +77,10 @@ fn encode(
 fn empty_symlink_targets_are_rejected_before_writing_a_node() {
     let mut bytes = Vec::new();
     let mut encoder = Encoder::new(&mut bytes).unwrap();
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::Symlink(b"")),
         Err(EncodeError::NonCanonical(_))
-    ));
+    );
     drop(encoder);
     assert_eq!(bytes.len(), 24, "only the NAR magic was written");
 }
@@ -168,10 +168,10 @@ fn preserves_streamed_payload_and_directory_order() {
 #[test]
 fn rejects_noncanonical_or_incomplete_events() {
     let mut encoder = Encoder::new(Vec::new()).expect("header");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::Entry(b"orphan")),
         Err(EncodeError::Invalid(_))
-    ));
+    );
 
     let mut encoder = Encoder::new(Vec::new()).expect("header");
     encoder.push(Event::BeginDirectory).expect("directory");
@@ -183,10 +183,10 @@ fn rejects_noncanonical_or_incomplete_events() {
         })
         .expect("file");
     encoder.push(Event::EndFile).expect("file end");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::Entry(b"a")),
         Err(EncodeError::NonCanonical(_))
-    ));
+    );
 
     let mut encoder = Encoder::new(Vec::new()).expect("header");
     encoder
@@ -196,10 +196,7 @@ fn rejects_noncanonical_or_incomplete_events() {
         })
         .expect("file");
     encoder.push(Event::FileChunk(b"x")).expect("chunk");
-    assert!(matches!(
-        encoder.push(Event::EndFile),
-        Err(EncodeError::Invalid(_))
-    ));
+    std::assert_matches!(encoder.push(Event::EndFile), Err(EncodeError::Invalid(_)));
 }
 
 #[test]
@@ -209,22 +206,22 @@ fn root_completion_and_directory_children_have_explicit_transitions() {
     encoder
         .push(Event::EndDirectory)
         .expect("complete root directory");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::Symlink(b"too-late")),
         Err(EncodeError::Invalid("events follow the completed root"))
-    ));
+    );
 
     let mut encoder = Encoder::new(Vec::new()).expect("header");
     encoder.push(Event::BeginDirectory).expect("root directory");
     encoder
         .push(Event::Entry(b"child"))
         .expect("directory entry");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::EndDirectory),
         Err(EncodeError::Invalid(
             "directory end is outside a directory or has an open child"
         ))
-    ));
+    );
 }
 
 #[test]
@@ -260,12 +257,12 @@ fn nested_directory_completion_restores_parent_ordering() {
     encoder
         .push(Event::EndDirectory)
         .expect("complete nested directory");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::Entry(b"a")),
         Err(EncodeError::NonCanonical(
             "directory entries are not strictly ordered"
         ))
-    ));
+    );
 }
 
 #[test]
@@ -291,13 +288,13 @@ fn handles_faulting_writers_and_invariant_chunking() {
     assert_eq!(one_chunk.1, split_chunks.1);
 
     let mut encoder = Encoder::new(FailingWriter { remaining: 64 }).expect("header");
-    assert!(matches!(
+    std::assert_matches!(
         encoder.push(Event::BeginFile {
             executable: false,
             size: 0,
         }),
         Err(EncodeError::Io(_))
-    ));
+    );
 }
 
 #[test]
@@ -310,7 +307,7 @@ fn encode_error_exposes_the_writer_error_as_its_source() {
         })
         .expect_err("the writer should fail");
 
-    assert!(matches!(error, EncodeError::Io(_)));
+    std::assert_matches!(error, EncodeError::Io(_));
     let source = std::error::Error::source(&error)
         .and_then(|source| source.downcast_ref::<io::Error>())
         .expect("the writer error should be exposed as the source");

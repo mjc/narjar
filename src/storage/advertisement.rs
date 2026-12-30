@@ -760,10 +760,10 @@ mod tests {
         let store = StoreHash::parse("00000000000000000000000000000000").unwrap();
         let metadata = directory.path().join(format!("{}.narinfo", store.as_str()));
         std::fs::write(&metadata, b"existing cached metadata").unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             storage.configure_advertisement_leases(NonZeroU64::new(60).unwrap(), u64::MAX),
             Err(StorageError::InsufficientSpace)
-        ));
+        );
         assert!(
             !directory.path().join(DIRECTORY).exists(),
             "failed admission must not leave an incomplete retention directory"
@@ -793,10 +793,7 @@ mod tests {
         storage
             .configure_advertisement_leases(NonZeroU64::new(60).unwrap(), 0)
             .unwrap();
-        assert!(matches!(
-            storage.advertisements,
-            AdvertisementLeases::Active { .. }
-        ));
+        std::assert_matches!(storage.advertisements, AdvertisementLeases::Active { .. });
     }
 
     #[test]
@@ -804,10 +801,10 @@ mod tests {
         let (directory, mut storage, store, identity) = advertised_fixture();
         let policy_path = directory.path().join(DIRECTORY).join(POLICY);
         let previous_policy = std::fs::read(&policy_path).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             storage.configure_advertisement_leases(NonZeroU64::new(60).unwrap(), u64::MAX),
             Err(StorageError::InsufficientSpace)
-        ));
+        );
         assert_eq!(std::fs::read(&policy_path).unwrap(), previous_policy);
         drop(storage);
         let storage = Storage::open(
@@ -964,10 +961,10 @@ mod tests {
             panic!("fixture configures retention");
         };
         policy.min_free_bytes = u64::MAX;
-        assert!(matches!(
+        std::assert_matches!(
             storage.publish_narinfo_with_claims(metadata.claims(), encoded.clone()),
             Err(StorageError::InsufficientSpace)
-        ));
+        );
         assert!(storage.open_narinfo(&store).unwrap().is_none());
         assert!(
             directory
@@ -988,10 +985,10 @@ mod tests {
         storage
             .force_advertisement_renewal_with_unavailable_reserve_for_test(store)
             .unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             storage.publish_narinfo_with_claims(metadata.claims(), encoded.clone()),
             Err(StorageError::InsufficientSpace)
-        ));
+        );
         assert_eq!(
             std::fs::read(directory.path().join(format!("{}.narinfo", store.as_str()))).unwrap(),
             encoded,
@@ -1111,10 +1108,10 @@ mod tests {
             .reader(ProtectedObject::Publication(store))
             .unwrap()
             .unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             storage.renew_advertisement_lease(&reader, &[]),
             Err(StorageError::InsufficientSpace)
-        ));
+        );
         let after: AdvertisementLease =
             read_record(directory, &lease_name(store)).unwrap().unwrap();
         assert_eq!(after.retention.expires_at(), before.retention.expires_at());

@@ -178,10 +178,10 @@ fn tls_reads_fail_after_the_response_header_deadline() {
         per_write: None,
     };
 
-    assert!(matches!(
+    std::assert_matches!(
         transport.await_input(supplied),
         Err(ureq::Error::Timeout(Timeout::RecvResponse))
-    ));
+    );
     assert!(calls.lock().unwrap().is_empty());
 }
 
@@ -202,10 +202,10 @@ fn tls_reads_that_finish_after_the_response_header_deadline_return_timeout() {
         per_write: None,
     };
 
-    assert!(matches!(
+    std::assert_matches!(
         transport.await_input(supplied),
         Err(ureq::Error::Timeout(Timeout::RecvResponse))
-    ));
+    );
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
@@ -227,10 +227,10 @@ fn tls_writes_that_finish_after_the_response_header_deadline_return_timeout() {
         per_write: None,
     };
 
-    assert!(matches!(
+    std::assert_matches!(
         transport.transmit_output(3, timeout),
         Err(ureq::Error::Timeout(Timeout::RecvResponse))
-    ));
+    );
 }
 
 #[test]
@@ -286,7 +286,9 @@ fn https_put_response_deadline_bounds_fragmented_tls_records() {
             let count = tls.read(&mut buffer).expect("read TLS HTTP request");
             assert_ne!(count, 0, "client closed before completing TLS HTTP request");
             request.extend_from_slice(&buffer[..count]);
-            let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            let Some(header_end) = request
+                .array_windows::<4>()
+                .position(|window| window == b"\r\n\r\n")
             else {
                 continue;
             };
@@ -344,8 +346,9 @@ fn https_put_response_deadline_bounds_fragmented_tls_records() {
         .send("nar");
     server.join().expect("TLS response server should exit");
 
-    assert!(
-        matches!(result, Err(ureq::Error::Timeout(Timeout::RecvResponse))),
+    std::assert_matches!(
+        result,
+        Err(ureq::Error::Timeout(Timeout::RecvResponse)),
         "a TLS record trickled past the response deadline should time out: {result:?}"
     );
 }
@@ -463,14 +466,14 @@ fn stalled_writes_and_reads_propagate_timeout_errors() {
         timeout: IDLE,
         response_deadline: None,
     };
-    assert!(matches!(
+    std::assert_matches!(
         transport.transmit_output(0, NO_DEADLINE),
         Err(ureq::Error::Timeout(Timeout::SendBody))
-    ));
-    assert!(matches!(
+    );
+    std::assert_matches!(
         transport.await_input(NO_DEADLINE),
         Err(ureq::Error::Timeout(Timeout::RecvBody))
-    ));
+    );
 }
 
 #[derive(Debug)]
@@ -647,6 +650,6 @@ fn stalled_response_headers_and_body_time_out_on_loopback() {
             .and_then(|mut response| response.body_mut().read_to_vec());
         let _ = release.send(());
         server.join().unwrap();
-        assert!(matches!(result, Err(ureq::Error::Timeout(_))), "{result:?}");
+        std::assert_matches!(result, Err(ureq::Error::Timeout(_)), "{result:?}");
     }
 }

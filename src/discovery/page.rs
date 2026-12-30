@@ -135,14 +135,15 @@ mod tests {
     #[test]
     fn html_escaping_borrows_unchanged_text_and_preserves_utf8_around_entities() {
         for text in ["", "https://cache.example", "clé publique 🔑"] {
-            assert!(matches!(escape_html(text), Cow::Borrowed(value) if value == text));
+            std::assert_matches!(escape_html(text), Cow::Borrowed(value) if value == text);
         }
         assert_eq!(
             escape_html("clé <publique> & \"trust\" '🔑'"),
             "clé &lt;publique&gt; &amp; &quot;trust&quot; &#39;🔑&#39;"
         );
-        assert!(
-            matches!(escape_html("<&\"'>"), Cow::Owned(value) if value == "&lt;&amp;&quot;&#39;&gt;")
+        std::assert_matches!(
+            escape_html("<&\"'>"),
+            Cow::Owned(value) if value == "&lt;&amp;&quot;&#39;&gt;"
         );
     }
 

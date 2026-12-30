@@ -1690,26 +1690,26 @@ mod tests {
 
         for bytes in [vec![], vec![0; MAX_RECORD_BYTES as usize + 1]] {
             fs::write(&capacity, bytes).unwrap();
-            assert!(matches!(
+            std::assert_matches!(
                 read_capacity_record(directory.path()),
                 Err(NativeStoreLeaseError::InvalidCapacityRecord)
-            ));
-            assert!(matches!(
+            );
+            std::assert_matches!(
                 read_optional_record(&capacity, directory.path()),
                 Err(NativeStoreLeaseError::InvalidRecord)
-            ));
+            );
         }
 
         fs::remove_file(&capacity).unwrap();
         fs::create_dir(&capacity).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             read_capacity_record(directory.path()),
             Err(NativeStoreLeaseError::InvalidCapacityRecord)
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             read_optional_record(&capacity, directory.path()),
             Err(NativeStoreLeaseError::InvalidRecord)
-        ));
+        );
         fs::remove_dir(&capacity).unwrap();
         #[cfg(target_os = "linux")]
         {
@@ -1719,14 +1719,14 @@ mod tests {
                 rustix::fs::Mode::from_raw_mode(0o600),
             )
             .unwrap();
-            assert!(matches!(
+            std::assert_matches!(
                 read_capacity_record(directory.path()),
                 Err(NativeStoreLeaseError::InvalidCapacityRecord)
-            ));
-            assert!(matches!(
+            );
+            std::assert_matches!(
                 read_optional_record(&capacity, directory.path()),
                 Err(NativeStoreLeaseError::InvalidRecord)
-            ));
+            );
             fs::remove_file(&capacity).unwrap();
         }
         let target = directory.path().join("target");
@@ -1736,14 +1736,14 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&target, &capacity).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             read_capacity_record(directory.path()),
             Err(NativeStoreLeaseError::InvalidCapacityRecord)
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             read_optional_record(&capacity, directory.path()),
             Err(NativeStoreLeaseError::InvalidRecord)
-        ));
+        );
 
         for result in [
             read_capacity_record(&target).map(|_| ()),
@@ -1775,10 +1775,10 @@ mod tests {
             .unwrap()
             .write_all(&[0])
             .unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             read_optional_record(&path, &fixture.store_dir),
             Err(NativeStoreLeaseError::InvalidRecord)
-        ));
+        );
         let capacity = fixture.roots_dir.join(CAPACITY_FILE);
         OpenOptions::new()
             .append(true)
@@ -1786,10 +1786,10 @@ mod tests {
             .unwrap()
             .write_all(&[0])
             .unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             read_capacity_record(&fixture.roots_dir),
             Err(NativeStoreLeaseError::InvalidCapacityRecord)
-        ));
+        );
     }
 
     #[test]
@@ -2045,10 +2045,10 @@ mod tests {
         let manager = fixture.reopen(2);
 
         assert_eq!(manager.snapshot().expect("snapshot").active, 1);
-        assert!(matches!(
+        std::assert_matches!(
             manager.release(&lease, now + 1),
             Err(NativeStoreLeaseError::LeaseStillLive)
-        ));
+        );
         manager
             .release(&lease, lease.expires_at_unix_seconds())
             .expect("expired lease should release");
@@ -2103,10 +2103,10 @@ mod tests {
             .acquire(fixture.store_path.clone(), now)
             .expect("first lease should be acquired");
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.acquire(second_path.clone(), now),
             Err(NativeStoreLeaseError::CapacityExceeded)
-        ));
+        );
         assert!(!fixture.manager.root_path(&second_path).exists());
         assert_eq!(fixture.owned_records().len(), 1);
         let snapshot = fixture.manager.snapshot().expect("snapshot");
@@ -2130,10 +2130,10 @@ mod tests {
             .manager
             .acquire(fixture.store_path.clone(), now)
             .expect("first manager should consume the only slot");
-        assert!(matches!(
+        std::assert_matches!(
             other_manager.acquire(second_path.clone(), now),
             Err(NativeStoreLeaseError::CapacityExceeded)
-        ));
+        );
         assert_eq!(other_manager.snapshot().expect("shared snapshot").active, 1);
         assert!(!other_manager.root_path(&second_path).exists());
     }
@@ -2172,10 +2172,10 @@ mod tests {
             .validate_store_path(&unregistered_path)
             .expect("filesystem path syntax should be valid");
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.acquire(unregistered_path.clone(), 1),
             Err(NativeStoreLeaseError::UnregisteredStorePath)
-        ));
+        );
         assert_eq!(fixture.manager.snapshot().expect("snapshot").active, 0);
         assert!(!fixture.manager.root_path(&unregistered_path).exists());
         assert!(fixture.owned_records().is_empty());
@@ -2264,13 +2264,13 @@ mod tests {
         );
         assert!(!record_path.exists());
 
-        assert!(matches!(
+        std::assert_matches!(
             surviving_manager.acquire(
                 fixture.store_path.clone(),
                 lease.expires_at_unix_seconds() + 1
             ),
             Err(NativeStoreLeaseError::RecoveryRequired)
-        ));
+        );
         surviving_manager
             .recover(lease.expires_at_unix_seconds() + 1)
             .expect("explicit recovery should finish the interrupted reconciliation");
@@ -2384,17 +2384,17 @@ mod tests {
         .expect("interrupted capacity mutation should be durable");
         fail_nth_directory_sync(&lease_directory, 1);
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.snapshot(),
             Err(NativeStoreLeaseError::Io(_))
-        ));
+        );
         assert!(fixture.manager.root_path(&fixture.store_path).is_symlink());
 
         fail_nth_directory_sync(&lease_directory, 1);
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.snapshot(),
             Err(NativeStoreLeaseError::Io(_))
-        ));
+        );
         assert!(
             read_capacity_record(&fixture.roots_dir)
                 .expect("pending capacity should remain readable")
@@ -2432,10 +2432,10 @@ mod tests {
             }
         };
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.acquire_with_clock(other_path, &mut clock),
             Err(NativeStoreLeaseError::ClockBeforeEpoch)
-        ));
+        );
         assert!(fixture.manager.root_path(&fixture.store_path).is_symlink());
         assert_eq!(
             read_required_record(
@@ -2464,10 +2464,10 @@ mod tests {
             .manager
             .acquire(fixture.store_path.clone(), 1)
             .expect("first manager should create the expiring lease");
-        assert!(matches!(
+        std::assert_matches!(
             stale_manager.acquire(next_path.clone(), 4_000),
             Err(NativeStoreLeaseError::CapacityExceeded)
-        ));
+        );
         assert!(
             fixture.manager.root_path(&fixture.store_path).is_symlink(),
             "a request must not run expiry cleanup"
@@ -2687,7 +2687,7 @@ mod tests {
             .acquire(fixture.store_path.clone(), now)
             .expect_err("sync failure after committed record must be reported");
 
-        assert!(matches!(error, NativeStoreLeaseError::Io(_)));
+        std::assert_matches!(error, NativeStoreLeaseError::Io(_));
         assert!(fixture.manager.root_path(&fixture.store_path).is_symlink());
         assert_eq!(
             fixture.manager.snapshot().expect("recovered count").active,
@@ -2705,7 +2705,7 @@ mod tests {
             .acquire(fixture.store_path.clone(), 10)
             .expect_err("capacity metadata sync failure should abort acquisition");
 
-        assert!(matches!(error, NativeStoreLeaseError::Io(_)));
+        std::assert_matches!(error, NativeStoreLeaseError::Io(_));
         assert_eq!(
             fixture
                 .manager
@@ -2734,10 +2734,10 @@ mod tests {
         std::os::unix::fs::symlink(&foreign_path, &root).expect("foreign root should be installed");
         let now = now_unix_seconds().expect("clock should be available");
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.acquire(fixture.store_path.clone(), now),
             Err(NativeStoreLeaseError::RootConflict)
-        ));
+        );
         fixture
             .manager
             .recover(now)
@@ -2760,10 +2760,10 @@ mod tests {
             .expect("foreign matching root should be installed");
         let now = now_unix_seconds().expect("clock should be available");
 
-        assert!(matches!(
+        std::assert_matches!(
             fixture.manager.acquire(fixture.store_path.clone(), now),
             Err(NativeStoreLeaseError::RootConflict)
-        ));
+        );
         fixture
             .manager
             .recover(now)
@@ -3002,10 +3002,10 @@ mod tests {
         let new_path = manager
             .validate_store_path(&new_path)
             .expect("new store path");
-        assert!(matches!(
+        std::assert_matches!(
             manager.acquire(new_path.clone(), 3),
             Err(NativeStoreLeaseError::CapacityExceeded)
-        ));
+        );
         manager
             .cleanup_expired_at(3)
             .expect("background maintenance removes the next expired batch");
@@ -3021,10 +3021,10 @@ mod tests {
         let second_path = manager
             .validate_store_path(&second_path)
             .expect("second path");
-        assert!(matches!(
+        std::assert_matches!(
             manager.acquire(second_path, 3),
             Err(NativeStoreLeaseError::CapacityExceeded)
-        ));
+        );
         assert_eq!(manager.snapshot().expect("new active lease").active, 1);
         assert_eq!(live_paths.len(), MAX_EXPIRY_CLEANUP_PER_CALL * 3 + 1);
     }
@@ -3091,10 +3091,10 @@ mod tests {
         assert!(fixture.manager.root_path(&fixture.store_path).exists());
         assert_eq!(other.snapshot().unwrap().active, 1);
         other.cleanup_expired_at(expired).unwrap();
-        assert!(matches!(
+        std::assert_matches!(
             other.release(&lease, expired),
             Err(NativeStoreLeaseError::LeaseStillLive)
-        ));
+        );
         assert_eq!(fixture.owned_records().len(), 1);
 
         drop(delivery);
@@ -3377,11 +3377,11 @@ mod tests {
                 .err()
                 .expect("invalid root must reject delivery");
             match replacement {
-                None => assert!(matches!(
+                None => std::assert_matches!(
                     error,
                     NativeStoreLeaseError::Io(ref error) if error.kind() == io::ErrorKind::NotFound
-                )),
-                Some(_) => assert!(matches!(error, NativeStoreLeaseError::RootConflict)),
+                ),
+                Some(_) => std::assert_matches!(error, NativeStoreLeaseError::RootConflict),
             }
             let state = fixture.manager.lock_state().expect("lease state");
             assert_eq!(
@@ -3572,7 +3572,7 @@ mod tests {
         assert!(
             added.status.success(),
             "adding isolated object failed: {}",
-            command_stderr(&added)
+            command_stderr(added.stderr)
         );
         let logical_store_path = String::from_utf8(added.stdout)
             .expect("Nix store path should be UTF-8")
@@ -3616,7 +3616,7 @@ mod tests {
         assert!(
             roots.status.success(),
             "listing isolated GC roots failed: {}",
-            command_stderr(&roots)
+            command_stderr(roots.stderr)
         );
         let roots = String::from_utf8_lossy(&roots.stdout);
         assert!(
@@ -3627,7 +3627,7 @@ mod tests {
         assert!(
             first_gc.status.success(),
             "GC with lease failed: {}",
-            command_stderr(&first_gc)
+            command_stderr(first_gc.stderr)
         );
         assert!(
             lease.store_path().as_path().exists(),
@@ -3641,7 +3641,7 @@ mod tests {
         assert!(
             second_gc.status.success(),
             "GC after release failed: {}",
-            command_stderr(&second_gc)
+            command_stderr(second_gc.stderr)
         );
         assert!(
             !lease.store_path().as_path().exists(),
@@ -3659,8 +3659,8 @@ mod tests {
         .expect("nix-store command should start")
     }
 
-    fn command_stderr(output: &Output) -> String {
-        String::from_utf8_lossy(&output.stderr).into_owned()
+    fn command_stderr(stderr: Vec<u8>) -> String {
+        String::from_utf8_lossy_owned(stderr)
     }
 
     #[test]

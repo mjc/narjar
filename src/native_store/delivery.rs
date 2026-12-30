@@ -542,7 +542,7 @@ mod tests {
                 if let Event::FileChunk(chunk) = event {
                     body.extend_from_slice(chunk);
                 }
-                Ok::<(), std::convert::Infallible>(())
+                Ok::<(), !>(())
             })
             .expect("encoded stream is valid");
         assert_eq!(body, b"narjar");
@@ -602,7 +602,7 @@ mod tests {
         let fixture = NativeDeliveryFixture::new();
         let bytes = raw_nar_bytes(fixture.lease());
         let mut names = Vec::new();
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             if let Event::Entry { name } = event {
                 names.push(name.to_vec());
             }
@@ -632,7 +632,7 @@ mod tests {
         let mut names = Vec::new();
         let mut executable_files = 0;
         let mut empty_depth = None;
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             match event {
                 Event::Entry { name } => {
                     if name == b"empty" {
@@ -702,7 +702,7 @@ mod tests {
         }
         let bytes = raw_nar_bytes(fixture.lease());
         let mut names = Vec::new();
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             if let Event::Entry { name } = event {
                 names.push(name.to_vec());
             }
@@ -748,7 +748,7 @@ mod tests {
         });
         let bytes = raw_nar_bytes(fixture.lease());
         let mut targets = Vec::new();
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             if let Event::Symlink { target } = event {
                 targets.push(target.to_vec());
             }
@@ -767,7 +767,7 @@ mod tests {
         let bytes = raw_nar_bytes(fixture.lease());
         let mut symlink_targets = Vec::new();
         let mut directories = 0;
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             match event {
                 Event::Symlink { target } => symlink_targets.push(target.to_vec()),
                 Event::BeginDirectory { .. } => directories += 1,
@@ -1053,7 +1053,7 @@ mod tests {
     fn decoded_file_executable_flags(bytes: &[u8]) -> std::collections::BTreeMap<Vec<u8>, bool> {
         let mut current_entry = None;
         let mut executable_by_name = std::collections::BTreeMap::new();
-        let mut sink = |event: Event<'_>| -> Result<(), std::convert::Infallible> {
+        let mut sink = |event: Event<'_>| -> Result<(), !> {
             match event {
                 Event::Entry { name } => current_entry = Some(name.to_vec()),
                 Event::BeginFile { executable, .. } => {

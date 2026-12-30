@@ -114,14 +114,14 @@ mod tests {
             BoundedRegularFile::Valid(bytes) => assert_eq!(bytes, b"abc"),
             result => panic!("opened-directory record should fit exactly: {result:?}"),
         }
-        assert!(matches!(
+        std::assert_matches!(
             read_bounded_regular_file(&directory, "record", 2).unwrap(),
             BoundedRegularFile::Invalid
-        ));
-        assert!(matches!(
+        );
+        std::assert_matches!(
             read_bounded_regular_file(&directory, "absent", 3).unwrap(),
             BoundedRegularFile::Missing
-        ));
+        );
     }
 
     #[test]
@@ -130,19 +130,19 @@ mod tests {
             let result = record.parse::<()>(|_| panic!("there are no valid bytes to parse"));
             assert!(!matches!(result, BoundedRegularFile::Valid(_)));
         }
-        assert!(matches!(
+        std::assert_matches!(
             BoundedRegularFile::Valid(vec![0]).parse::<()>(|_| None),
             BoundedRegularFile::Invalid
-        ));
+        );
     }
 
     #[test]
     fn bounded_reads_accept_the_exact_limit_but_not_an_extra_byte() {
         assert_eq!(read_bounded_bytes(&b"abc"[..], 3).unwrap(), b"abc");
-        assert!(matches!(
+        std::assert_matches!(
             read_bounded_bytes(&b"abcd"[..], 3),
             Err(BoundedReadError::TooLarge)
-        ));
+        );
     }
 
     #[test]

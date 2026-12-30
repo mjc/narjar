@@ -38,9 +38,9 @@ pub(super) fn nar_entry_name_for_filesystem_name(name: &OsStr) -> &OsStr {
 
 #[cfg(any(target_os = "macos", test))]
 fn darwin_case_hack_decoded_name(name: &[u8]) -> &[u8] {
-    const CASE_HACK_MARKER: &[u8] = b"~nix~case~hack~";
+    const CASE_HACK_MARKER: &[u8; 15] = b"~nix~case~hack~";
     let marker_start = name
-        .windows(CASE_HACK_MARKER.len())
+        .array_windows::<15>()
         .position(|window| window == CASE_HACK_MARKER)
         .unwrap_or(name.len());
     // Match Nix's default Darwin dump: the first marker ends the NAR name,
