@@ -95,6 +95,13 @@ before uploading. They do not fetch upstream payloads; consumers must have
 that upstream configured as a substituter. Failed checks fall back to local
 upload. `--refresh` bypasses upstream checks.
 
+When `--destination-key` is set, an existing destination narinfo must carry a
+valid signature from one of those keys; otherwise `narjar push` treats it as an
+immutable destination conflict even when the store path and claims match. On a
+cache that also stores peer-fetched or upstream-signed paths (for example via
+`peerSubstituter.readThrough`), pass every public key trusted on that
+destination cache.
+
 Push and native-store serving require a local Nix store. Serving an initialized
 standalone Narjar cache does not require Nix.
 

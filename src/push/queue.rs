@@ -12,8 +12,8 @@ use rustix::fs::{FlockOperation, OFlags, statvfs};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DestinationClient, NativeCopyOptions, Push, PushError, prepare_push_paths,
-    run_dependency_waves,
+    DestinationClient, NativeCopyOptions, Push, PushBatchFailure, PushError, PushFailureKind,
+    prepare_push_paths, run_dependency_waves,
     transfer::{GetResponse, LookupPurpose, get_bounded},
 };
 use crate::{
@@ -783,7 +783,8 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
             base_backoff,
             max_backoff,
             &mut |paths| {
-                let prepared = prepare_push_paths(paths, signing_key)?;
+                let prepared = prepare_push_paths(paths, signing_key)
+                    .map_err(|error| PushBatchFailure::from_message(error.to_string()))?;
                 run_dependency_waves(&prepared.waves, &copy_options, jobs).map(|_| ())
             },
             &mut |base| check_cache_reachable(&verify_url, &layout.store_dir, base),
@@ -829,7 +830,7 @@ fn drain_batch(
     _jobs: std::num::NonZeroUsize,
     base_backoff_secs: u64,
     max_backoff_secs: u64,
-    run_push: &mut dyn FnMut(&[String]) -> Result<(), Error>,
+    run_push: &mut dyn FnMut(&[String]) -> Result<(), PushBatchFailure>,
     is_reachable: &mut dyn FnMut(&DestinationClient) -> bool,
 ) {
     if batch.is_empty() {
@@ -842,8 +843,7 @@ fn drain_batch(
                 layout.release_covered(name);
             }
         }
-        Err(error) => {
-            let reason = error.to_string();
+        Err(failure) => {
             if !is_reachable(verify_client) {
                 for (name, path) in batch {
                     layout.return_to_pending(
@@ -889,7 +889,11 @@ fn drain_batch(
                 return;
             }
             let (name, path) = &batch[0];
-            let (conflict, permanent, short_reason) = classify_push_error(&reason);
+            let (conflict, permanent) = match failure.kind {
+                PushFailureKind::Conflict => (true, false),
+                PushFailureKind::Permanent => (false, true),
+                PushFailureKind::Transient => (false, false),
+            };
             let status = if conflict {
                 "conflict"
             } else if permanent {
@@ -901,7 +905,7 @@ fn drain_batch(
                 name,
                 path,
                 status,
-                &short_reason,
+                &failure.short_reason,
                 conflict,
                 permanent,
                 !(conflict || permanent),
@@ -910,29 +914,6 @@ fn drain_batch(
             );
         }
     }
-}
-
-fn classify_push_error(message: &str) -> (bool, bool, String) {
-    let low = message.to_ascii_lowercase();
-    if low.contains("immutable destination conflict") || low.contains("http 409") {
-        return (true, false, "immutable_conflict".to_owned());
-    }
-    for (needle, reason) in [
-        ("http 400", "http_400_bad_request"),
-        ("http 413", "http_413_payload_too_large"),
-        ("http 422", "http_422_unprocessable"),
-        ("invalid concrete store path", "invalid_store_path"),
-    ] {
-        if low.contains(needle) {
-            return (false, true, reason.to_owned());
-        }
-    }
-    let short = message
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("push_failed")
-        .trim();
-    (false, false, short.chars().take(160).collect())
 }
 
 fn check_cache_reachable(base_url: &HttpUrl, store_dir: &Path, client: &DestinationClient) -> bool {
@@ -1523,7 +1504,9 @@ mod tests {
             60,
             &mut |paths| {
                 if paths.contains(&bad) {
-                    Err(Error::runtime(format!("HTTP 400 Bad Request for {bad}")))
+                    Err(PushBatchFailure::from_message(format!(
+                        "HTTP 400 Bad Request for {bad}"
+                    )))
                 } else {
                     uploaded += paths.len();
                     Ok(())
@@ -1568,5 +1551,178 @@ mod tests {
         assert_eq!(summary.consumed_requests, 1);
         assert!(fs::symlink_metadata(req_dir.join("evil.paths")).is_ok());
         assert!(!req_dir.join("001.paths").exists());
+    }
+
+    #[test]
+    fn drain_batch_marks_worker_conflict_without_retry_wait() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let conflict_path = make_output(&l.store_dir, 600, "conflict-pkg");
+        let conflict_name = basename(&conflict_path).to_owned();
+        l.enqueue_paths(std::slice::from_ref(&conflict_path), "system", None, None)
+            .unwrap();
+
+        let opts = NativeCopyOptions {
+            target: "http://127.0.0.1:1".parse().unwrap(),
+            netrc_file: None,
+            insecure_http: true,
+            destination_narinfo: super::super::DestinationNarinfoPolicy::ReuseExisting,
+            destination_keys: None,
+            verify_nar: true,
+            verify_claims: true,
+            ignore_conflicts: false,
+            compression: narjar::object::WireEncoding::Raw,
+            timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            response_timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            trusted_upstreams: super::super::TrustedUpstreams::from_configuration(&[], &[])
+                .unwrap(),
+        };
+        let dummy_client = DestinationClient::new(&opts).unwrap();
+        let claimed = l.claim_items(std::slice::from_ref(&conflict_name));
+        let path_for_worker = conflict_path.clone();
+        drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &dummy_client,
+            None,
+            std::num::NonZeroUsize::new(1).unwrap(),
+            60,
+            600,
+            &mut |_| {
+                let path = path_for_worker.clone();
+                let worker = std::thread::spawn(move || {
+                    Err(PushError::new(format!(
+                        "immutable destination conflict for {path}"
+                    )))
+                });
+                super::super::collect_copy_worker_results(vec![worker]).map(|_| ())
+            },
+            &mut |_| true,
+        );
+
+        let st = l.status(None, None, None, None, 0);
+        assert_eq!(st.pending_count, 1);
+        assert_eq!(st.conflict_count, 1);
+        assert_eq!(st.retry_wait_count, 0);
+        assert_eq!(st.items[0].name, conflict_name);
+        assert_eq!(st.items[0].last_status, "conflict");
+        assert_eq!(st.items[0].last_reason, "immutable_conflict");
+        assert!(st.items[0].conflict);
+        let item = l.load_item(&conflict_name, None);
+        assert!(item.conflict);
+        assert!(!item.permanent);
+        assert_eq!(item.next_retry_at, 0);
+    }
+
+    #[test]
+    fn drain_batch_isolates_mixed_conflict_and_transient_failures() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let conflict_path = make_output(&l.store_dir, 601, "conflict-pkg");
+        let transient_path = make_output(&l.store_dir, 602, "transient-pkg");
+        let conflict_name = basename(&conflict_path).to_owned();
+        let transient_name = basename(&transient_path).to_owned();
+        l.enqueue_paths(
+            &[conflict_path.clone(), transient_path.clone()],
+            "system",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let opts = NativeCopyOptions {
+            target: "http://127.0.0.1:1".parse().unwrap(),
+            netrc_file: None,
+            insecure_http: true,
+            destination_narinfo: super::super::DestinationNarinfoPolicy::ReuseExisting,
+            destination_keys: None,
+            verify_nar: true,
+            verify_claims: true,
+            ignore_conflicts: false,
+            compression: narjar::object::WireEncoding::Raw,
+            timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            response_timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            trusted_upstreams: super::super::TrustedUpstreams::from_configuration(&[], &[])
+                .unwrap(),
+        };
+        let dummy_client = DestinationClient::new(&opts).unwrap();
+        let claimed = l.claim_items(&[conflict_name.clone(), transient_name.clone()]);
+        let conflict_clone = conflict_path.clone();
+        drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &dummy_client,
+            None,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            60,
+            600,
+            &mut |paths| {
+                let mut workers = Vec::new();
+                if paths.contains(&conflict_clone) {
+                    let path = conflict_clone.clone();
+                    workers.push(std::thread::spawn(move || {
+                        Err(PushError::new(format!(
+                            "immutable destination conflict for {path}"
+                        )))
+                    }));
+                }
+                if paths.contains(&transient_path) {
+                    workers.push(std::thread::spawn(|| {
+                        Err(PushError::new("PUT https://cache/nar/x failed: timed out"))
+                    }));
+                }
+                super::super::collect_copy_worker_results(workers).map(|_| ())
+            },
+            &mut |_| true,
+        );
+
+        let st = l.status(None, None, None, None, 0);
+        assert_eq!(st.pending_count, 2);
+        assert_eq!(st.conflict_count, 1);
+        assert_eq!(st.retry_wait_count, 1);
+        let conflict_item = st.items.iter().find(|i| i.name == conflict_name).unwrap();
+        let transient_item = st.items.iter().find(|i| i.name == transient_name).unwrap();
+        assert_eq!(conflict_item.last_status, "conflict");
+        assert!(conflict_item.conflict);
+        assert_eq!(transient_item.last_status, "retry_wait");
+        assert!(!transient_item.conflict);
+        assert!(transient_item.last_reason.contains("timed out"));
+
+        // A single-item closure whose workers hit both a conflict and a transient error
+        // stays retry_wait until the transient error clears.
+        let single_claimed = l.claim_items(std::slice::from_ref(&conflict_name));
+        let single_conflict = conflict_path.clone();
+        drain_batch(
+            &l,
+            &single_claimed,
+            &opts,
+            &dummy_client,
+            None,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            60,
+            600,
+            &mut |_| {
+                let path = single_conflict.clone();
+                let w1 = std::thread::spawn(move || {
+                    Err(PushError::new(format!(
+                        "immutable destination conflict for {path}"
+                    )))
+                });
+                let w2 = std::thread::spawn(|| {
+                    Err(PushError::new("PUT https://cache/nar/y failed: timed out"))
+                });
+                super::super::collect_copy_worker_results(vec![w1, w2]).map(|_| ())
+            },
+            &mut |_| true,
+        );
+        let item = l.load_item(&conflict_name, None);
+        assert_eq!(item.last_status, "retry_wait");
+        assert!(!item.conflict);
+        assert!(item.last_reason.contains("timed out"));
+        assert!(item.last_reason.contains("1 conflict(s)"));
     }
 }
