@@ -266,7 +266,8 @@ pub(crate) fn run(args: Push) -> Result<(), Error> {
     let copy_options = NativeCopyOptions::from_args(&args)?;
     let prepared = prepare_push_paths(&args.paths, args.signing_key_file.as_deref())?;
     let worker_count = args.jobs.get().min(prepared.total_paths());
-    let report = run_dependency_waves(&prepared.waves, &copy_options, args.jobs)?;
+    let report = run_dependency_waves(&prepared.waves, &copy_options, args.jobs)
+        .map_err(|failure| Error::runtime(failure.message))?;
     println!(
         "push complete: uploaded {}, destination-present {}, trusted-upstream-present {}; {worker_count} workers",
         report.uploaded, report.destination_present, report.trusted_upstream_present
@@ -297,11 +298,133 @@ fn prepare_push_paths(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PushFailureKind {
+    Conflict,
+    Permanent,
+    Transient,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct PushBatchFailure {
+    pub(super) kind: PushFailureKind,
+    pub(super) short_reason: String,
+    pub(super) message: String,
+}
+
+impl PushBatchFailure {
+    pub(super) fn from_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let (kind, short_reason) = classify_push_error(&message);
+        Self {
+            kind,
+            short_reason,
+            message,
+        }
+    }
+}
+
+pub(super) fn classify_push_error(message: &str) -> (PushFailureKind, String) {
+    let low = message.to_ascii_lowercase();
+    if low.contains("immutable destination conflict") || low.contains("http 409") {
+        return (PushFailureKind::Conflict, "immutable_conflict".to_owned());
+    }
+    for (needle, reason) in [
+        ("http 400", "http_400_bad_request"),
+        ("http 413", "http_413_payload_too_large"),
+        ("http 422", "http_422_unprocessable"),
+        ("invalid concrete store path", "invalid_store_path"),
+    ] {
+        if low.contains(needle) {
+            return (PushFailureKind::Permanent, reason.to_owned());
+        }
+    }
+    let short = message
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("push_failed")
+        .trim();
+    (
+        PushFailureKind::Transient,
+        short.chars().take(160).collect(),
+    )
+}
+
+fn summarize_worker_failures(
+    transient: (usize, Option<String>),
+    permanent: (usize, Option<String>),
+    conflict: (usize, Option<String>),
+) -> PushBatchFailure {
+    let (transient_count, first_transient) = transient;
+    let (permanent_count, first_permanent) = permanent;
+    let (conflict_count, first_conflict) = conflict;
+
+    let (kind, base, extras) = if transient_count > 0 {
+        let mut extras = Vec::new();
+        if permanent_count > 0 {
+            extras.push(format!("{permanent_count} permanent failure(s)"));
+        }
+        if conflict_count > 0 {
+            extras.push(format!("{conflict_count} conflict(s)"));
+        }
+        (
+            PushFailureKind::Transient,
+            first_transient.unwrap_or_else(|| format!("{transient_count} push workers failed")),
+            extras,
+        )
+    } else if permanent_count > 0 {
+        let mut extras = Vec::new();
+        if conflict_count > 0 {
+            extras.push(format!("{conflict_count} conflict(s)"));
+        }
+        (
+            PushFailureKind::Permanent,
+            first_permanent.unwrap_or_else(|| format!("{permanent_count} push workers failed")),
+            extras,
+        )
+    } else {
+        let msg = first_conflict
+            .unwrap_or_else(|| format!("{conflict_count} immutable destination conflicts"));
+        let msg = if conflict_count > 1 {
+            format!("{conflict_count} push workers failed: {msg}")
+        } else {
+            msg
+        };
+        (PushFailureKind::Conflict, msg, Vec::new())
+    };
+
+    let message = if extras.is_empty() {
+        base
+    } else {
+        format!("{base}; {}", extras.join(", "))
+    };
+    let short_reason = match kind {
+        PushFailureKind::Conflict => "immutable_conflict".to_owned(),
+        PushFailureKind::Permanent => {
+            let (_, reason) = classify_push_error(&message);
+            reason
+        }
+        PushFailureKind::Transient => message
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("push_failed")
+            .trim()
+            .chars()
+            .take(160)
+            .collect(),
+    };
+    PushBatchFailure {
+        kind,
+        short_reason,
+        message,
+    }
+}
+
 fn run_dependency_waves(
     waves: &[Vec<NarInfoMetadata>],
     copy_options: &NativeCopyOptions,
     jobs: NonZeroUsize,
-) -> Result<PushReport, Error> {
+) -> Result<PushReport, PushBatchFailure> {
     waves
         .iter()
         .try_fold(PushReport::default(), |mut report, wave| {
@@ -314,7 +437,7 @@ fn run_dependency_wave(
     wave: &[NarInfoMetadata],
     copy_options: &NativeCopyOptions,
     jobs: NonZeroUsize,
-) -> Result<PushReport, Error> {
+) -> Result<PushReport, PushBatchFailure> {
     let worker_count = jobs.get().min(wave.len());
     let chunk_size = wave.len().div_ceil(worker_count);
     let workers = wave
@@ -330,21 +453,34 @@ fn spawn_copy_worker(copy_options: &NativeCopyOptions, metadata: &[NarInfoMetada
     thread::spawn(move || native_copy_paths(&copy_options, &metadata))
 }
 
-fn collect_copy_worker_results(workers: Vec<CopyWorker>) -> Result<PushReport, Error> {
+fn collect_copy_worker_results(workers: Vec<CopyWorker>) -> Result<PushReport, PushBatchFailure> {
     let mut report = PushReport::default();
-    let mut failures = 0;
+    let mut transient = (0usize, None);
+    let mut permanent = (0usize, None);
+    let mut conflict = (0usize, None);
     for worker in workers {
         match join_copy_worker(worker) {
             Ok(worker_report) => report.merge(worker_report),
             Err(failure) => {
-                eprintln!("narjar push: {failure}");
-                failures += 1;
+                let text = failure.to_string();
+                eprintln!("narjar push: {text}");
+                let (kind, _) = classify_push_error(&text);
+                let bucket = match kind {
+                    PushFailureKind::Transient => &mut transient,
+                    PushFailureKind::Permanent => &mut permanent,
+                    PushFailureKind::Conflict => &mut conflict,
+                };
+                bucket.0 += 1;
+                if bucket.1.is_none() {
+                    bucket.1 = Some(text);
+                }
             }
         }
     }
-    match failures {
-        0 => Ok(report),
-        failures => Err(Error::runtime(format!("{failures} push workers failed"))),
+    if transient.0 == 0 && permanent.0 == 0 && conflict.0 == 0 {
+        Ok(report)
+    } else {
+        Err(summarize_worker_failures(transient, permanent, conflict))
     }
 }
 
@@ -484,19 +620,30 @@ impl DestinationClient {
         )?;
         match response {
             transfer::GetResponse::Found(body) => {
-                let state =
-                    match NarInfoClaims::parse_external_transport(info.claims().store(), &body) {
-                        Ok((claims, _payload, download_url)) => {
-                            let claims_mismatch = if self.verify_claims {
-                                info.claims().compare_logical_claims(&claims).is_err()
-                            } else {
-                                claims.store_path() != info.claims().store_path()
-                            };
-                            if claims_mismatch {
+                let state = match NarInfoClaims::parse_external_transport(
+                    info.claims().store(),
+                    &body,
+                ) {
+                    Ok((claims, _payload, download_url)) => {
+                        let claims_mismatch = if self.verify_claims {
+                            info.claims().compare_logical_claims(&claims).is_err()
+                        } else {
+                            claims.store_path() != info.claims().store_path()
+                        };
+                        if claims_mismatch {
                                 DestinationNarinfoState::DifferentStorePath
                             } else if self.destination_keys.as_ref().is_some_and(|keys| {
-                                keys.verify_external_narinfo(info.claims().store(), body)
-                                    .is_err()
+                                let sig_keys = sig_key_names(&body);
+                                let untrusted = keys
+                                    .verify_external_narinfo(info.claims().store(), body)
+                                    .is_err();
+                                if untrusted {
+                                    eprintln!(
+                                        "narjar push: destination narinfo for {} is not signed by a configured --destination-key (found keys: {sig_keys})",
+                                        info.claims().store_path()
+                                    );
+                                }
+                                untrusted
                             }) {
                                 DestinationNarinfoState::DifferentStorePath
                             } else if self.verify_nar && !self.is_nar_fetchable(&download_url)? {
@@ -504,9 +651,9 @@ impl DestinationClient {
                             } else {
                                 DestinationNarinfoState::Present
                             }
-                        }
-                        Err(_) => DestinationNarinfoState::Unusable,
-                    };
+                    }
+                    Err(_) => DestinationNarinfoState::Unusable,
+                };
                 Ok(state)
             }
             transfer::GetResponse::Missing => Ok(DestinationNarinfoState::Missing),
@@ -528,6 +675,22 @@ impl DestinationClient {
         let status =
             transfer::head_or_range_status(&self.agent, &url, self.authorization.as_deref())?;
         Ok(status.is_success() || status == StatusCode::PARTIAL_CONTENT)
+    }
+}
+
+fn sig_key_names(narinfo: &[u8]) -> String {
+    let Ok(text) = std::str::from_utf8(narinfo) else {
+        return "<non-utf8>".to_owned();
+    };
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Sig:").map(str::trim))
+        .filter_map(|sig| sig.split_once(':').map(|(name, _)| name))
+        .collect();
+    if names.is_empty() {
+        "<none>".to_owned()
+    } else {
+        names.join(", ")
     }
 }
 
@@ -2057,5 +2220,78 @@ mod error_contract_tests {
             assert_eq!(error.to_string(), *message);
             assert!(error.source().is_none(), "{message}");
         }
+    }
+
+    #[test]
+    fn collect_copy_worker_results_preserves_conflict_permanent_and_transient_priority() {
+        let single_conflict = thread::spawn(|| {
+            Err(PushError::new(
+                "immutable destination conflict for /nix/store/aaa-pkg",
+            ))
+        });
+        let err = collect_copy_worker_results(vec![single_conflict]).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Conflict);
+        assert_eq!(err.short_reason, "immutable_conflict");
+        assert!(err.message.contains("immutable destination conflict"));
+
+        let multi_conflict = vec![
+            thread::spawn(|| {
+                Err(PushError::new(
+                    "immutable destination conflict for /nix/store/aaa-pkg",
+                ))
+            }),
+            thread::spawn(|| {
+                Err(PushError::new(
+                    "NAR upload for /nix/store/bbb-pkg returned HTTP 409 Conflict",
+                ))
+            }),
+        ];
+        let err = collect_copy_worker_results(multi_conflict).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Conflict);
+        assert_eq!(err.short_reason, "immutable_conflict");
+        assert!(err.message.contains("2 push workers failed"));
+
+        let mixed_transient = vec![
+            thread::spawn(|| {
+                Err(PushError::new(
+                    "immutable destination conflict for /nix/store/aaa-pkg",
+                ))
+            }),
+            thread::spawn(|| Err(PushError::new("PUT https://cache/nar/x failed: timed out"))),
+        ];
+        let err = collect_copy_worker_results(mixed_transient).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Transient);
+        assert!(err.message.contains("timed out"));
+        assert!(err.message.contains("1 conflict(s)"));
+
+        let mixed_permanent = vec![
+            thread::spawn(|| {
+                Err(PushError::new(
+                    "immutable destination conflict for /nix/store/aaa-pkg",
+                ))
+            }),
+            thread::spawn(|| {
+                Err(PushError::new(
+                    "narinfo upload for /nix/store/bbb-pkg returned HTTP 422 Unprocessable Entity",
+                ))
+            }),
+        ];
+        let err = collect_copy_worker_results(mixed_permanent).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Permanent);
+        assert_eq!(err.short_reason, "http_422_unprocessable");
+        assert!(err.message.contains("1 conflict(s)"));
+
+        let panicked = thread::spawn(|| -> Result<PushReport, PushError> { panic!("boom") });
+        let err = collect_copy_worker_results(vec![panicked]).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Transient);
+        assert!(err.message.contains("worker panicked"));
+    }
+
+    #[test]
+    fn sig_key_names_extracts_only_key_names() {
+        let doc =
+            b"StorePath: /nix/store/x\nSig: cache.nixos.org-1:secret1\nSig: narjar-lan:secret2\n";
+        assert_eq!(sig_key_names(doc), "cache.nixos.org-1, narjar-lan");
+        assert_eq!(sig_key_names(b"StorePath: /nix/store/x\n"), "<none>");
     }
 }
