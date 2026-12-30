@@ -52,7 +52,7 @@ use crate::{
 };
 
 mod fill;
-use fill::FillGate;
+use fill::{FillError, FillGate};
 pub(crate) use fill::{LocalCache, PeerFill};
 
 pub(crate) const DEFAULT_PORT: u16 = 9722;
@@ -66,6 +66,7 @@ const SUBSTITUTER_KEEP_ALIVE_IDLE: Duration = Duration::from_secs(30);
 const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
 const MAX_PEER_FETCHES: usize = 64;
 const MAX_BLOCKING_PEER_IO: usize = 16;
+const MAX_PEER_FILLS: usize = 16;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -455,6 +456,7 @@ struct MeshState {
     substituter_connections: Arc<Semaphore>,
     peer_fetches: Arc<Semaphore>,
     blocking_peer_io: Arc<Semaphore>,
+    peer_fills: Arc<Semaphore>,
     mdns_decoders: Arc<Semaphore>,
     mdns_catalog: Arc<MdnsCatalog>,
     peer_providers: Vec<Arc<dyn PeerProvider>>,
@@ -1213,6 +1215,7 @@ impl StoreMesh {
             substituter_connections: Arc::new(Semaphore::new(MAX_SUBSTITUTER_CONNECTIONS)),
             peer_fetches: Arc::new(Semaphore::new(MAX_PEER_FETCHES)),
             blocking_peer_io,
+            peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog,
             peer_providers,
@@ -2047,6 +2050,7 @@ async fn serve_substituter(
                     let _ = stream.set_nodelay(true);
                     if let Err(error) =
                         handle_substituter(stream, &state, connection_shutdown).await
+                        && !is_substituter_client_disconnect(&error)
                     {
                         eprintln!("narjar: store mesh substituter failed: {error}");
                     }
@@ -2054,6 +2058,14 @@ async fn serve_substituter(
             }
         }
     }
+}
+
+fn is_substituter_client_disconnect(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.starts_with("broken pipe")
+        || lower.starts_with("connection reset by peer")
+        || lower.starts_with("connection aborted")
+        || lower == "loopback client closed"
 }
 
 async fn handle_substituter(
@@ -2767,12 +2779,19 @@ async fn accept_peer_hit(
                 normalized: local_body,
             };
         }
-        if let Err(error) = fill.publish(state, storage, hash, &normalized, &route) {
+        if let Err(error) = fill
+            .publish(state, storage, hash, &normalized, &route, attempt_deadline)
+            .await
+        {
             eprintln!(
                 "narjar: peer cache fill for {} failed: {error}",
                 hash.as_str()
             );
-            return peer_fill_miss(&route.provider, source, true);
+            let failed = match error {
+                FillError::QueueTimeout => !attempt_is_share,
+                FillError::Failed(_) => true,
+            };
+            return peer_fill_miss(&route.provider, source, failed);
         }
         route = MeshNarRoute::local(route.identity);
     }
@@ -4428,6 +4447,7 @@ mod tests {
             substituter_connections: Arc::new(Semaphore::new(1)),
             peer_fetches: Arc::new(Semaphore::new(1)),
             blocking_peer_io,
+            peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: Arc::new(MdnsCatalog::new(
                 Arc::new(Mutex::new(BTreeSet::new())),
@@ -4810,6 +4830,7 @@ mod tests {
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: Arc::new(MdnsCatalog::new(
                 Arc::new(Mutex::new(BTreeSet::new())),
@@ -5444,6 +5465,175 @@ mod tests {
         assert_eq!(bytes, raw);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_read_through_uses_dedicated_fill_budget_and_waits_for_capacity() {
+        use crate::cache::{
+            narinfo::{NarInfoMetadata, TrustedPublicKeys},
+            storage::{CacheCreation, Directory, NarUploadPolicy, SupportedStorageBackend},
+        };
+        use data_encoding::BASE64;
+        use ed25519_dalek::{Signer, SigningKey};
+        use narjar::nar_encode::{Encoder, Event};
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let mut encoder = Encoder::new(Vec::new()).unwrap();
+        encoder.push(Event::BeginDirectory).unwrap();
+        encoder.push(Event::EndDirectory).unwrap();
+        let (raw, summary) = encoder.finish().unwrap();
+        let identity = NarIdentity::new(
+            NarHash::from_digest(summary.raw_sha256),
+            summary.raw_size.into(),
+        );
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let keys = Arc::new(
+            TrustedPublicKeys::parse(&format!(
+                "peer:{}",
+                BASE64.encode(key.verifying_key().as_bytes())
+            ))
+            .unwrap(),
+        );
+        let mut metadata = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-fill-budget", store.as_str()),
+            None,
+            None,
+            identity,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let signature = key.sign(metadata.claims().fingerprint().as_bytes());
+        metadata.add_signature(format!("peer:{}", BASE64.encode(&signature.to_bytes())));
+        let signed = metadata
+            .serialize(NarRepresentation::Raw(identity))
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = Directory::open(root.path()).unwrap();
+        let mut storage = CacheCreation::prepare(&dir, SupportedStorageBackend::FLAT)
+            .and_then(CacheCreation::create_or_complete)
+            .unwrap();
+        storage
+            .configure_advertisement_leases(std::num::NonZeroU64::new(5187600).unwrap(), 0)
+            .unwrap();
+        let fill = PeerFill {
+            keys: Arc::clone(&keys),
+            policy: NarUploadPolicy::new(1024, 0),
+            encoding: WireEncoding::Raw,
+        };
+        let storage = Arc::new(storage);
+        // Exhaust blocking_peer_io completely to prove fills never contend with it.
+        let mut state = scripted_state(
+            vec![host("peer=100.64.0.2")],
+            FetchMode::Http,
+            Arc::new(Semaphore::new(0)),
+            1024,
+        );
+        state.peer_fills = Arc::new(Semaphore::new(1));
+        state.local_storage = Some(LocalCache {
+            storage: Arc::clone(&storage),
+            fill: Some(PeerFill {
+                keys: Arc::clone(&keys),
+                policy: NarUploadPolicy::new(1024, 0),
+                encoding: WireEncoding::Raw,
+            }),
+        });
+        let (client, server) = loopback_stream_pair().await;
+        let peer_body = raw.clone();
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let mut replies = [peer_body].into_iter();
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let body = replies.next().expect("unexpected peer request");
+                send_bytes(
+                    &mut respond,
+                    http::StatusCode::OK,
+                    "application/octet-stream",
+                    &body,
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let (sender, driver) = h2::client::handshake(client).await.unwrap();
+        let driver = tokio::spawn(driver);
+        locked(&state.http2_pool).insert("peer".into(), sender);
+        locked(&state.usable).insert("peer".into());
+        let state = Arc::new(state);
+        let route = MeshNarRoute {
+            provider: NarProvider::Mesh(host("peer=100.64.0.2")),
+            upstream_url: "/nar/peer-fill-budget.nar".to_owned(),
+            identity,
+            representation: NarRepresentation::Raw(identity),
+        };
+
+        // Saturated peer_fills returns QueueTimeout when the deadline expires,
+        // without touching blocking_peer_io.
+        let held = Arc::clone(&state.peer_fills).acquire_owned().await.unwrap();
+        let timed_out = fill
+            .publish(
+                &state,
+                &storage,
+                &store,
+                &signed,
+                &route,
+                tokio::time::Instant::now() + Duration::from_millis(50),
+            )
+            .await;
+        assert!(matches!(timed_out, Err(FillError::QueueTimeout)));
+
+        // Releasing the permit lets a queued fill succeed even though
+        // blocking_peer_io still has 0 available permits.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            drop(held);
+        });
+        let queued = fill
+            .publish(
+                &state,
+                &storage,
+                &store,
+                &signed,
+                &route,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        release.await.unwrap();
+        assert!(queued.is_ok(), "queued fill failed: {queued:?}");
+        assert_eq!(state.blocking_peer_io.available_permits(), 0);
+        assert!(storage.open_narinfo(&store).unwrap().is_some());
+
+        driver.abort();
+        peer.abort();
+    }
+
+    #[test]
+    fn substituter_client_disconnect_filter_suppresses_only_disconnect_errors() {
+        for benign in [
+            "Broken pipe (os error 32)",
+            "broken pipe",
+            "Connection reset by peer (os error 104)",
+            "Connection aborted (os error 103)",
+            "loopback client closed",
+        ] {
+            assert!(
+                is_substituter_client_disconnect(benign),
+                "expected disconnect match for {benign:?}"
+            );
+        }
+        for real in [
+            "loopback response write stalled",
+            "mesh send stalled",
+            "NAR digest mismatch",
+            "peer lookup deadline is out of range",
+        ] {
+            assert!(
+                !is_substituter_client_disconnect(real),
+                "unexpected disconnect match for {real:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn expired_mesh_connect_does_not_start_blocking_name_resolution() {
         let host = host("peer=cache.example:9722");
@@ -5575,6 +5765,7 @@ mod tests {
             substituter_connections: Arc::new(Semaphore::new(1)),
             peer_fetches: Arc::new(Semaphore::new(0)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: Arc::new(MdnsCatalog::new(
                 self_names,
@@ -5851,6 +6042,7 @@ mod tests {
             substituter_connections: Arc::new(Semaphore::new(2)),
             peer_fetches: Arc::new(Semaphore::new(2)),
             blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+            peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: catalog,
             peer_providers: Vec::new(),
@@ -6049,6 +6241,7 @@ mod tests {
                 substituter_connections: Arc::new(Semaphore::new(1)),
                 peer_fetches: Arc::new(Semaphore::new(1)),
                 blocking_peer_io: Arc::new(Semaphore::new(MAX_BLOCKING_PEER_IO)),
+                peer_fills: Arc::new(Semaphore::new(MAX_PEER_FILLS)),
                 mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
                 mdns_catalog: Arc::clone(&catalog),
                 peer_providers: Vec::new(),

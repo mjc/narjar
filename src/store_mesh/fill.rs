@@ -110,15 +110,43 @@ pub(crate) struct PeerFill {
     pub(crate) encoding: WireEncoding,
 }
 
+#[derive(Debug)]
+pub(super) enum FillError {
+    QueueTimeout,
+    Failed(String),
+}
+
+impl std::fmt::Display for FillError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QueueTimeout => formatter.write_str("peer fill queue timed out"),
+            Self::Failed(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for FillError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for FillError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
 impl PeerFill {
-    pub(super) fn publish(
+    pub(super) async fn publish(
         &self,
         state: &MeshState,
         storage: &Storage,
         hash: &StoreHash,
         normalized: &[u8],
         route: &MeshNarRoute,
-    ) -> Result<(), String> {
+        attempt_deadline: tokio::time::Instant,
+    ) -> Result<(), FillError> {
         let metadata = self
             .keys
             .verify_external_narinfo_for_transfer(hash, normalized.to_vec())
@@ -132,10 +160,10 @@ impl PeerFill {
         self.policy
             .ensure_encoded_size_within_limit(size)
             .map_err(|e| e.to_string())?;
-        let _worker = state
-            .blocking_peer_io
-            .try_acquire()
-            .map_err(|_| "peer I/O capacity exhausted")?;
+        let _worker = tokio::time::timeout_at(attempt_deadline, state.peer_fills.acquire())
+            .await
+            .map_err(|_| FillError::QueueTimeout)?
+            .map_err(|_| "peer fill queue closed")?;
         let _decoder = match route.representation.file_name().encoding() {
             WireEncoding::Raw => None,
             WireEncoding::Compressed(_) => Some(
@@ -168,13 +196,13 @@ impl PeerFill {
                         )
                         .map_err(|e| e.to_string())?;
                 }
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(FillError::Failed(e.to_string())),
             }
             storage
                 .bind_read_through_narinfo(metadata, self.encoding, self.policy)
                 .and_then(|bound| bound.publish_read_through(None))
                 .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| FillError::Failed(e.to_string()))
         })
     }
 }
