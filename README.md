@@ -18,7 +18,7 @@ Prebuilt x86-64 Linux and Windows binaries are available from
 [GitHub releases](https://github.com/mjc/narjar/releases). See the
 [Windows quick start](#windows) for PowerShell commands.
 
-To build with Cargo, install Rust 1.98 or later and a C toolchain. Linux and
+To build with Cargo, install Rust 1.101 or later and a C toolchain. Linux and
 macOS also need pkg-config and SQLite development libraries. Windows uses the
 MSVC toolchain and Windows SDK, without SQLite. Then install Narjar:
 

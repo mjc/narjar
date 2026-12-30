@@ -60,7 +60,7 @@ impl Admissions {
 
     fn try_acquire(self: &Arc<Self>) -> Option<Admission> {
         self.in_flight
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |in_flight| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |in_flight| {
                 (in_flight < self.limit).then_some(in_flight + 1)
             })
             .ok()?;

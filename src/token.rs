@@ -46,7 +46,7 @@ pub(crate) fn create_secret_token(path: &Path, name: &str) -> Result<String, Err
     let mut tokens = TokenFile::load(path).map_err(runtime)?.unwrap_or_default();
 
     let mut random = [0; TOKEN_BYTES];
-    getrandom::getrandom(&mut random).map_err(runtime)?;
+    getrandom::fill(&mut random).map_err(runtime)?;
     let secret = HEXLOWER.encode(&random);
     if !tokens
         .insert(name, Sha256::digest(secret.as_bytes()).into())

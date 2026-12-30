@@ -1116,7 +1116,7 @@ fn increment(counter: &AtomicU64) {
 }
 
 fn add_saturating(counter: &AtomicU64, amount: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(amount))
     });
 }
@@ -1145,7 +1145,7 @@ fn reserve_activity_slot(
     limit: usize,
 ) -> Result<ActiveSlot<'_>, EdgeFailure> {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
             (active < limit).then(|| active + 1)
         })
         .map_err(|_| EdgeFailure::Capacity)?;

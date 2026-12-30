@@ -230,7 +230,7 @@ pub(crate) fn generate_key_pair(
     public_path: &Path,
 ) -> Result<(), Error> {
     let mut seed = [0; 32];
-    getrandom::getrandom(&mut seed).map_err(runtime)?;
+    getrandom::fill(&mut seed).map_err(runtime)?;
     let signing = SigningKey::from_bytes(&seed);
     let public = signing.verifying_key();
     let secret = signing.to_keypair_bytes();

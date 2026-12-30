@@ -19,7 +19,7 @@ impl TemporaryFile {
         (0..128)
             .find_map(|_| {
                 let mut random = [0; 16];
-                if let Err(error) = getrandom::getrandom(&mut random) {
+                if let Err(error) = getrandom::fill(&mut random) {
                     return Some(Err(io::Error::other(error)));
                 }
                 let name = OsString::from(format!(

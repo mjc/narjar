@@ -426,9 +426,7 @@ fn decode_zstd_upload_to_raw_staging<W: Write>(
     let prefixed_source =
         preflight_zstd_window(upload_source, expectation.decoder_memory_limit.get())
             .map_err(|error| take_upload_source_error(&source_error, error))?;
-    let mut decoder = StructuredZstdDecoder::new(prefixed_source).map_err(|error| {
-        take_upload_source_error(&source_error, compressed_decoder_error(error))
-    })?;
+    let mut decoder = StructuredZstdDecoder::new(prefixed_source);
     decoder
         .decoder_mut()
         .set_content_checksum(ContentChecksum::Verify);
@@ -771,19 +769,6 @@ fn compressed_read_error(error: io::Error) -> io::Error {
     }
 }
 
-fn compressed_decoder_error<E: std::error::Error + 'static>(error: E) -> io::Error {
-    if let Some(source) = compressed_source_error(&error) {
-        return source.raw_os_error().map_or_else(
-            || io::Error::new(source.kind(), source.to_string()),
-            io::Error::from_raw_os_error,
-        );
-    }
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("invalid zstd NAR: {error}"),
-    )
-}
-
 fn take_upload_source_error(
     source_error: &RefCell<Option<io::Error>>,
     fallback: io::Error,
@@ -866,8 +851,7 @@ fn decode_verified_xz_payload(verified: &VerifiedCompressedNar<'_>) -> io::Resul
 
 fn decode_verified_zstd_payload(verified: &VerifiedCompressedNar<'_>) -> io::Result<NarIdentity> {
     let input = rewound_compressed_file(verified.file)?;
-    let mut decoder = StructuredZstdDecoder::new(StoredCompressedSourceReader::new(input))
-        .map_err(compressed_decoder_error)?;
+    let mut decoder = StructuredZstdDecoder::new(StoredCompressedSourceReader::new(input));
     decoder
         .decoder_mut()
         .set_content_checksum(ContentChecksum::Verify);

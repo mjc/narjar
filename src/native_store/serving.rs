@@ -237,10 +237,9 @@ impl NativeStoreSource {
     }
 
     fn record_failure(&self, failure: NativeFailure) {
-        let _ =
-            self.failures[failure].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                Some(value.saturating_add(1))
-            });
+        let _ = self.failures[failure].try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            Some(value.saturating_add(1))
+        });
     }
 
     pub(crate) fn readiness(

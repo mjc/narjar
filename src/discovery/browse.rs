@@ -423,6 +423,8 @@ mod tests {
                 NextTimeout {
                     after: Duration::from_secs(1).into(),
                     reason: ureq::Timeout::Resolve,
+                    per_read: None,
+                    per_write: None,
                 },
             )
             .unwrap();

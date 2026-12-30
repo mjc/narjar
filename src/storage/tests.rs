@@ -1853,8 +1853,7 @@ fn zstd_upload_memory_limit_includes_decoder_workspace_beyond_its_window() {
     let header = read_frame_header_info(&compressed, false)
         .expect("fixture has a complete zstd frame header");
     let old_window_only_limit = header.window_size + 128 * 1024;
-    let mut decoder = StructuredZstdDecoder::new(Cursor::new(&compressed))
-        .expect("fixture starts a valid zstd decoder");
+    let mut decoder = StructuredZstdDecoder::new(Cursor::new(&compressed));
     io::copy(&mut decoder, &mut io::sink()).expect("fixture decodes");
 
     let actual_workspace_bytes =

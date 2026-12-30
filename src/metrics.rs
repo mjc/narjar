@@ -159,7 +159,7 @@ impl DurationHistogram {
 fn saturating_atomic_add(counter: &AtomicU64, amount: u64) -> bool {
     let mut overflowed = false;
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             let next = value.checked_add(amount);
             overflowed = next.is_none();
             Some(next.unwrap_or(u64::MAX))
@@ -1770,7 +1770,7 @@ fn read_zfs_sample(
     }
     let sampled_at = sample.sampled_at_unix_seconds;
     let logical_to_used_ratio = (sample.used_bytes != 0)
-        .then(|| sample.logical_used_bytes as f64 / sample.used_bytes as f64);
+        .then_some(sample.logical_used_bytes as f64 / sample.used_bytes as f64);
     let value = FilesystemStats {
         used_bytes: sample.used_bytes,
         logical_used_bytes: sample.logical_used_bytes,
@@ -2251,7 +2251,7 @@ fn lookup_snapshot(counters: &EnumMap<CacheLookupOutcome, AtomicU64>) -> LookupS
 }
 
 fn ratio(numerator: u64, denominator: u64) -> Option<f64> {
-    (denominator != 0).then(|| numerator as f64 / denominator as f64)
+    (denominator != 0).then_some(numerator as f64 / denominator as f64)
 }
 
 #[derive(Clone, Copy, Debug)]

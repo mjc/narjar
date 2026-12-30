@@ -167,7 +167,6 @@ mod tests {
                 .read_to_end(&mut decoded)
                 .unwrap(),
             CompressionCodec::Zstd => StreamingDecoder::new(encoded)
-                .unwrap()
                 .read_to_end(&mut decoded)
                 .unwrap(),
         };

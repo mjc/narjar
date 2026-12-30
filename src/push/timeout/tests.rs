@@ -21,6 +21,8 @@ const IDLE: Duration = Duration::from_secs(1);
 const NO_DEADLINE: NextTimeout = NextTimeout {
     after: TransportDuration::NotHappening,
     reason: Timeout::Global,
+    per_read: None,
+    per_write: None,
 };
 
 #[test]
@@ -28,10 +30,14 @@ fn response_header_deadline_is_not_clamped_to_the_idle_io_timeout() {
     let response = NextTimeout {
         after: Duration::from_secs(600).into(),
         reason: Timeout::RecvResponse,
+        per_read: None,
+        per_write: None,
     };
     let body = NextTimeout {
         after: Duration::from_secs(600).into(),
         reason: Timeout::RecvBody,
+        per_read: None,
+        per_write: None,
     };
 
     assert_eq!(idle_timeout(response, IDLE, Timeout::RecvBody), response);
@@ -40,6 +46,8 @@ fn response_header_deadline_is_not_clamped_to_the_idle_io_timeout() {
         NextTimeout {
             after: IDLE.into(),
             reason: Timeout::RecvBody,
+            per_read: None,
+            per_write: None,
         }
     );
 }
@@ -132,6 +140,8 @@ fn tls_reads_share_one_absolute_response_header_deadline() {
     let supplied = NextTimeout {
         after: Duration::from_millis(300).into(),
         reason: Timeout::RecvResponse,
+        per_read: None,
+        per_write: None,
     };
 
     transport.await_input(supplied).expect("first TLS read");
@@ -164,6 +174,8 @@ fn tls_reads_fail_after_the_response_header_deadline() {
     let supplied = NextTimeout {
         after: Duration::from_millis(20).into(),
         reason: Timeout::RecvResponse,
+        per_read: None,
+        per_write: None,
     };
 
     assert!(matches!(
@@ -186,6 +198,8 @@ fn tls_reads_that_finish_after_the_response_header_deadline_return_timeout() {
     let supplied = NextTimeout {
         after: Duration::from_millis(5).into(),
         reason: Timeout::RecvResponse,
+        per_read: None,
+        per_write: None,
     };
 
     assert!(matches!(
@@ -209,6 +223,8 @@ fn tls_writes_that_finish_after_the_response_header_deadline_return_timeout() {
     let timeout = NextTimeout {
         after: Duration::from_millis(5).into(),
         reason: Timeout::RecvResponse,
+        per_read: None,
+        per_write: None,
     };
 
     assert!(matches!(
@@ -233,13 +249,17 @@ fn https_put_response_deadline_bounds_fragmented_tls_records() {
         "../../../tests/fixtures/tls/localhost-key.pem"
     ))
     .expect("parse test TLS private key");
-    let server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.der().to_vec().into()],
-            PrivateKeyDer::Pkcs8(private_key.der().to_vec().into()),
-        )
-        .expect("build test TLS server config");
+    let server_config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("configure default TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.der().to_vec().into()],
+        PrivateKeyDer::Pkcs8(private_key.der().to_vec().into()),
+    )
+    .expect("build test TLS server config");
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS deadline listener");
     let address = listener
@@ -355,18 +375,26 @@ fn every_io_gets_a_fresh_idle_budget_without_relaxing_stricter_deadlines() {
         NextTimeout {
             after: Duration::from_secs(10).into(),
             reason: Timeout::PerCall,
+            per_read: None,
+            per_write: None,
         },
         NextTimeout {
             after: Duration::from_millis(10).into(),
             reason: Timeout::Global,
+            per_read: None,
+            per_write: None,
         },
         NextTimeout {
             after: Duration::ZERO.into(),
             reason: Timeout::Connect,
+            per_read: None,
+            per_write: None,
         },
         NextTimeout {
             after: IDLE.into(),
             reason: Timeout::Await100,
+            per_read: None,
+            per_write: None,
         },
         NO_DEADLINE,
     ];
@@ -384,10 +412,14 @@ fn every_io_gets_a_fresh_idle_budget_without_relaxing_stricter_deadlines() {
                 NextTimeout {
                     after: IDLE.into(),
                     reason: Timeout::SendBody,
+                    per_read: None,
+                    per_write: None,
                 },
                 NextTimeout {
                     after: IDLE.into(),
                     reason: Timeout::RecvBody,
+                    per_read: None,
+                    per_write: None,
                 },
             ),
             2..=4 => (supplied[index], supplied[index]),

@@ -235,7 +235,7 @@ impl Default for StorageActivitySnapshot {
 pub(super) fn increment_saturating(counter: &AtomicU64, amount: u64) {
     use std::sync::atomic::Ordering::Relaxed;
 
-    let _ = counter.fetch_update(Relaxed, Relaxed, |value| Some(value.saturating_add(amount)));
+    let _ = counter.try_update(Relaxed, Relaxed, |value| Some(value.saturating_add(amount)));
 }
 
 #[derive(Debug, Default)]

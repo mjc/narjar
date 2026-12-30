@@ -224,6 +224,8 @@ impl<In> IdleTransport<In> {
         Ok(NextTimeout {
             after: remaining.min(after).into(),
             reason: Timeout::RecvResponse,
+            per_read: supplied.per_read,
+            per_write: supplied.per_write,
         })
     }
 }
@@ -235,6 +237,8 @@ fn idle_timeout(supplied: NextTimeout, idle: Duration, reason: Timeout) -> NextT
         TransportDuration::Exact(_) | TransportDuration::NotHappening => NextTimeout {
             after: idle.into(),
             reason,
+            per_read: supplied.per_read,
+            per_write: supplied.per_write,
         },
     }
 }
