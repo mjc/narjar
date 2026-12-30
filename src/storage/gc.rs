@@ -5363,12 +5363,12 @@ mod tests {
         fs::write(&orphan, b"orphan").expect("orphan should be written");
         drop(storage);
 
-        let output =
+        let output = crate::native_store::gc::test_output(
             Command::new(std::env::current_exe().expect("test executable should be available"))
                 .args(["sigterm_at_post_deletion_scan_probe", "--nocapture"])
-                .env("NARJAR_GC_SIGTERM_PROBE_DATA", directory.path())
-                .output()
-                .expect("GC interruption child should start");
+                .env("NARJAR_GC_SIGTERM_PROBE_DATA", directory.path()),
+        )
+        .expect("GC interruption child should start");
         assert_eq!(
             output.status.signal(),
             Some(signal_hook::consts::SIGTERM),

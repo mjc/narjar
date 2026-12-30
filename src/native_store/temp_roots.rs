@@ -195,6 +195,7 @@ mod tests {
 
     #[test]
     fn a_collector_unlink_and_tombstone_cannot_leave_registration_in_a_detached_fd() {
+        let _flock_guard = super::super::gc::test_flock_guard();
         let state = tempfile::tempdir().unwrap();
         fs::create_dir(state.path().join("temproots")).unwrap();
         let directory = open_directory(&state.path().join("temproots")).unwrap();
@@ -232,6 +233,7 @@ mod tests {
 
     #[test]
     fn stale_pid_records_and_tombstones_are_not_inherited_by_a_new_guard() {
+        let _flock_guard = super::super::gc::test_flock_guard();
         for stale in [
             b"/nix/store/00000000000000000000000000000000-stale\0".as_slice(),
             b"d",
@@ -261,6 +263,7 @@ mod tests {
 
     #[test]
     fn unsafe_pid_files_fail_closed_without_truncating_external_data() {
+        let _flock_guard = super::super::gc::test_flock_guard();
         for kind in ["symlink", "hardlink", "directory", "writable"] {
             let state = tempfile::tempdir().unwrap();
             fs::create_dir(state.path().join("temproots")).unwrap();
@@ -299,6 +302,7 @@ mod tests {
 
     #[test]
     fn partial_record_tail_is_removed_before_the_next_registration() {
+        let _flock_guard = super::super::gc::test_flock_guard();
         let state = tempfile::tempdir().unwrap();
         let targets = ["first", "second"].map(|name| {
             let path = state

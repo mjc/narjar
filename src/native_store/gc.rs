@@ -59,11 +59,47 @@ pub(crate) fn lock_file(file: &File, mode: FlockOperation) -> io::Result<()> {
 }
 
 #[cfg(test)]
+fn test_fork_lock() -> &'static std::sync::RwLock<()> {
+    static TEST_FORK_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    &TEST_FORK_LOCK
+}
+
+/// Keeps sibling tests from forking while an flock test asserts release.
+/// Even `O_CLOEXEC` descriptors remain duplicated in a forked child until `execve`.
+#[cfg(test)]
+pub(crate) fn test_flock_guard() -> std::sync::RwLockReadGuard<'static, ()> {
+    test_fork_lock()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn test_spawn(command: &mut std::process::Command) -> io::Result<std::process::Child> {
+    let _fork_guard = test_fork_lock()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    command.spawn()
+}
+
+#[cfg(test)]
+pub(crate) fn test_output(command: &mut std::process::Command) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let child = test_spawn(
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    child.wait_with_output()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_fresh_writable_store_gets_a_gc_lock_before_rooting() {
+        let _flock_guard = test_flock_guard();
         let directory = tempfile::tempdir().unwrap();
         let guard = GcReadLock::acquire(directory.path()).expect("create the initial Nix GC lock");
         let collector = File::open(directory.path().join("gc.lock")).unwrap();
@@ -74,6 +110,7 @@ mod tests {
 
     #[test]
     fn gc_is_excluded_only_while_the_guard_is_owned() {
+        let _flock_guard = test_flock_guard();
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("gc.lock");
         File::create(&path).unwrap();

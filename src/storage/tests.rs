@@ -4510,16 +4510,17 @@ fn process_lock_release_does_not_depend_on_storage_directory_handles() {
 }
 
 fn assert_lock_probe_status(path: &Path, expected: &str) {
-    let output = process::Command::new(env::current_exe().expect("test executable path"))
-        .args([
-            "--exact",
-            "cache::storage::tests::process_lock_replacement_probe",
-            "--nocapture",
-        ])
-        .env("NARJAR_LOCK_PROBE_DATA", path)
-        .env("NARJAR_LOCK_PROBE_EXPECTED", expected)
-        .output()
-        .expect("run lock probe child");
+    let output = crate::native_store::gc::test_output(
+        process::Command::new(env::current_exe().expect("test executable path"))
+            .args([
+                "--exact",
+                "cache::storage::tests::process_lock_replacement_probe",
+                "--nocapture",
+            ])
+            .env("NARJAR_LOCK_PROBE_DATA", path)
+            .env("NARJAR_LOCK_PROBE_EXPECTED", expected),
+    )
+    .expect("run lock probe child");
     assert!(
         output.status.success(),
         "child process should report the {expected} lease state: {}\n{}",

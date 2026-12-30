@@ -231,15 +231,16 @@ mod tests {
     fn restrictive_umasks_do_not_change_the_published_file_privacy_contract() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "cache::filesystem::staging::tests::restrictive_umask_child",
-                "--nocapture",
-            ])
-            .env("NARJAR_TEST_STAGING_UMASK_ROOT", root.path())
-            .output()
-            .unwrap();
+        let output = crate::native_store::gc::test_output(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cache::filesystem::staging::tests::restrictive_umask_child",
+                    "--nocapture",
+                ])
+                .env("NARJAR_TEST_STAGING_UMASK_ROOT", root.path()),
+        )
+        .unwrap();
         assert!(
             output.status.success(),
             "{}",

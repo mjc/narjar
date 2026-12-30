@@ -212,17 +212,19 @@ mod tests {
         let listener = UnixListener::bind(state_dir.join("ready.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut child = RootChild(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "push::root::tests::temporary_roots_child",
-                    "--nocapture",
-                ])
-                .env("NARJAR_TEMP_ROOT_CHILD_STATE", state_dir)
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap(),
+            crate::native_store::gc::test_spawn(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "push::root::tests::temporary_roots_child",
+                        "--nocapture",
+                    ])
+                    .env("NARJAR_TEMP_ROOT_CHILD_STATE", state_dir)
+                    .stdout(Stdio::null()),
+            )
+            .unwrap(),
         );
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut connection = loop {
             match listener.accept() {
@@ -345,6 +347,7 @@ mod tests {
                 "root connection closes on drop"
             );
         });
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let gc_lock = crate::native_store::gc::GcReadLock::acquire(state_dir).unwrap();
         let collector = fs::File::open(state_dir.join("gc.lock")).unwrap();
         let (roots, ()) = StoreRoots::hold_and_read_metadata(
@@ -411,6 +414,7 @@ mod tests {
 
     #[test]
     fn a_fresh_writable_store_gets_a_native_temporary_root_file() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let target = directory
             .path()
@@ -442,6 +446,7 @@ mod tests {
 
     #[test]
     fn release_closes_the_opened_file_without_mutating_a_replacement_path() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let roots_directory = directory.path().join("temproots");
         fs::create_dir_all(&roots_directory).unwrap();
@@ -483,6 +488,7 @@ mod tests {
         let path = state_dir.join("00000000000000000000000000000000-test");
         fs::write(&path, b"root target").unwrap();
         let collector = fs::File::open(state_dir.join("gc.lock")).unwrap();
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let gc_lock = crate::native_store::gc::GcReadLock::acquire(state_dir).unwrap();
         let (roots, ()) = StoreRoots::hold_and_read_metadata(
             state_dir,
@@ -534,6 +540,7 @@ mod tests {
 
     #[test]
     fn a_missing_target_cannot_become_a_successful_gc_root() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let missing = directory
             .path()
@@ -544,6 +551,7 @@ mod tests {
 
     #[test]
     fn a_late_missing_target_releases_roots_already_installed() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let live = directory
             .path()
@@ -558,6 +566,7 @@ mod tests {
 
     #[test]
     fn failed_metadata_lookup_releases_roots_and_the_gc_lock() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         fs::File::create(directory.path().join("gc.lock")).unwrap();
         let live = directory
@@ -584,6 +593,7 @@ mod tests {
 
     #[test]
     fn roots_hold_targets_until_the_push_finishes() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let root_directory = tempdir().expect("create root directory");
         let store_path = root_directory
             .path()
@@ -600,6 +610,7 @@ mod tests {
 
     #[test]
     fn multiple_guards_share_the_pid_file_until_the_last_guard_finishes() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let first = directory
             .path()
@@ -631,6 +642,7 @@ mod tests {
 
     #[test]
     fn concurrent_guards_register_complete_records_in_one_pid_file() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let mut targets = (0..4)
             .map(|number| {
@@ -669,6 +681,7 @@ mod tests {
 
     #[test]
     fn final_guard_release_and_new_registration_do_not_split_the_pid_file() {
+        let _flock_guard = crate::native_store::gc::test_flock_guard();
         let directory = tempdir().unwrap();
         let target = directory
             .path()

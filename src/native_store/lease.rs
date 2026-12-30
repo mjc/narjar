@@ -3540,7 +3540,9 @@ mod tests {
 
     #[test]
     fn real_nix_gc_preserves_a_leased_path_then_collects_it_after_release() {
-        let Ok(version) = Command::new("nix-store").arg("--version").output() else {
+        let Ok(version) =
+            crate::native_store::gc::test_output(Command::new("nix-store").arg("--version"))
+        else {
             eprintln!("skipping real Nix GC integration: nix-store is not installed");
             return;
         };
@@ -3648,12 +3650,13 @@ mod tests {
     }
 
     fn run_nix_store(store_url: &str, arguments: &[&str]) -> Output {
-        Command::new("nix-store")
-            .arg("--store")
-            .arg(store_url)
-            .args(arguments)
-            .output()
-            .expect("nix-store command should start")
+        crate::native_store::gc::test_output(
+            Command::new("nix-store")
+                .arg("--store")
+                .arg(store_url)
+                .args(arguments),
+        )
+        .expect("nix-store command should start")
     }
 
     fn command_stderr(output: &Output) -> String {
