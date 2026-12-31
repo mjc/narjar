@@ -66,7 +66,7 @@ enum Command {
     Doctor(operator::Doctor),
     Discover(discovery::Discover),
     Token(token::Token),
-    Push(push::Push),
+    Push(Box<push::Push>),
 }
 
 fn main() -> ExitCode {
@@ -103,7 +103,7 @@ fn run(cli: Cli) -> Result<(), Error> {
         Command::Doctor(args) => operator::doctor(args),
         Command::Discover(args) => discovery::run(args),
         Command::Token(args) => token::run(args),
-        Command::Push(args) => push::run(args),
+        Command::Push(args) => push::run(*args),
     }
 }
 

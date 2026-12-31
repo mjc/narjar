@@ -630,9 +630,7 @@ impl DestinationClient {
                         } else {
                             claims.store_path() != info.claims().store_path()
                         };
-                        if claims_mismatch {
-                                DestinationNarinfoState::DifferentStorePath
-                            } else if self.destination_keys.as_ref().is_some_and(|keys| {
+                        if claims_mismatch || self.destination_keys.as_ref().is_some_and(|keys| {
                                 let sig_keys = sig_key_names(&body);
                                 let untrusted = keys
                                     .verify_external_narinfo(info.claims().store(), body)
@@ -645,12 +643,12 @@ impl DestinationClient {
                                 }
                                 untrusted
                             }) {
-                                DestinationNarinfoState::DifferentStorePath
-                            } else if self.verify_nar && !self.is_nar_fetchable(&download_url)? {
-                                DestinationNarinfoState::Missing
-                            } else {
-                                DestinationNarinfoState::Present
-                            }
+                            DestinationNarinfoState::DifferentStorePath
+                        } else if self.verify_nar && !self.is_nar_fetchable(&download_url)? {
+                            DestinationNarinfoState::Missing
+                        } else {
+                            DestinationNarinfoState::Present
+                        }
                     }
                     Err(_) => DestinationNarinfoState::Unusable,
                 };

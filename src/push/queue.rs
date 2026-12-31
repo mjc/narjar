@@ -131,6 +131,18 @@ pub(super) fn run(args: Push) -> Result<(), Error> {
     Ok(())
 }
 
+struct PendingTransition<'a> {
+    name: &'a str,
+    store_path: &'a str,
+    status: &'a str,
+    reason: &'a str,
+    conflict: bool,
+    permanent: bool,
+    backoff: bool,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+}
+
 #[derive(Clone)]
 struct QueueLayout {
     roots_dir: PathBuf,
@@ -358,18 +370,18 @@ impl QueueLayout {
         let _ = fs::remove_file(self.item_file(name));
     }
 
-    fn return_to_pending(
-        &self,
-        name: &str,
-        store_path: &str,
-        status: &str,
-        reason: &str,
-        conflict: bool,
-        permanent: bool,
-        backoff: bool,
-        base_backoff_secs: u64,
-        max_backoff_secs: u64,
-    ) {
+    fn return_to_pending(&self, transition: PendingTransition<'_>) {
+        let PendingTransition {
+            name,
+            store_path,
+            status,
+            reason,
+            conflict,
+            permanent,
+            backoff,
+            base_backoff_secs,
+            max_backoff_secs,
+        } = transition;
         let claimed = self.claimed_dir().join(name);
         let pending = self.pending_dir().join(name);
         if fs::symlink_metadata(&claimed).is_ok() {
@@ -846,17 +858,17 @@ fn drain_batch(
         Err(failure) => {
             if !is_reachable(verify_client) {
                 for (name, path) in batch {
-                    layout.return_to_pending(
+                    layout.return_to_pending(PendingTransition {
                         name,
-                        path,
-                        "retry_wait",
-                        "destination_unreachable",
-                        false,
-                        false,
-                        true,
+                        store_path: path,
+                        status: "retry_wait",
+                        reason: "destination_unreachable",
+                        conflict: false,
+                        permanent: false,
+                        backoff: true,
                         base_backoff_secs,
                         max_backoff_secs,
-                    );
+                    });
                 }
                 return;
             }
@@ -901,17 +913,17 @@ fn drain_batch(
             } else {
                 "retry_wait"
             };
-            layout.return_to_pending(
+            layout.return_to_pending(PendingTransition {
                 name,
-                path,
+                store_path: path,
                 status,
-                &failure.short_reason,
+                reason: &failure.short_reason,
                 conflict,
                 permanent,
-                !(conflict || permanent),
+                backoff: !(conflict || permanent),
                 base_backoff_secs,
                 max_backoff_secs,
-            );
+            });
         }
     }
 }
@@ -1545,7 +1557,12 @@ mod tests {
 
         let missing = tmp.path().join("does-not-exist");
         let summary = l
-            .reconcile(&[missing.clone()], &[missing], &[req_dir.clone()], None)
+            .reconcile(
+                std::slice::from_ref(&missing),
+                std::slice::from_ref(&missing),
+                std::slice::from_ref(&req_dir),
+                None,
+            )
             .unwrap();
         assert_eq!(summary.queued, 1);
         assert_eq!(summary.consumed_requests, 1);
