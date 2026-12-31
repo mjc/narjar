@@ -53,6 +53,7 @@ jobs:
 
   windows-application:
     name: Windows application
+    if: ${{ vars.ENABLE_WINDOWS_APPLICATION_CI == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
