@@ -407,6 +407,13 @@ for retention, recovery, and backup procedures.
 
 ## Development
 
+Install the repository pre-commit hook once per checkout. It runs the same
+Rust formatting check used by CI:
+
+```sh
+devenv shell -- bash ci/install-hooks.sh
+```
+
 Run the pinned Rust checks through devenv:
 
 ```sh

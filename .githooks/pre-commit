@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+repository_root=$(git rev-parse --show-toplevel)
+cd "$repository_root"
+
+if [[ ${DEVENV_ROOT:-} == "$repository_root" ]]; then
+  exec bash ci/check-rust.sh fmt
+fi
+
+exec devenv shell -- bash ci/check-rust.sh fmt
