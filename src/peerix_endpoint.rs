@@ -123,6 +123,7 @@ impl PeerEndpoint {
         if peers.is_empty() {
             return Err("no peerix peers".to_owned());
         }
+        let store = StoreHash::parse(hash).map_err(|error| error.to_string())?;
         let mut saw_miss = false;
         let mut last_error = None;
         let mut skipped = 0usize;
@@ -132,7 +133,16 @@ impl PeerEndpoint {
                 continue;
             }
             match self.fetch_narinfo(peer, hash).await {
-                Ok(Some(body)) => return Ok(Some((peer.id, body))),
+                Ok(Some(body)) => {
+                    if crate::cache::narinfo::NarInfoClaims::parse_external_logical_claims(
+                        &store, &body,
+                    )
+                    .is_ok()
+                    {
+                        return Ok(Some((peer.id, body)));
+                    }
+                    last_error = Some("peer returned invalid narinfo".to_owned());
+                }
                 Ok(None) => saw_miss = true,
                 Err(error) => last_error = Some(error),
             }
