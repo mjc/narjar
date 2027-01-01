@@ -3156,9 +3156,13 @@ async fn lookup_external_provider(
     let mut discovery: PeerProviderFuture<'static, ()> =
         Box::pin(async move { owned_provider.discover(&owned_hash, sender).await });
     let mut discovery_finished = false;
+    let mut receiver_closed = false;
     let mut failed = false;
     let mut candidate_budget = PeerCandidateBudget::default();
     loop {
+        if discovery_finished && receiver_closed {
+            break;
+        }
         let candidate = tokio::select! {
             _ = tokio::time::sleep_until(attempt_deadline) => {
                 failed |= !attempt_is_share;
@@ -3169,10 +3173,11 @@ async fn lookup_external_provider(
                 if result.is_err() { failed |= !attempt_is_share; }
                 continue;
             }
-            candidate = receiver.recv() => candidate,
+            candidate = receiver.recv(), if !receiver_closed => candidate,
         };
         let Some(candidate) = candidate else {
-            break;
+            receiver_closed = true;
+            continue;
         };
         let hit = match candidate {
             PeerProviderCandidate::Hit(hit) => hit,
@@ -5253,6 +5258,8 @@ mod tests {
 
     struct FailureFloodProvider(Arc<std::sync::atomic::AtomicBool>);
 
+    struct CloseThenErrorProvider;
+
     impl PeerProvider for FailureThenHitProvider {
         fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
             crate::cache::metrics::PeerSubstituterSource::Peerix
@@ -5334,6 +5341,31 @@ mod tests {
                         return Ok(());
                     }
                 }
+            })
+        }
+    }
+
+    impl PeerProvider for CloseThenErrorProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn discover<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+            sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                drop(sender);
+                tokio::task::yield_now().await;
+                Err("scripted provider discovery failure".to_owned())
             })
         }
     }
@@ -6012,6 +6044,36 @@ mod tests {
             cancelled.load(Ordering::Acquire),
             "deadline must drop the live discovery future"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_channel_close_does_not_hide_pending_discovery_error() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let provider: Arc<dyn PeerProvider> = Arc::new(CloseThenErrorProvider);
+        let state = scripted_state(
+            Vec::new(),
+            FetchMode::Http,
+            Arc::new(Semaphore::new(1)),
+            DEFAULT_MAX_NAR_BYTES,
+        );
+
+        let result = lookup_external_provider(
+            &state,
+            &provider,
+            &store,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            false,
+        )
+        .await;
+
+        assert!(matches!(
+            result,
+            PeerLookupResult::ExternalMiss {
+                outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                ..
+            }
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

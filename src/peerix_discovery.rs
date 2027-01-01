@@ -154,6 +154,39 @@ impl DiscoveryEmitter {
     }
 }
 
+async fn collect_peerix_candidates<'a>(
+    mut discovery: PeerProviderFuture<'a, ()>,
+    mut receiver: tokio::sync::mpsc::Receiver<PeerProviderCandidate>,
+) -> Result<Vec<PeerProviderHit>, String> {
+    let mut discovery_done = false;
+    let mut receiver_closed = false;
+    let mut failed = false;
+    let mut hits = Vec::new();
+    loop {
+        if discovery_done && receiver_closed {
+            break;
+        }
+        tokio::select! {
+            biased;
+            // Record discovery failure before treating a closed stream as a miss.
+            result = &mut discovery, if !discovery_done => {
+                failed |= result.is_err();
+                discovery_done = true;
+            }
+            candidate = receiver.recv(), if !receiver_closed => match candidate {
+                Some(PeerProviderCandidate::Hit(hit)) => hits.push(hit),
+                Some(PeerProviderCandidate::Failure) => failed = true,
+                None => receiver_closed = true,
+            }
+        }
+    }
+    if hits.is_empty() && failed {
+        Err("peerix candidate discovery or lookup failed".to_owned())
+    } else {
+        Ok(hits)
+    }
+}
+
 impl FairAdmission {
     fn new(limit: usize) -> Self {
         Self {
@@ -331,30 +364,8 @@ impl PeerProvider for Provider {
         hash: &'a StoreHash,
     ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
         Box::pin(async move {
-            let (sender, mut receiver) =
-                tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
-            let mut discovery = self.discover(hash, sender);
-            let mut discovery_done = false;
-            let mut failed = false;
-            let mut hits = Vec::new();
-            loop {
-                tokio::select! {
-                    result = &mut discovery, if !discovery_done => {
-                        result?;
-                        discovery_done = true;
-                    }
-                    candidate = receiver.recv() => match candidate {
-                        Some(PeerProviderCandidate::Hit(hit)) => hits.push(hit),
-                        Some(PeerProviderCandidate::Failure) => failed = true,
-                        None => break,
-                    }
-                }
-            }
-            if hits.is_empty() && failed {
-                Err("peerix candidate discovery or lookup failed".to_owned())
-            } else {
-                Ok(hits)
-            }
+            let (sender, receiver) = tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
+            collect_peerix_candidates(self.discover(hash, sender), receiver).await
         })
     }
 
@@ -1992,6 +2003,51 @@ mod tests {
                 .block_on(provider.lookup_candidates(&hash))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn peerix_batch_consumer_returns_queued_hits_after_discovery_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let discovery: PeerProviderFuture<'static, ()> = Box::pin(async move {
+            if sender
+                .send(PeerProviderCandidate::Hit(test_hit()))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            Err("scripted discovery failure".to_owned())
+        });
+
+        let hits = runtime
+            .block_on(collect_peerix_candidates(discovery, receiver))
+            .unwrap();
+
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn peerix_batch_consumer_observes_error_after_receiver_closes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let discovery: PeerProviderFuture<'static, ()> = Box::pin(async move {
+            drop(sender);
+            tokio::task::yield_now().await;
+            Err("scripted discovery failure".to_owned())
+        });
+
+        assert!(
+            runtime
+                .block_on(collect_peerix_candidates(discovery, receiver))
+                .is_err()
         );
     }
 
