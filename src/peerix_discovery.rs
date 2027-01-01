@@ -182,6 +182,7 @@ pub(crate) struct Provider {
 struct DiscoveryTestHooks {
     lan_pool: Arc<tokio::sync::Semaphore>,
     lan_entered: mpsc::Sender<()>,
+    lan_target: SocketAddr,
 }
 
 impl Provider {
@@ -508,6 +509,10 @@ impl PeerProvider for Provider {
                     }
                     let (hit_sender, mut hit_receiver) = tokio::sync::mpsc::channel(1);
                     let discovery_cancelled = Arc::clone(&cancelled);
+                    #[cfg(test)]
+                    let lan_target = test_hooks.as_ref().map(|hooks| hooks.lan_target);
+                    #[cfg(not(test))]
+                    let lan_target = None;
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         #[cfg(test)]
@@ -518,6 +523,7 @@ impl PeerProvider for Provider {
                             &hash,
                             remaining,
                             Arc::clone(&discovery_cancelled),
+                            lan_target,
                             move || {
                                 if let Some(entered) = entered {
                                     let _ = entered.send(());
@@ -745,13 +751,14 @@ fn lan_hits_stream(
     cancelled: Arc<AtomicBool>,
     on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
-    lan_hits_stream_observed(hash, timeout, cancelled, || {}, on_hit)
+    lan_hits_stream_observed(hash, timeout, cancelled, None, || {}, on_hit)
 }
 
 fn lan_hits_stream_observed(
     hash: &StoreHash,
     timeout: Duration,
     cancelled: Arc<AtomicBool>,
+    target: Option<SocketAddr>,
     on_receive_loop: impl FnOnce() + Send + 'static,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
@@ -761,12 +768,21 @@ fn lan_hits_stream_observed(
         timeout,
         move || {
             let discovery_timeout = timeout / 2;
-            discover_lan_peers_observed(
-                hash,
-                discovery_timeout,
-                &discover_cancelled,
-                on_receive_loop,
-            )
+            match target {
+                Some(target) => discover_lan_peers_on_observed(
+                    hash,
+                    discovery_timeout,
+                    target,
+                    &discover_cancelled,
+                    on_receive_loop,
+                ),
+                None => discover_lan_peers_observed(
+                    hash,
+                    discovery_timeout,
+                    &discover_cancelled,
+                    on_receive_loop,
+                ),
+            }
         },
         cancelled,
         &mut on_hit,
@@ -1537,6 +1553,7 @@ mod tests {
             .unwrap(),
         );
         let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let lan_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (entered, wait_entered) = mpsc::channel();
         let provider = Arc::new(Provider {
             endpoint,
@@ -1548,6 +1565,7 @@ mod tests {
             discovery_test_hooks: Some(Arc::new(DiscoveryTestHooks {
                 lan_pool: Arc::clone(&pool),
                 lan_entered: entered,
+                lan_target: lan_socket.local_addr().unwrap(),
             })),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
