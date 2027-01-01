@@ -525,6 +525,59 @@ fn upstream_key_missing_from_recovery_trust_is_rejected() {
 }
 
 #[test]
+fn upstream_error_is_not_hidden_by_a_later_not_found() {
+    let first = Upstream::new(|_, stream| reply(stream, 503, b""));
+    let second = Upstream::new(|_, stream| reply(stream, 404, b""));
+    let mut config = settings(first.url());
+    config.upstreams.push(crate::read_through::EdgeUpstream {
+        url: second.url(),
+        keys: trusted_keys(),
+    });
+    config.allow_scoped_redirects = false;
+    let source =
+        ReadThroughSource::new(config, trusted_keys(), NarUploadPolicy::new(4096, 0)).unwrap();
+    assert!(matches!(
+        source.metadata(
+            &StoreHash::parse(STORE).unwrap(),
+            Deadline::new(TEST_TIMEOUT).unwrap()
+        ),
+        Err(EdgeFailure::Transient)
+    ));
+}
+
+#[test]
+fn truncated_metadata_falls_through_to_next_upstream() {
+    let fixture = Fixture::new();
+    let metadata = fixture.metadata(
+        STORE,
+        NarRepresentation::Raw(fixture.identity),
+        &signing_key(),
+    );
+    let first = Upstream::new(|_, stream| {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nshort",
+        );
+    });
+    let second = Upstream::new(move |_, stream| reply(stream, 200, &metadata));
+    let mut config = settings(first.url());
+    config.upstreams.push(crate::read_through::EdgeUpstream {
+        url: second.url(),
+        keys: trusted_keys(),
+    });
+    config.allow_scoped_redirects = false;
+    let source =
+        ReadThroughSource::new(config, trusted_keys(), NarUploadPolicy::new(4096, 0)).unwrap();
+    assert!(
+        source
+            .metadata(
+                &StoreHash::parse(STORE).unwrap(),
+                Deadline::new(TEST_TIMEOUT).unwrap()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
 fn each_upstream_uses_only_its_own_signature_keys_and_falls_through_in_order() {
     let fixture = Fixture::new();
     let wrong_metadata = String::from_utf8(fixture.metadata(

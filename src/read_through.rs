@@ -939,7 +939,9 @@ impl ReadThroughSource {
             let response = match self.get(&url, deadline) {
                 Ok(response) => response,
                 Err(failure) => {
-                    last_failure = failure;
+                    if failure != EdgeFailure::Authoritative404 {
+                        last_failure = failure;
+                    }
                     continue;
                 }
             };
@@ -957,10 +959,14 @@ impl ReadThroughSource {
             );
             let mut reader = DeadlineReader::new(reader, deadline);
             let mut bytes = Vec::new();
-            (&mut reader)
+            if (&mut reader)
                 .take(MAX_NARINFO_BYTES + 1)
                 .read_to_end(&mut bytes)
-                .map_err(|_| EdgeFailure::Transient)?;
+                .is_err()
+            {
+                last_failure = EdgeFailure::Transient;
+                continue;
+            }
             if bytes.len() as u64 > MAX_NARINFO_BYTES {
                 last_failure = EdgeFailure::Invalid;
                 continue;
