@@ -1876,6 +1876,7 @@ mod tests {
             basename(&paths[0]).to_owned(),
             basename(&paths[1]).to_owned(),
         ];
+        let unclaimed_name = basename(&paths[2]).to_owned();
         let claimed = l.claim_items(&claimed_names);
         assert_eq!(claimed.len(), 2);
 
