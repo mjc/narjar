@@ -22,7 +22,10 @@ use crate::{
     http_url::HttpUrl,
     peer_share::ShareIndex,
     peerix_endpoint::PeerEndpoint,
-    store_mesh::{PeerNarFetcher, PeerProvider, PeerProviderFuture, PeerProviderHit},
+    store_mesh::{
+        MAX_PEER_PROVIDER_CANDIDATES, PeerNarFetcher, PeerProvider, PeerProviderCandidate,
+        PeerProviderFuture, PeerProviderHit,
+    },
 };
 
 const MAX_TRACKER_PEERS: usize = 10_000;
@@ -83,30 +86,6 @@ impl Provider {
             _registration: registration,
         })
     }
-
-    async fn peers_for(&self, hash: &StoreHash) -> Result<Vec<EndpointAddr>, String> {
-        let trackers = self.trackers.clone();
-        let hash = hash.as_str().to_owned();
-        let timeout = self.timeout;
-        let discovered =
-            tokio::task::spawn_blocking(move || tracker_peers(&trackers, &hash, timeout))
-                .await
-                .map_err(|error| format!("peerix tracker task failed: {error}"))?;
-        let mut peers = BTreeSet::new();
-        for id in &self.endpoint_ids {
-            let endpoint_id = EndpointId::from_str(id)
-                .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
-            peers.insert(EndpointAddr::new(endpoint_id));
-        }
-        match discovered {
-            Ok(discovered) => peers.extend(discovered),
-            Err(error) if self.lan || !self.endpoint_ids.is_empty() => {
-                let _ = error;
-            }
-            Err(error) => return Err(error),
-        }
-        Ok(peers.into_iter().collect())
-    }
 }
 
 impl PeerProvider for Provider {
@@ -119,41 +98,216 @@ impl PeerProvider for Provider {
         hash: &'a StoreHash,
     ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
         Box::pin(async move {
-            let peers = self.peers_for(hash).await?;
-            if !peers.is_empty() {
-                match self
-                    .endpoint
-                    .fetch_narinfo_from_peers(&peers, hash.as_str())
-                    .await
-                {
-                    Ok(Some((id, narinfo))) => {
-                        let Some(addr) = peers.iter().find(|addr| addr.id == id).cloned() else {
-                            return Err("peerix returned an endpoint absent from its lookup list"
-                                .to_owned());
-                        };
-                        return Ok(Some(PeerProviderHit {
-                            narinfo,
-                            fetcher: Arc::new(Fetcher::Iroh {
-                                endpoint: Arc::clone(&self.endpoint),
-                                addr,
-                                query: hash.as_str().to_owned(),
-                            }),
-                        }));
-                    }
-                    Ok(None) => {}
-                    Err(_) if self.lan => {}
-                    Err(error) => return Err(error),
+            let mut hits = self.lookup_candidates(hash).await?;
+            Ok(hits.drain(..).next())
+        })
+    }
+
+    fn lookup_candidates<'a>(
+        &'a self,
+        hash: &'a StoreHash,
+    ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
+        Box::pin(async move {
+            let mut peers = BTreeSet::new();
+            for id in &self.endpoint_ids {
+                let endpoint_id = EndpointId::from_str(id)
+                    .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
+                peers.insert(EndpointAddr::new(endpoint_id));
+            }
+
+            // Keep tracker and LAN discovery independent so a stalled tracker
+            // never gates explicit IDs or a LAN response.
+            let tracker_hash = hash.as_str().to_owned();
+            let tracker_task = async {
+                let trackers = self.trackers.clone();
+                let timeout = self.timeout;
+                tokio::task::spawn_blocking(move || {
+                    tracker_peers(&trackers, &tracker_hash, timeout)
+                })
+                .await
+                .map_err(|error| format!("peerix tracker task failed: {error}"))?
+            };
+            let lan_task = async {
+                if !self.lan {
+                    return Ok(None);
                 }
+                let hash = *hash;
+                let timeout = self.timeout;
+                tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout))
+                    .await
+                    .map_err(|error| format!("peerix LAN lookup task failed: {error}"))?
+            };
+            let (tracked, lan_hit) = tokio::join!(tracker_task, lan_task);
+            let tracker_failed = tracked.is_err();
+            if let Ok(tracked) = tracked {
+                peers.extend(tracked);
+            }
+            let lan_failed = lan_hit.is_err();
+            let mut hits = Vec::new();
+            if let Ok(Some(hit)) = lan_hit {
+                hits.push(hit);
+            }
+            if peers.is_empty()
+                && hits.is_empty()
+                && ((!self.trackers.is_empty() && tracker_failed) || (self.lan && lan_failed))
+            {
+                return Err("peerix tracker and LAN discovery failed".to_owned());
+            }
+
+            let mut pending = tokio::task::JoinSet::new();
+            for addr in peers
+                .into_iter()
+                .take(MAX_PEER_PROVIDER_CANDIDATES.saturating_sub(hits.len()))
+            {
+                let endpoint = Arc::clone(&self.endpoint);
+                let query = hash.as_str().to_owned();
+                pending.spawn(async move {
+                    let body = endpoint.fetch_narinfo(&addr, &query).await?;
+                    Ok::<_, String>(body.map(|narinfo| PeerProviderHit {
+                        narinfo,
+                        fetcher: Arc::new(Fetcher::Iroh {
+                            endpoint,
+                            addr,
+                            query,
+                        }),
+                    }))
+                });
+            }
+            let mut peer_failed = false;
+            while let Some(result) = pending.join_next().await {
+                match result {
+                    Ok(Ok(Some(hit))) => {
+                        hits.push(hit);
+                        if hits.len() >= MAX_PEER_PROVIDER_CANDIDATES {
+                            pending.abort_all();
+                            break;
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(_)) | Err(_) => peer_failed = true,
+                }
+            }
+            if hits.is_empty()
+                && ((!self.trackers.is_empty() && tracker_failed)
+                    || (self.lan && lan_failed)
+                    || peer_failed)
+            {
+                return Err("peerix candidate discovery or lookup failed".to_owned());
+            }
+            Ok(hits)
+        })
+    }
+
+    fn discover<'a>(
+        &'a self,
+        hash: &'a StoreHash,
+        sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    ) -> PeerProviderFuture<'a, ()> {
+        Box::pin(async move {
+            let query = hash.as_str().to_owned();
+            let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut sources = tokio::task::JoinSet::new();
+            let static_peers = self
+                .endpoint_ids
+                .iter()
+                .map(|id| {
+                    EndpointId::from_str(id)
+                        .map(EndpointAddr::new)
+                        .map_err(|error| format!("invalid peerix endpoint id: {error}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if !static_peers.is_empty() {
+                let endpoint = Arc::clone(&self.endpoint);
+                let query = query.clone();
+                let sender = sender.clone();
+                let emitted = Arc::clone(&emitted);
+                sources.spawn(async move {
+                    emit_peerix_endpoint_hits(endpoint, static_peers, query, sender, emitted).await;
+                });
+            }
+            if !self.trackers.is_empty() {
+                let trackers = self.trackers.clone();
+                let timeout = self.timeout;
+                let endpoint = Arc::clone(&self.endpoint);
+                let query = query.clone();
+                let sender = sender.clone();
+                let emitted = Arc::clone(&emitted);
+                sources.spawn(async move {
+                    let tracker_query = query.clone();
+                    let discovered = tokio::task::spawn_blocking(move || {
+                        tracker_peers(&trackers, &tracker_query, timeout)
+                    })
+                    .await;
+                    let peers = match discovered {
+                        Ok(Ok(peers)) => peers,
+                        _ => {
+                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                            return;
+                        }
+                    };
+                    emit_peerix_endpoint_hits(endpoint, peers, query, sender, emitted).await;
+                });
             }
             if self.lan {
                 let hash = *hash;
                 let timeout = self.timeout;
-                return tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout))
-                    .await
-                    .map_err(|error| format!("peerix LAN lookup task failed: {error}"))?;
+                let sender = sender.clone();
+                let emitted = Arc::clone(&emitted);
+                sources.spawn(async move {
+                    match tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout)).await {
+                        Ok(Ok(Some(hit))) => {
+                            if emitted.fetch_add(1, Ordering::Relaxed)
+                                < MAX_PEER_PROVIDER_CANDIDATES
+                            {
+                                let _ = sender.send(PeerProviderCandidate::Hit(hit)).await;
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        _ => {
+                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        }
+                    }
+                });
             }
-            Ok(None)
+            drop(sender);
+            while sources.join_next().await.is_some() {}
+            Ok(())
         })
+    }
+}
+
+async fn emit_peerix_endpoint_hits(
+    endpoint: Arc<PeerEndpoint>,
+    peers: Vec<EndpointAddr>,
+    query: String,
+    sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    for addr in peers.into_iter().take(MAX_PEER_PROVIDER_CANDIDATES) {
+        if emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
+            break;
+        }
+        match endpoint.fetch_narinfo(&addr, &query).await {
+            Ok(Some(narinfo)) => {
+                if emitted.fetch_add(1, Ordering::Relaxed) < MAX_PEER_PROVIDER_CANDIDATES {
+                    let hit = PeerProviderHit {
+                        narinfo,
+                        fetcher: Arc::new(Fetcher::Iroh {
+                            endpoint: Arc::clone(&endpoint),
+                            addr,
+                            query: query.clone(),
+                        }),
+                    };
+                    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let _ = sender.send(PeerProviderCandidate::Failure).await;
+            }
+        }
     }
 }
 
@@ -192,7 +346,7 @@ impl Registration {
                         timeout,
                     );
                     if !stop.load(Ordering::Acquire) {
-                        thread::park_timeout(Duration::from_secs(60));
+                        thread::park_timeout(crate::peerix_tracker::REFRESH_INTERVAL);
                     }
                 }
             })

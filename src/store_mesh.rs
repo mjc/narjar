@@ -67,9 +67,15 @@ const MAX_SUBSTITUTER_CONNECTIONS: usize = 128;
 const MAX_PEER_FETCHES: usize = 64;
 const MAX_BLOCKING_PEER_IO: usize = 16;
 const MAX_PEER_FILLS: usize = 16;
+/// Bound all provider supplied candidates before they enter a lookup phase.
+pub(crate) const MAX_PEER_PROVIDER_CANDIDATES: usize = 64;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PEER_BACKOFF: Duration = Duration::from_secs(60);
+const BACKOFF_JITTER_MIN_PER_MILLE: u64 = 800;
+const BACKOFF_JITTER_SPAN_PER_MILLE: u64 = 401;
+const BACKOFF_JITTER_SCALE: u32 = 1000;
 const MAX_NAR_ROUTES: usize = 4096;
 /// Routes are in-memory hints and may be evicted sooner. Only a dedicated
 /// cache with peer read-through can retain the bytes across restarts.
@@ -82,6 +88,18 @@ const STORE_MESH_SERVICE_TYPE: &str = "_narjar-store-mesh._tcp.local.";
 const OUTSIDE_MESH_RANGES: &str = "mesh address is outside the private LAN and tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
+
+fn jittered_peer_backoff(key: &str, base: Duration) -> Duration {
+    // Stable FNV-1a gives each peer a repeatable offset without adding random
+    // state to failure paths or making backoff-bound tests time dependent.
+    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    let factor = BACKOFF_JITTER_MIN_PER_MILLE + hash % BACKOFF_JITTER_SPAN_PER_MILLE;
+    base.saturating_mul(factor as u32)
+        .checked_div(BACKOFF_JITTER_SCALE)
+        .unwrap_or(base)
+}
 
 pub(crate) fn substituter_socket() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), SUBSTITUTER_PORT)
@@ -584,6 +602,46 @@ pub(crate) trait PeerProvider: Send + Sync {
 
     fn lookup<'a>(&'a self, hash: &'a StoreHash)
     -> PeerProviderFuture<'a, Option<PeerProviderHit>>;
+
+    /// Return independently retryable candidates. The default keeps existing
+    /// providers source-compatible while providers with multiple transports
+    /// can expose each endpoint to the common coordinator.
+    fn lookup_candidates<'a>(
+        &'a self,
+        hash: &'a StoreHash,
+    ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
+        Box::pin(async move { Ok(self.lookup(hash).await?.into_iter().collect()) })
+    }
+
+    /// Stream candidates as independent discovery transports produce them.
+    /// The default adapts the bounded batch API for existing providers.
+    fn discover<'a>(
+        &'a self,
+        hash: &'a StoreHash,
+        sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    ) -> PeerProviderFuture<'a, ()> {
+        Box::pin(async move {
+            match self.lookup_candidates(hash).await {
+                Ok(hits) => {
+                    for hit in hits.into_iter().take(MAX_PEER_PROVIDER_CANDIDATES) {
+                        if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = sender.send(PeerProviderCandidate::Failure).await;
+                    Err(error)
+                }
+            }
+        })
+    }
+}
+
+pub(crate) enum PeerProviderCandidate {
+    Hit(PeerProviderHit),
+    Failure,
 }
 
 /// A peer response that the substituter can validate and route to later.
@@ -1064,7 +1122,8 @@ impl MdnsCatalog {
         {
             backoff.remove(&oldest);
         }
-        backoff.insert(fullname.to_ascii_lowercase(), now + Duration::from_secs(60));
+        let key = fullname.to_ascii_lowercase();
+        backoff.insert(key.clone(), now + jittered_peer_backoff(&key, PEER_BACKOFF));
     }
 }
 
@@ -1978,6 +2037,7 @@ fn should_back_off_mdns_attempt(error: &MdnsFetchError, attempt_is_share: bool) 
     }
 }
 
+#[cfg(test)]
 fn peer_provider_error_outcome(
     attempt_is_share: bool,
 ) -> crate::cache::metrics::PeerSubstituterOutcome {
@@ -2902,74 +2962,97 @@ async fn lookup_external_provider(
     attempt_is_share: bool,
 ) -> PeerLookupResult {
     let source = provider.source();
-    let hit = match tokio::time::timeout_at(attempt_deadline, provider.lookup(hash)).await {
-        Ok(Ok(Some(hit))) => hit,
-        Ok(Ok(None)) => {
-            return PeerLookupResult::ExternalMiss {
-                source,
-                outcome: crate::cache::metrics::PeerSubstituterOutcome::Miss,
-            };
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(MAX_PEER_PROVIDER_CANDIDATES);
+    let discovery = provider.discover(hash, sender);
+    tokio::pin!(discovery);
+    let mut discovery_finished = false;
+    let mut failed = false;
+    let mut candidates_seen = 0;
+    loop {
+        let candidate = tokio::select! {
+            _ = tokio::time::sleep_until(attempt_deadline) => {
+                failed |= !attempt_is_share;
+                break;
+            }
+            result = &mut discovery, if !discovery_finished => {
+                discovery_finished = true;
+                    if result.is_err() { failed |= !attempt_is_share; }
+                continue;
+            }
+            candidate = receiver.recv() => candidate,
+        };
+        let Some(candidate) = candidate else {
+            break;
+        };
+        candidates_seen += 1;
+        if candidates_seen > MAX_PEER_PROVIDER_CANDIDATES {
+            break;
         }
-        Ok(Err(_)) => {
-            return PeerLookupResult::ExternalMiss {
-                source,
+        let hit = match candidate {
+            PeerProviderCandidate::Hit(hit) => hit,
+            PeerProviderCandidate::Failure => {
+                failed |= !attempt_is_share;
+                continue;
+            }
+        };
+        let Ok(claims) = NarInfoClaims::parse_external_logical_claims(hash, &hit.narinfo) else {
+            failed = true;
+            continue;
+        };
+        let identity = claims.identity();
+        if expected_identity.is_some_and(|expected| expected != identity)
+            || identity.size().get() > state.max_nar_bytes
+        {
+            continue;
+        }
+        if identity.size().get() == 0 {
+            failed = true;
+            continue;
+        }
+        let route_id = nar_route_id(hash, identity);
+        let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
+            failed = true;
+            continue;
+        };
+        let candidate_deadline =
+            (tokio::time::Instant::now() + PEER_CONNECT_TIMEOUT).min(attempt_deadline);
+        let result = accept_peer_hit(
+            state,
+            hash,
+            source,
+            normalized,
+            MeshNarRoute {
+                provider: NarProvider::External(hit.fetcher),
+                upstream_url: String::new(),
+                identity,
+                representation: NarRepresentation::Raw(identity),
+            },
+            candidate_deadline,
+            attempt_is_share,
+        )
+        .await;
+        match result {
+            PeerLookupResult::Hit { .. } => return result,
+            PeerLookupResult::ExternalMiss {
                 outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
-            };
+                ..
+            } => {
+                failed = true;
+            }
+            _ => {}
         }
-        Err(_) => {
-            return PeerLookupResult::ExternalMiss {
-                source,
-                outcome: peer_provider_error_outcome(attempt_is_share),
-            };
+        if tokio::time::Instant::now() >= attempt_deadline {
+            break;
         }
-    };
-    let Ok(claims) = NarInfoClaims::parse_external_logical_claims(hash, &hit.narinfo) else {
-        return PeerLookupResult::ExternalMiss {
-            source,
-            outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
-        };
-    };
-    let identity = claims.identity();
-    if expected_identity.is_some_and(|expected| expected != identity) {
-        return PeerLookupResult::ExternalMiss {
-            source,
-            outcome: crate::cache::metrics::PeerSubstituterOutcome::Miss,
-        };
     }
-    if identity.size().get() == 0 {
-        return PeerLookupResult::ExternalMiss {
-            source,
-            outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
-        };
-    }
-    if identity.size().get() > state.max_nar_bytes {
-        return PeerLookupResult::ExternalMiss {
-            source,
-            outcome: crate::cache::metrics::PeerSubstituterOutcome::Miss,
-        };
-    }
-    let route_id = nar_route_id(hash, identity);
-    let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
-        return PeerLookupResult::ExternalMiss {
-            source,
-            outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
-        };
-    };
-    accept_peer_hit(
-        state,
-        hash,
+    PeerLookupResult::ExternalMiss {
         source,
-        normalized,
-        MeshNarRoute {
-            provider: NarProvider::External(hit.fetcher),
-            upstream_url: String::new(),
-            identity,
-            representation: NarRepresentation::Raw(identity),
+        outcome: if failed {
+            crate::cache::metrics::PeerSubstituterOutcome::Failure
+        } else {
+            crate::cache::metrics::PeerSubstituterOutcome::Miss
         },
-        attempt_deadline,
-        attempt_is_share,
-    )
-    .await
+    }
 }
 
 fn peer_fill_miss(
@@ -4201,7 +4284,11 @@ fn mesh_peer_is_backed_off(state: &MeshState, host: &MeshHost, now: Instant) -> 
 fn back_off_mesh_peer(state: &MeshState, host: &MeshHost, now: Instant) {
     locked(&state.usable).remove(host.name());
     locked(&state.http2_pool).remove(host.name());
-    locked(&state.peer_backoff).insert(host.name().to_owned(), now + Duration::from_secs(60));
+    let name = host.name().to_owned();
+    locked(&state.peer_backoff).insert(
+        name.clone(),
+        now + jittered_peer_backoff(&name, PEER_BACKOFF),
+    );
 }
 
 fn clear_mesh_peer_backoff(state: &MeshState, host: &MeshHost) {
@@ -4650,6 +4737,56 @@ mod tests {
     struct TestPeerProvider {
         narinfo: Vec<u8>,
         fetcher: Arc<dyn PeerNarFetcher>,
+    }
+
+    struct MultiCandidateProvider {
+        hits: Vec<PeerProviderHit>,
+        finish_delay: Duration,
+    }
+
+    impl PeerProvider for MultiCandidateProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn lookup_candidates<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
+            Box::pin(async move {
+                Ok(self
+                    .hits
+                    .iter()
+                    .map(|hit| PeerProviderHit {
+                        narinfo: hit.narinfo.clone(),
+                        fetcher: Arc::clone(&hit.fetcher),
+                    })
+                    .collect())
+            })
+        }
+
+        fn discover<'a>(
+            &'a self,
+            hash: &'a StoreHash,
+            sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                for hit in self.lookup_candidates(hash).await? {
+                    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(self.finish_delay).await;
+                Ok(())
+            })
+        }
     }
 
     struct DelayedTestPeerProvider {
@@ -5129,6 +5266,19 @@ mod tests {
             narinfo: other_narinfo,
             fetcher: Arc::new(TestPeerFetcher(other_body.to_vec())),
         });
+        let retry_provider: Arc<dyn PeerProvider> = Arc::new(MultiCandidateProvider {
+            hits: vec![
+                PeerProviderHit {
+                    narinfo: mismatched_provider.narinfo.clone(),
+                    fetcher: Arc::clone(&mismatched_provider.fetcher),
+                },
+                PeerProviderHit {
+                    narinfo: provider.narinfo.clone(),
+                    fetcher: Arc::clone(&provider.fetcher),
+                },
+            ],
+            finish_delay: Duration::from_millis(750),
+        });
         let mut state = MeshState {
             hosts: Vec::new(),
             autodiscover: false,
@@ -5172,6 +5322,19 @@ mod tests {
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
+
+        let started = Instant::now();
+        let retry = lookup_external_provider(
+            &state,
+            &retry_provider,
+            &store,
+            Some(identity),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            false,
+        )
+        .await;
+        assert!(matches!(retry, PeerLookupResult::Hit { .. }));
+        assert!(started.elapsed() < Duration::from_millis(500));
 
         let (mut client, mut server) = loopback_stream_pair().await;
         substituter_narinfo(
@@ -5362,6 +5525,19 @@ mod tests {
             )
         );
         assert!(parse_nar_route("/nar/narjar-0000000000000000.nar").is_none());
+    }
+
+    #[test]
+    fn peer_backoff_jitter_is_stable_and_within_twenty_percent() {
+        let base = Duration::from_secs(60);
+        let first = jittered_peer_backoff("mesh-peer-a", base);
+        assert_eq!(first, jittered_peer_backoff("mesh-peer-a", base));
+        assert!(first >= Duration::from_secs(48));
+        assert!(first <= Duration::from_secs(72));
+
+        let mdns = jittered_peer_backoff("cache._http._tcp.local.", base);
+        assert!(mdns >= Duration::from_secs(48));
+        assert!(mdns <= Duration::from_secs(72));
     }
 
     #[test]
