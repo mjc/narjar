@@ -578,6 +578,46 @@ fn truncated_metadata_falls_through_to_next_upstream() {
 }
 
 #[test]
+fn missing_upstream_payload_falls_through_to_next_upstream() {
+    let fixture = Fixture::new();
+    let metadata = fixture.metadata(
+        STORE,
+        NarRepresentation::Raw(fixture.identity),
+        &signing_key(),
+    );
+    let first_metadata = metadata.clone();
+    let first = Upstream::new(move |route, stream| {
+        if route.ends_with(".narinfo") {
+            reply(stream, 200, &first_metadata);
+        } else {
+            reply(stream, 404, b"");
+        }
+    });
+    let payload = fixture.raw.clone();
+    let second = Upstream::new(move |route, stream| {
+        if route.ends_with(".narinfo") {
+            reply(stream, 200, &metadata);
+        } else {
+            reply(stream, 200, &payload);
+        }
+    });
+    let mut config = settings(first.url());
+    config.upstreams.push(crate::read_through::EdgeUpstream {
+        url: second.url(),
+        keys: trusted_keys(),
+    });
+    config.allow_scoped_redirects = false;
+    let source =
+        ReadThroughSource::new(config, trusted_keys(), NarUploadPolicy::new(4096, 0)).unwrap();
+    let (_directory, storage) = storage();
+    assert_eq!(
+        source.ensure_local(&storage, &StoreHash::parse(STORE).unwrap()),
+        Ok(EdgeHit::Filled)
+    );
+    assert_eq!(second.count(".narinfo"), 1);
+}
+
+#[test]
 fn each_upstream_uses_only_its_own_signature_keys_and_falls_through_in_order() {
     let fixture = Fixture::new();
     let wrong_metadata = String::from_utf8(fixture.metadata(

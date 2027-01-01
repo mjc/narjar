@@ -791,7 +791,34 @@ impl ReadThroughSource {
         store: &StoreHash,
         deadline: Deadline,
     ) -> Result<(), EdgeMiss> {
-        let metadata = self.metadata(store, deadline)?;
+        let mut next = 0;
+        let mut failure = EdgeFailure::Authoritative404;
+        while next < self.upstreams.len() {
+            let (index, metadata) = match self.metadata_from(store, deadline, next) {
+                Ok(found) => found,
+                Err(EdgeFailure::Authoritative404) => return Err(failure.into()),
+                Err(error) => return Err(error.into()),
+            };
+            next = index + 1;
+            match self.fill_from_metadata(storage, metadata, deadline) {
+                Ok(()) => return Ok(()),
+                Err(miss) if miss.reason().allows_upstream_source_refresh() => {
+                    if miss.reason() != EdgeFailure::Authoritative404 {
+                        failure = miss.reason();
+                    }
+                }
+                Err(miss) => return Err(miss),
+            }
+        }
+        Err(failure.into())
+    }
+
+    fn fill_from_metadata(
+        &self,
+        storage: &Storage,
+        metadata: ResolvedUpstreamNarInfo,
+        deadline: Deadline,
+    ) -> Result<(), EdgeMiss> {
         let payload = metadata.payload();
         let source = UpstreamNarSource::new(payload, metadata.download_url().as_str())
             .map_err(EdgeFailure::ingestion)?;
@@ -931,8 +958,18 @@ impl ReadThroughSource {
         store: &StoreHash,
         deadline: Deadline,
     ) -> Result<ResolvedUpstreamNarInfo, EdgeFailure> {
+        self.metadata_from(store, deadline, 0)
+            .map(|(_, metadata)| metadata)
+    }
+
+    fn metadata_from(
+        &self,
+        store: &StoreHash,
+        deadline: Deadline,
+        start: usize,
+    ) -> Result<(usize, ResolvedUpstreamNarInfo), EdgeFailure> {
         let mut last_failure = EdgeFailure::Authoritative404;
-        for upstream in &self.upstreams {
+        for (index, upstream) in self.upstreams.iter().enumerate().skip(start) {
             let url = upstream
                 .url
                 .endpoint(&[&format!("{}.narinfo", store.as_str())]);
@@ -991,7 +1028,7 @@ impl ReadThroughSource {
                     continue;
                 }
             };
-            return Ok(ResolvedUpstreamNarInfo::new(verified, download_url));
+            return Ok((index, ResolvedUpstreamNarInfo::new(verified, download_url)));
         }
         Err(last_failure)
     }
@@ -1138,7 +1175,11 @@ impl ReadThroughSource {
             Join::Leader(flight) => {
                 let completion = Completion::new(&flight);
                 let result = fill();
-                if let Err(miss) = result {
+                // A different upstream can supply the same encoded representation.
+                // Its retry must not inherit another upstream's negative result.
+                if let Err(miss) = result
+                    && !(self.upstreams.len() > 1 && matches!(key, Key::Representation(_, _)))
+                {
                     self.state
                         .lock()
                         .map_err(|_| EdgeMiss::Failed(EdgeFailure::Storage))?
