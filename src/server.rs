@@ -363,7 +363,10 @@ fn process_next_request(
                 return tracker.respond(request);
             }
             match request.method() {
-                Method::Put if let ReadSource::FlatCache = &*context.source => {
+                Method::Put
+                    if matches!(&*context.source, ReadSource::FlatCache)
+                        || matches!(&*context.source, ReadSource::ReadThrough(source) if source.writable_push()) =>
+                {
                     queue_publication(request, admission, connection, context);
                     None
                 }
@@ -813,6 +816,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         ReadSource::FlatCache => config.workers.get(),
         #[cfg(unix)]
         ReadSource::NativeStore(_) => 0,
+        ReadSource::ReadThrough(source) if source.writable_push() => config.workers.get(),
         ReadSource::ReadThrough(_) => 0,
     };
     if config.track_access {

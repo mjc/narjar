@@ -5,6 +5,7 @@
   ...
 }: let
   cfg = config.services.narjar;
+  edgeTrustedPublicKeys = cfg.edge.trustedPublicKeys ++ lib.concatMap (upstream: upstream.trustedPublicKeys) cfg.edge.upstreams;
   executable = lib.getExe' cfg.package "narjar";
   stateDirectory = lib.removePrefix "/var/lib/" cfg.dataDir;
   canonicalDataDir =
@@ -40,8 +41,8 @@
   trustedPublicKeysFile =
     if cfg.auth.trustedPublicKeys != null
     then cfg.auth.trustedPublicKeys
-    else if cfg.edge.enable && cfg.edge.trustedPublicKeys != []
-    then pkgs.writeText "narjar-edge-trusted-keys" (lib.concatStringsSep "\n" cfg.edge.trustedPublicKeys + "\n")
+    else if cfg.edge.enable && edgeTrustedPublicKeys != []
+    then pkgs.writeText "narjar-edge-trusted-keys" (lib.concatStringsSep "\n" edgeTrustedPublicKeys + "\n")
     else null;
   filesystemSampleFile =
     if cfg.statsFilesystemSample != null
@@ -334,8 +335,11 @@
     ++ lib.optionals cfg.edge.enable [
       "--serve-source"
       "read-through"
-      "--edge-upstream"
-      cfg.edge.upstream
+    ]
+    ++ lib.optionals cfg.edge.enable (lib.concatMap (upstream: ["--edge-upstream" upstream.url] ++ lib.concatMap (key: ["--edge-upstream-key" "${upstream.url}#${key}"]) upstream.trustedPublicKeys) cfg.edge.upstreams)
+    ++ lib.optionals (cfg.edge.upstreams == []) (lib.optionals cfg.edge.enable ["--edge-upstream" cfg.edge.upstream])
+    ++ lib.optionals (cfg.edge.enable && cfg.edge.writable) ["--edge-writable"]
+    ++ lib.optionals cfg.edge.enable [
       "--edge-lease-seconds"
       (toString cfg.edge.leaseSeconds)
       "--edge-max-fills"
@@ -632,16 +636,34 @@ in {
     };
 
     edge = {
-      enable = lib.mkEnableOption "a read-only local cache that returns cache misses when the upstream is unavailable";
+      enable = lib.mkEnableOption "a local read-through cache that returns cache misses when configured upstreams are unavailable";
+      writable = lib.mkEnableOption "authenticated local Nix push uploads alongside read-through fills";
       upstream = lib.mkOption {
         type = lib.types.str;
         default = "";
-        description = "HTTP(S) binary cache to download from on local misses. Redirects are rejected.";
+        description = "Legacy single HTTP(S) binary cache to download from on local misses. Redirects remain scoped to this cache origin and path.";
+      };
+      upstreams = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule ({...}: {
+          options = {
+            url = lib.mkOption {
+              type = lib.types.str;
+              description = "HTTP(S) upstream URL, tried in list order.";
+            };
+            trustedPublicKeys = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [];
+              description = "Public keys trusted only when validating this upstream, also added to the local recovery trust set.";
+            };
+          };
+        }));
+        default = [];
+        description = "Ordered upstream list. Setting this disables upstream redirects; use upstream and trustedPublicKeys for legacy single-upstream edge behavior.";
       };
       trustedPublicKeys = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [];
-        description = "Public signing keys used to verify upstream narinfo, also installed for Nix when configureClient is enabled. These public keys are stored in the Nix store.";
+        description = "Legacy single-upstream signing keys, also installed for Nix when configureClient is enabled. These public keys are stored in the Nix store.";
       };
       leaseSeconds = lib.mkOption {
         type = lib.types.ints.positive;
@@ -949,7 +971,7 @@ in {
   config = lib.mkIf cfg.enable {
     nix.settings = lib.mkIf cfg.edge.configureClient {
       substituters = lib.mkForce ["http://${cfg.listen}"];
-      trusted-public-keys = lib.mkAfter cfg.edge.trustedPublicKeys;
+      trusted-public-keys = lib.mkAfter edgeTrustedPublicKeys;
       fallback = false;
       narinfo-cache-positive-ttl = cfg.edge.clientPositiveTtlSeconds;
       narinfo-cache-negative-ttl = cfg.edge.clientNegativeTtlSeconds;
@@ -1018,8 +1040,14 @@ in {
         message = "services.narjar.edge requires raw output, two workers and connection admissions, and cannot be combined with nativeStore";
       }
       {
-        assertion = !cfg.edge.enable || (lib.hasPrefix "https://" cfg.edge.upstream || lib.hasPrefix "http://" cfg.edge.upstream);
-        message = "services.narjar.edge.upstream must be an HTTP(S) cache URL";
+        assertion =
+          !cfg.edge.enable
+          || (
+            if cfg.edge.upstreams == []
+            then lib.hasPrefix "https://" cfg.edge.upstream || lib.hasPrefix "http://" cfg.edge.upstream
+            else builtins.length cfg.edge.upstreams <= 16 && builtins.length (lib.unique (map (upstream: upstream.url) cfg.edge.upstreams)) == builtins.length cfg.edge.upstreams && builtins.all (upstream: (lib.hasPrefix "https://" upstream.url || lib.hasPrefix "http://" upstream.url) && upstream.trustedPublicKeys != []) cfg.edge.upstreams
+          );
+        message = "services.narjar.edge upstreams must be at most 16 unique HTTP(S) URLs with per-upstream keys";
       }
       {
         assertion = !cfg.edge.enable || trustedPublicKeysFile != null;
@@ -1030,7 +1058,15 @@ in {
         message = "services.narjar.edge.trustedPublicKeys and auth.trustedPublicKeys are mutually exclusive";
       }
       {
-        assertion = !cfg.edge.configureClient || (cfg.edge.enable && !cfg.privateRead && cfg.edge.trustedPublicKeys != [] && (lib.hasPrefix "127.0.0.1:" cfg.listen || lib.hasPrefix "[::1]:" cfg.listen));
+        assertion = !cfg.edge.enable || cfg.edge.upstreams == [] || cfg.auth.trustedPublicKeys == null;
+        message = "services.narjar.edge.upstreams keys must be included in the managed recovery trust file; auth.trustedPublicKeys cannot replace it";
+      }
+      {
+        assertion = !cfg.edge.writable || (cfg.edge.enable && cfg.auth.writeTokens != null);
+        message = "services.narjar.edge.writable requires edge.enable and auth.writeTokens";
+      }
+      {
+        assertion = !cfg.edge.configureClient || (cfg.edge.enable && !cfg.privateRead && edgeTrustedPublicKeys != [] && (lib.hasPrefix "127.0.0.1:" cfg.listen || lib.hasPrefix "[::1]:" cfg.listen));
         message = "services.narjar.edge.configureClient requires an enabled loopback edge and edge.trustedPublicKeys";
       }
       {

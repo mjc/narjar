@@ -117,9 +117,9 @@ narjar serve --data-dir ./edge --listen 127.0.0.1:5000 \
   --edge-max-fills 4 --edge-timeout-seconds 30
 ~~~
 
-Configure Nix to use the local URL, not the central cache URL. Push directly to
-the central cache. The local cache is read-only and rejects PUT requests without
-reading their bodies. It needs neither Nix executables nor a Nix database. Use
+Configure Nix to use the local URL, not the central cache URL. By default, push
+directly to the central cache. The local cache is read-only and rejects PUT
+requests without reading their bodies. It needs neither Nix executables nor a Nix database. Use
 `narjar doctor --data-dir ./edge` for local storage diagnostics; it does not
 probe the upstream. `doctor` also accepts `--serve-source read-through` or
 `NARJAR_SERVE_SOURCE=read-through` for those local storage checks.
@@ -136,12 +136,33 @@ they must agree with the signed `NarHash` and `NarSize`. Compressed NARs require
 both fields, and a partial pair is rejected. The narinfo signature covers the
 logical NAR identity, not its download URL, so Narjar resolves that URL and
 checks it against the configured upstream origin and path before requesting it.
-Concurrent requests for the same object share the download. Narjar follows at
-most five redirects when each remains on that origin and within the configured
-upstream path. Escaped path separators, credentials, fragments and path escapes
-are rejected.
+Concurrent requests for the same object share the download. Existing
+single-upstream mode follows at most five redirects when each remains on that
+origin and within the configured upstream path. Escaped path separators,
+credentials, fragments and path escapes are rejected.
 Use a separate data directory for this mode. It does not serve, overwrite or
 migrate existing compressed publications.
+
+For an ordered multi-upstream cache, repeat `--edge-upstream` and give each
+upstream its own key with `--edge-upstream-key URL#NAME:BASE64`. Narjar tries
+upstreams in order and verifies each response only against keys assigned to
+that URL. Every upstream needs at least one key. Redirects are rejected in this
+mode. Add all upstream public keys to the data directory's `trusted-public-keys`
+as well so startup recovery, verification and GC use the same durable trust
+policy. The legacy one-upstream configuration continues to use that shared file
+for its key and keeps scoped redirects.
+
+To accept local pushes as well as fill misses, add `--edge-writable` and
+configure the existing write-token credentials. Local published objects are
+checked before any upstream request. Fills and push uploads use the same cache
+storage and durable publication path. HTTP workers and connection admissions
+retain independent capacity for local requests while fills are active. NixOS
+supports the equivalent `services.narjar.edge.writable = true` option and the
+ordered `services.narjar.edge.upstreams` list, with each list entry containing
+`url` and `trustedPublicKeys`. Successful read-through narinfo responses report
+`Narjar-Cache-Status: hit`, `fill` or `coalesced`; PUT responses identify the
+local publisher with `Narjar-Cache-Source: local-push`. Metrics expose committed
+populations with a `source` label for `upstream-fill` and `local-push`.
 
 An upstream 404, timeout, refused connection, 429/503, invalid signature or
 incomplete/corrupt payload produces a local narinfo 404. Nix can then build a

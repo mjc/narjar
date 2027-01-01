@@ -306,7 +306,11 @@ impl UploadRequest {
     }
 
     fn respond(self, guard: &RequestGuard<'_>, status: StatusCode) -> Option<TcpStream> {
-        send_response(guard, self.request, Response::empty(status))
+        send_response(
+            guard,
+            self.request,
+            Response::empty(status).with_header(header("Narjar-Cache-Source", "local-push")),
+        )
     }
 }
 

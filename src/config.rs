@@ -2,6 +2,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -9,7 +10,10 @@ use clap::Args;
 use clap::ValueEnum;
 use narjar::object::WireEncoding;
 
-use crate::cache::storage::{StorageBackend, SupportedStorageBackend, UnsupportedStorageBackend};
+use crate::cache::{
+    narinfo::TrustedPublicKeys,
+    storage::{StorageBackend, SupportedStorageBackend, UnsupportedStorageBackend},
+};
 #[cfg(unix)]
 use crate::native_store::NativeStoreSettings;
 use crate::{http_url::HttpUrl, read_through::EdgeSettings};
@@ -316,8 +320,18 @@ pub(crate) struct ServeArgs {
     )]
     source: ServeSourceChoice,
     /// Upstream cache URL. Download and verify each NAR before returning its narinfo.
-    #[arg(long, env = "NARJAR_EDGE_UPSTREAM")]
-    edge_upstream: Option<HttpUrl>,
+    #[arg(
+        long = "edge-upstream",
+        env = "NARJAR_EDGE_UPSTREAM",
+        value_delimiter = ','
+    )]
+    edge_upstream: Vec<HttpUrl>,
+    /// Public key scoped to an upstream URL, in URL#NAME:BASE64 form. Repeat for each key.
+    #[arg(long = "edge-upstream-key", env = "NARJAR_EDGE_UPSTREAM_KEY")]
+    edge_upstream_key: Vec<String>,
+    /// Accept authenticated local Nix push uploads in addition to upstream read-through.
+    #[arg(long, env = "NARJAR_EDGE_WRITABLE", requires = "edge_upstream")]
+    edge_writable: bool,
     /// Seconds GC must retain a NAR after returning its narinfo. Default: 60 days plus one hour.
     #[arg(
         long,
@@ -481,40 +495,96 @@ impl ServeArgs {
         }
     }
 
-    fn prepare_source(&self) -> Result<ServeSource, SourcePreparationError> {
-        match (self.source, self.edge_upstream.as_ref()) {
-            (ServeSourceChoice::ReadThrough, Some(upstream)) => self.prepare_edge_source(upstream),
-            (ServeSourceChoice::ReadThrough, None) => {
-                Err(SourcePreparationError::MissingEdgeUpstream)
+    fn prepare_source(&self) -> Result<ServeSource, String> {
+        if self.source == ServeSourceChoice::ReadThrough {
+            if self.edge_upstream.is_empty() {
+                return Err(SourcePreparationError::MissingEdgeUpstream.to_string());
             }
-            (ServeSourceChoice::FlatCache | ServeSourceChoice::NativeStore, Some(_)) => {
-                Err(SourcePreparationError::EdgeOptionsForOtherSource)
-            }
-            (choice, None) => ServeSource::prepare(
-                choice,
-                self.storage_backend,
-                self.egress_compression,
-                self.native_options(),
-            ),
+            return self.prepare_edge_source();
         }
+        if !self.edge_upstream.is_empty()
+            || !self.edge_upstream_key.is_empty()
+            || self.edge_writable
+        {
+            return Err(SourcePreparationError::EdgeOptionsForOtherSource.to_string());
+        }
+        ServeSource::prepare(
+            self.source,
+            self.storage_backend,
+            self.egress_compression,
+            self.native_options(),
+        )
+        .map_err(|error| error.to_string())
     }
 
-    fn prepare_edge_source(
-        &self,
-        upstream: &HttpUrl,
-    ) -> Result<ServeSource, SourcePreparationError> {
+    fn prepare_edge_source(&self) -> Result<ServeSource, String> {
         if self.workers.get() < 2 || self.max_in_flight.get() < 2 {
-            return Err(SourcePreparationError::EdgeRequestCapacityTooSmall);
+            return Err(SourcePreparationError::EdgeRequestCapacityTooSmall.to_string());
+        }
+        if self.edge_upstream.len() > crate::read_through::MAX_EDGE_UPSTREAMS {
+            return Err(format!(
+                "read-through supports at most {} upstreams",
+                crate::read_through::MAX_EDGE_UPSTREAMS
+            ));
+        }
+        let mut unique_upstreams = self
+            .edge_upstream
+            .iter()
+            .map(HttpUrl::as_str)
+            .collect::<Vec<_>>();
+        unique_upstreams.sort();
+        unique_upstreams.dedup();
+        if unique_upstreams.len() != self.edge_upstream.len() {
+            return Err("read-through upstream URLs must be unique".into());
         }
         let storage_backend = ServeSource::prepare_edge_storage(
             self.storage_backend,
             self.egress_compression,
             self.native_options(),
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
+        let mut keys_by_url = vec![Vec::new(); self.edge_upstream.len()];
+        for value in &self.edge_upstream_key {
+            let (url, key) = value
+                .split_once('#')
+                .ok_or_else(|| "edge upstream keys must use URL#NAME:BASE64".to_owned())?;
+            let url = url
+                .parse::<HttpUrl>()
+                .map_err(|error| format!("invalid edge upstream URL in key: {error}"))?;
+            let index = self
+                .edge_upstream
+                .iter()
+                .position(|configured| configured == &url)
+                .ok_or_else(|| {
+                    format!("edge upstream key is scoped to unconfigured upstream {url}")
+                })?;
+            keys_by_url[index].push(key.to_owned());
+        }
+        if self.edge_upstream.len() > 1 && keys_by_url.iter().any(Vec::is_empty) {
+            return Err("multi-upstream read-through requires at least one --edge-upstream-key per upstream".into());
+        }
+        if self.edge_upstream.len() == 1 && keys_by_url[0].is_empty() {
+            keys_by_url[0] = self.edge_upstream_key.clone();
+        }
+        let mut upstreams = Vec::with_capacity(self.edge_upstream.len());
+        for (url, values) in self.edge_upstream.iter().cloned().zip(keys_by_url) {
+            let keys = if values.is_empty() {
+                TrustedPublicKeys::default()
+            } else {
+                TrustedPublicKeys::parse(&values.join(" "))
+                    .map_err(|error| format!("invalid trusted edge key for {url}: {error}"))?
+            };
+            upstreams.push(crate::read_through::EdgeUpstream {
+                url,
+                keys: Arc::new(keys),
+            });
+        }
         Ok(ServeSource::ReadThrough {
             storage_backend,
             settings: EdgeSettings {
-                upstream: upstream.clone(),
+                upstreams,
+                allow_scoped_redirects: self.edge_upstream.len() == 1,
+                writable_push: self.edge_writable,
                 egress_compression: self.egress_compression,
                 lease_seconds: self.edge_lease_seconds,
                 max_fills: self.edge_max_fills,
@@ -767,6 +837,8 @@ mod tests {
     #[cfg(unix)]
     mod unix;
     use clap::{Args as _, Command, FromArgMatches};
+    use data_encoding::BASE64;
+    use ed25519_dalek::SigningKey;
     use std::num::NonZeroU64;
     use std::path::Path;
 
@@ -989,12 +1061,59 @@ mod tests {
         let ServeSource::ReadThrough { settings, .. } = config.source else {
             panic!("edge source required")
         };
-        assert_eq!(settings.upstream.as_str(), "https://cache.example/base");
+        assert_eq!(
+            settings.upstreams[0].url.as_str(),
+            "https://cache.example/base"
+        );
+        assert!(settings.allow_scoped_redirects);
         assert_eq!(settings.lease_seconds.get(), 2 * 2_592_000 + 3600);
         assert_eq!(settings.max_fills.get(), 4);
         assert_eq!(settings.request_workers.get(), 8);
         assert_eq!(settings.fill_timeout, std::time::Duration::from_secs(3600));
         assert_eq!(settings.negative_ttl, std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn multi_upstream_cli_requires_a_key_for_every_upstream_and_disables_redirects() {
+        let public_key = BASE64.encode(SigningKey::from_bytes(&[3; 32]).verifying_key().as_bytes());
+        let first_key = format!("https://one.example/cache#one:{public_key}");
+        let second_key = format!("https://two.example/cache#two:{public_key}");
+        let missing = parse_serve_config(&[
+            "--serve-source",
+            "read-through",
+            "--edge-upstream",
+            "https://one.example/cache",
+            "--edge-upstream",
+            "https://two.example/cache",
+            "--edge-upstream-key",
+            first_key.as_str(),
+        ])
+        .unwrap_err();
+        assert!(
+            missing.contains("at least one --edge-upstream-key per upstream"),
+            "{missing}"
+        );
+
+        let config = parse_serve_config(&[
+            "--serve-source",
+            "read-through",
+            "--edge-upstream",
+            "https://one.example/cache",
+            "--edge-upstream",
+            "https://two.example/cache",
+            "--edge-upstream-key",
+            first_key.as_str(),
+            "--edge-upstream-key",
+            second_key.as_str(),
+            "--edge-writable",
+        ])
+        .unwrap();
+        let ServeSource::ReadThrough { settings, .. } = config.source else {
+            panic!("edge source required")
+        };
+        assert_eq!(settings.upstreams.len(), 2);
+        assert!(!settings.allow_scoped_redirects);
+        assert!(settings.writable_push);
     }
 
     #[test]

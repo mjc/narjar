@@ -1516,7 +1516,7 @@ fn append_admission_and_publication_outcomes(
         ("failure", publication_outcomes.failures),
     ] {
         output.push_str(&format!(
-            "narjar_publication_outcomes_total{{outcome=\"{outcome}\"}} {count}\n"
+            "narjar_publication_outcomes_total{{source=\"local-push\",outcome=\"{outcome}\"}} {count}\n"
         ));
     }
 }
@@ -3831,7 +3831,9 @@ mod tests {
         assert_eq!(snapshot.publication_outcomes.conflicts, 1);
         assert_eq!(snapshot.publication_outcomes.failures, 1);
         let exposition = render_prometheus(&snapshot);
-        assert!(exposition.contains("narjar_publication_outcomes_total{outcome=\"identical\"} 1"));
+        assert!(exposition.contains(
+            "narjar_publication_outcomes_total{source=\"local-push\",outcome=\"identical\"} 1"
+        ));
     }
 
     #[test]

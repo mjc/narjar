@@ -49,6 +49,7 @@ impl ReadSource {
             Self::FlatCache => "GET, HEAD, PUT",
             #[cfg(unix)]
             Self::NativeStore(_) => "GET, HEAD",
+            Self::ReadThrough(source) if source.writable_push() => "GET, HEAD, PUT",
             Self::ReadThrough(_) => "GET, HEAD",
         }
     }

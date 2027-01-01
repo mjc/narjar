@@ -45,6 +45,7 @@
     egressCompression ? "none",
     storageBackend ? "flat",
     readTokens ? null,
+    writeTokens ? null,
     trustedPublicKeys ? null,
     nativeStoreEnable ? false,
     nativeStateDir ? "/nix/var/nix",
@@ -94,6 +95,7 @@
               maxInFlight
               ;
             auth.readTokens = readTokens;
+            auth.writeTokens = writeTokens;
             auth.trustedPublicKeys = trustedPublicKeys;
             nativeStore.enable = nativeStoreEnable;
             nativeStore.stateDir = nativeStateDir;
@@ -147,6 +149,40 @@
   edgeConfig = configuration {
     dataDir = "/var/lib/narjar";
     edge = edgeOptions;
+  };
+  multiUpstreamEdgeConfig = configuration {
+    dataDir = "/var/lib/narjar";
+    writeTokens = "/run/narjar-write.tokens";
+    edge = {
+      enable = true;
+      writable = true;
+      upstreams = [
+        {
+          url = "https://one.example/cache";
+          trustedPublicKeys = ["one:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="];
+        }
+        {
+          url = "https://two.example/cache";
+          trustedPublicKeys = ["two:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="];
+        }
+      ];
+    };
+  };
+  invalidMultiUpstreamEdgeConfig = configuration {
+    dataDir = "/var/lib/narjar";
+    edge = {
+      enable = true;
+      upstreams = [
+        {
+          url = "https://one.example/cache";
+          trustedPublicKeys = ["one:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="];
+        }
+        {
+          url = "https://two.example/cache";
+          trustedPublicKeys = [];
+        }
+      ];
+    };
   };
   disabledEdgeKeysConfig = configuration {
     dataDir = "/var/lib/narjar";
@@ -575,6 +611,8 @@ in
   assert lanCheck != "";
   assert p2pCheck != "";
   assert evaluatesConfig edgeConfig;
+  assert evaluatesConfig multiUpstreamEdgeConfig;
+  assert !(evaluatesConfig invalidMultiUpstreamEdgeConfig);
   assert evaluatesConfig disabledEdgeKeysConfig;
   assert disabledEdgeKeysConfig.systemd.services.narjar.serviceConfig.LoadCredential == defaultConfig.systemd.services.narjar.serviceConfig.LoadCredential;
   assert evaluatesConfig disabledEdgeKeysWithNormalTrustConfig;
@@ -588,6 +626,9 @@ in
   assert lib.hasInfix "--edge-upstream https://cache.example" edgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
   assert lib.hasInfix "--edge-lease-seconds 3600" edgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
   assert lib.hasInfix "--edge-fill-timeout-seconds 3600" edgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
+  assert lib.hasInfix "--edge-upstream-key" multiUpstreamEdgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
+  assert lib.hasInfix "https://one.example/cache#one:" multiUpstreamEdgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
+  assert lib.hasInfix "--edge-writable" multiUpstreamEdgeConfig.systemd.services.narjar.serviceConfig.ExecStart;
   assert !(evaluatesConfig singleWorkerEdgeConfig);
   assert !(evaluatesConfig singleAdmissionEdgeConfig);
   assert edgeConfig.nix.settings.substituters == ["http://127.0.0.1:5000"];

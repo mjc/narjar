@@ -38,6 +38,7 @@ use state::{Flight, Join, Key, State};
 
 const MAX_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const MAX_UPSTREAM_REDIRECTS: usize = 5;
+pub(crate) const MAX_EDGE_UPSTREAMS: usize = 16;
 const FILL_DURATION_BUCKETS: [(u64, &str); 15] = [
     (10, "0.01"),
     (50, "0.05"),
@@ -119,7 +120,9 @@ impl ResolvedUpstreamNarInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeSettings {
-    pub(crate) upstream: HttpUrl,
+    pub(crate) upstreams: Vec<EdgeUpstream>,
+    pub(crate) allow_scoped_redirects: bool,
+    pub(crate) writable_push: bool,
     pub(crate) egress_compression: WireEncoding,
     pub(crate) lease_seconds: NonZeroU64,
     pub(crate) max_fills: NonZeroUsize,
@@ -128,6 +131,12 @@ pub(crate) struct EdgeSettings {
     pub(crate) timeout: Duration,
     pub(crate) fill_timeout: Duration,
     pub(crate) negative_ttl: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EdgeUpstream {
+    pub(crate) url: HttpUrl,
+    pub(crate) keys: Arc<TrustedPublicKeys>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -383,7 +392,9 @@ impl<R: Read> Read for UpstreamBodyReader<'_, R> {
 }
 
 pub(crate) struct ReadThroughSource {
-    upstream: HttpUrl,
+    upstreams: Vec<EdgeUpstream>,
+    allow_scoped_redirects: bool,
+    writable_push: bool,
     egress_compression: WireEncoding,
     keys: Arc<TrustedPublicKeys>,
     policy: NarUploadPolicy,
@@ -424,7 +435,7 @@ impl ReadThroughSource {
     }
 
     pub(crate) fn new(
-        settings: EdgeSettings,
+        mut settings: EdgeSettings,
         keys: Arc<TrustedPublicKeys>,
         policy: NarUploadPolicy,
     ) -> Result<Self, io::Error> {
@@ -433,6 +444,25 @@ impl ReadThroughSource {
                 io::ErrorKind::InvalidInput,
                 "edge requires trusted public keys",
             ));
+        }
+        if settings.upstreams.is_empty() || settings.upstreams.len() > MAX_EDGE_UPSTREAMS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-through requires between one and sixteen configured upstreams",
+            ));
+        }
+        let single_upstream = settings.upstreams.len() == 1;
+        let legacy_key_fallback = single_upstream && settings.allow_scoped_redirects;
+        for upstream in &mut settings.upstreams {
+            if upstream.keys.is_empty() {
+                if !legacy_key_fallback {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "each multi-upstream entry requires its own trusted public keys",
+                    ));
+                }
+                upstream.keys = Arc::clone(&keys);
+            }
         }
         if settings.timeout.is_zero()
             || settings.fill_timeout.is_zero()
@@ -447,7 +477,9 @@ impl ReadThroughSource {
             ));
         }
         Ok(Self {
-            upstream: settings.upstream,
+            upstreams: settings.upstreams,
+            allow_scoped_redirects: single_upstream && settings.allow_scoped_redirects,
+            writable_push: settings.writable_push,
             egress_compression: settings.egress_compression,
             keys,
             policy,
@@ -490,6 +522,16 @@ impl ReadThroughSource {
             .try_for_each(|entry| {
                 let store =
                     StoreHash::parse(entry.identifier()).map_err(|_| EdgeFailure::Invalid)?;
+                if self.writable_push
+                    && storage
+                        .read_through_source(store)
+                        .map_err(EdgeFailure::ingestion)?
+                        .is_none()
+                {
+                    // A pushed publication has no upstream lease. Never route its repair
+                    // through an external cache during startup recovery.
+                    return Ok(());
+                }
                 self.repair_local(storage, &store, Deadline::new(self.fill_timeout)?)
             })
     }
@@ -548,6 +590,14 @@ impl ReadThroughSource {
         match storage.verify_read_through_payloads(metadata.payload()) {
             Ok(()) => {}
             Err(StorageError::MissingNar | StorageError::NarMismatch) => {
+                if self.writable_push
+                    && storage
+                        .read_through_source(*store)
+                        .map_err(EdgeFailure::ingestion)?
+                        .is_none()
+                {
+                    return Err(EdgeFailure::Storage);
+                }
                 return Ok(LocalLookup::Repair);
             }
             Err(error) => return Err(EdgeFailure::ingestion(error)),
@@ -557,6 +607,15 @@ impl ReadThroughSource {
             .map_err(|_| EdgeFailure::Storage)?
         {
             AdvertisementEvidence::Recorded => Ok(LocalLookup::Ready),
+            AdvertisementEvidence::Missing
+                if self.writable_push
+                    && storage
+                        .read_through_source(*store)
+                        .map_err(EdgeFailure::ingestion)?
+                        .is_none() =>
+            {
+                Ok(LocalLookup::Ready)
+            }
             AdvertisementEvidence::Missing => Ok(LocalLookup::Repair),
         }
     }
@@ -701,9 +760,9 @@ impl ReadThroughSource {
                 EdgeOutputPlan::Raw
             }
         };
-        let download_url = self
-            .upstream
-            .resolve_trusted_cache_resource(source.url())
+        let download_url = source
+            .url()
+            .parse::<HttpUrl>()
             .map_err(|_| EdgeFailure::Invalid)?;
         self.receive_encoded_representation(
             storage,
@@ -860,39 +919,63 @@ impl ReadThroughSource {
         store: &StoreHash,
         deadline: Deadline,
     ) -> Result<ResolvedUpstreamNarInfo, EdgeFailure> {
-        let url = self
-            .upstream
-            .endpoint(&[&format!("{}.narinfo", store.as_str())]);
-        let response = self.get(&url, deadline)?;
-        if response
-            .body()
-            .content_length()
-            .is_some_and(|length| length > MAX_NARINFO_BYTES)
-        {
-            return Err(EdgeFailure::Invalid);
+        let mut last_failure = EdgeFailure::Authoritative404;
+        for upstream in &self.upstreams {
+            let url = upstream
+                .url
+                .endpoint(&[&format!("{}.narinfo", store.as_str())]);
+            let response = match self.get(&url, deadline) {
+                Ok(response) => response,
+                Err(failure) => {
+                    last_failure = failure;
+                    continue;
+                }
+            };
+            if response
+                .body()
+                .content_length()
+                .is_some_and(|length| length > MAX_NARINFO_BYTES)
+            {
+                last_failure = EdgeFailure::Invalid;
+                continue;
+            }
+            let reader = UpstreamBodyReader::new(
+                response.into_body().into_reader(),
+                &self.counters.upstream_metadata_bytes,
+            );
+            let mut reader = DeadlineReader::new(reader, deadline);
+            let mut bytes = Vec::new();
+            (&mut reader)
+                .take(MAX_NARINFO_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| EdgeFailure::Transient)?;
+            if bytes.len() as u64 > MAX_NARINFO_BYTES {
+                last_failure = EdgeFailure::Invalid;
+                continue;
+            }
+            let verified = match upstream
+                .keys
+                .verify_external_narinfo_for_transfer(store, bytes)
+            {
+                Ok(verified) => verified,
+                Err(_) => {
+                    last_failure = EdgeFailure::Invalid;
+                    continue;
+                }
+            };
+            let download_url = match upstream
+                .url
+                .resolve_trusted_cache_resource(verified.download_url())
+            {
+                Ok(url) => url,
+                Err(_) => {
+                    last_failure = EdgeFailure::Invalid;
+                    continue;
+                }
+            };
+            return Ok(ResolvedUpstreamNarInfo::new(verified, download_url));
         }
-        let reader = UpstreamBodyReader::new(
-            response.into_body().into_reader(),
-            &self.counters.upstream_metadata_bytes,
-        );
-        let mut reader = DeadlineReader::new(reader, deadline);
-        let mut bytes = Vec::new();
-        (&mut reader)
-            .take(MAX_NARINFO_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| EdgeFailure::Transient)?;
-        if bytes.len() as u64 > MAX_NARINFO_BYTES {
-            return Err(EdgeFailure::Invalid);
-        }
-        let verified = self
-            .keys
-            .verify_external_narinfo_for_transfer(store, bytes)
-            .map_err(|_| EdgeFailure::Invalid)?;
-        let download_url = self
-            .upstream
-            .resolve_trusted_cache_resource(verified.download_url())
-            .map_err(|_| EdgeFailure::Invalid)?;
-        Ok(ResolvedUpstreamNarInfo::new(verified, download_url))
+        Err(last_failure)
     }
 
     fn receive_encoded_representation(
@@ -952,8 +1035,18 @@ impl ReadThroughSource {
         url: &HttpUrl,
         deadline: Deadline,
     ) -> Result<ureq::http::Response<ureq::Body>, EdgeFailure> {
-        let mut current_url = self
-            .upstream
+        let upstream = self
+            .upstreams
+            .iter()
+            .find(|upstream| {
+                upstream
+                    .url
+                    .resolve_trusted_cache_resource(url.as_str())
+                    .is_ok()
+            })
+            .ok_or(EdgeFailure::Invalid)?;
+        let mut current_url = upstream
+            .url
             .resolve_trusted_cache_resource(url.as_str())
             .map_err(|_| EdgeFailure::Invalid)?;
         for redirect_count in 0..=MAX_UPSTREAM_REDIRECTS {
@@ -985,8 +1078,11 @@ impl ReadThroughSource {
                         .get("Location")
                         .and_then(|value| value.to_str().ok())
                         .ok_or(EdgeFailure::Invalid)?;
-                    current_url = self
-                        .upstream
+                    if !self.allow_scoped_redirects {
+                        return Err(EdgeFailure::Invalid);
+                    }
+                    current_url = upstream
+                        .url
                         .resolve_trusted_cache_redirect(&current_url, location)
                         .map_err(|_| EdgeFailure::Invalid)?;
                 }
@@ -1046,6 +1142,10 @@ impl ReadThroughSource {
         }
     }
 
+    pub(crate) const fn writable_push(&self) -> bool {
+        self.writable_push
+    }
+
     pub(crate) fn append_metrics(&self, output: &mut String) {
         for (name, counter) in [
             ("local_hits", &self.counters.local_hits),
@@ -1060,6 +1160,11 @@ impl ReadThroughSource {
                 counter.load(Ordering::Relaxed)
             );
         }
+        let _ = writeln!(
+            output,
+            "# HELP narjar_cache_populations_total Successfully committed cache population by source.\n# TYPE narjar_cache_populations_total counter\nnarjar_cache_populations_total{{source=\"upstream-fill\"}} {}",
+            self.counters.completed.load(Ordering::Relaxed)
+        );
         let _ = writeln!(
             output,
             "# HELP narjar_edge_upstream_metadata_bytes_total Upstream narinfo response-body bytes read, including failed and retried transfers. Resets when the process restarts.\n# TYPE narjar_edge_upstream_metadata_bytes_total counter\nnarjar_edge_upstream_metadata_bytes_total {}",

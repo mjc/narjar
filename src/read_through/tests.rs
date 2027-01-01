@@ -144,6 +144,10 @@ fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[3; 32])
 }
 
+fn other_signing_key() -> SigningKey {
+    SigningKey::from_bytes(&[4; 32])
+}
+
 fn trusted_keys() -> Arc<TrustedPublicKeys> {
     Arc::new(
         TrustedPublicKeys::parse(&format!(
@@ -160,7 +164,12 @@ fn settings(upstream: HttpUrl) -> EdgeSettings {
 
 fn settings_with_egress(upstream: HttpUrl, egress_compression: WireEncoding) -> EdgeSettings {
     EdgeSettings {
-        upstream,
+        upstreams: vec![crate::read_through::EdgeUpstream {
+            url: upstream,
+            keys: trusted_keys(),
+        }],
+        allow_scoped_redirects: true,
+        writable_push: false,
         egress_compression,
         lease_seconds: NonZeroU64::new(60).unwrap(),
         max_fills: NonZeroUsize::new(8).unwrap(),
@@ -474,7 +483,12 @@ fn wait_for_within(timeout: Duration, condition: impl Fn() -> bool) {
 fn empty_trust_is_rejected_before_any_fill() {
     let result = ReadThroughSource::new(
         EdgeSettings {
-            upstream: "http://127.0.0.1:1".parse().unwrap(),
+            upstreams: vec![crate::read_through::EdgeUpstream {
+                url: "http://127.0.0.1:1".parse().unwrap(),
+                keys: Arc::new(TrustedPublicKeys::default()),
+            }],
+            allow_scoped_redirects: true,
+            writable_push: false,
             egress_compression: WireEncoding::Raw,
             lease_seconds: NonZeroU64::new(60).unwrap(),
             max_fills: NonZeroUsize::new(1).unwrap(),
@@ -488,6 +502,161 @@ fn empty_trust_is_rejected_before_any_fill() {
         NarUploadPolicy::new(1024, 0),
     );
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn each_upstream_uses_only_its_own_signature_keys_and_falls_through_in_order() {
+    let fixture = Fixture::new();
+    let wrong_metadata = String::from_utf8(fixture.metadata(
+        STORE,
+        NarRepresentation::Raw(fixture.identity),
+        &other_signing_key(),
+    ))
+    .unwrap()
+    .replace("Sig: fixture:", "Sig: second:")
+    .into_bytes();
+    let valid_metadata = String::from_utf8(fixture.metadata(
+        STORE,
+        NarRepresentation::Raw(fixture.identity),
+        &signing_key(),
+    ))
+    .unwrap()
+    .replace("Sig: fixture:", "Sig: first:")
+    .into_bytes();
+    let valid_metadata_for_test = valid_metadata.clone();
+    let first = Upstream::new(move |_, stream| reply(stream, 200, &wrong_metadata));
+    let second = Upstream::new({
+        let payload = fixture.raw.clone();
+        move |route, stream| {
+            if route.ends_with(".narinfo") {
+                reply(stream, 200, &valid_metadata);
+            } else {
+                reply(stream, 200, &payload);
+            }
+        }
+    });
+    let keys_for = |name: &str, key: &SigningKey| {
+        Arc::new(
+            TrustedPublicKeys::parse(&format!(
+                "{name}:{}",
+                BASE64.encode(key.verifying_key().as_bytes())
+            ))
+            .unwrap(),
+        )
+    };
+    let mut edge_settings = settings(first.url());
+    edge_settings.upstreams = vec![
+        crate::read_through::EdgeUpstream {
+            url: first.url(),
+            keys: keys_for("first", &signing_key()),
+        },
+        crate::read_through::EdgeUpstream {
+            url: second.url(),
+            keys: keys_for("first", &signing_key()),
+        },
+    ];
+    assert!(
+        edge_settings.upstreams[1]
+            .keys
+            .verify_external_narinfo_for_transfer(
+                &StoreHash::parse(STORE).unwrap(),
+                valid_metadata_for_test
+            )
+            .is_ok()
+    );
+    edge_settings.allow_scoped_redirects = false;
+    let global_keys = Arc::new(
+        TrustedPublicKeys::parse(&format!(
+            "first:{} second:{}",
+            BASE64.encode(signing_key().verifying_key().as_bytes()),
+            BASE64.encode(other_signing_key().verifying_key().as_bytes())
+        ))
+        .unwrap(),
+    );
+    let source =
+        ReadThroughSource::new(edge_settings, global_keys, NarUploadPolicy::new(4096, 0)).unwrap();
+    let (_directory, storage) = storage();
+    let result = source.ensure_local(&storage, &StoreHash::parse(STORE).unwrap());
+    assert_eq!(
+        result,
+        Ok(EdgeHit::Filled),
+        "first={:?}, second={:?}",
+        first.requests.lock().unwrap(),
+        second.requests.lock().unwrap()
+    );
+    assert_eq!(first.count(".narinfo"), 1);
+    assert_eq!(second.count(".narinfo"), 1);
+    assert_eq!(first.count(".nar"), 0);
+    assert_eq!(second.count(".nar"), 1);
+}
+
+#[test]
+fn simultaneous_push_publication_wins_over_a_read_through_fill() {
+    let upstream_fixture = Fixture::with_file_data(b"upstream object");
+    let pushed_fixture = Fixture::with_file_data(b"local push object");
+    let metadata = upstream_fixture.metadata(
+        STORE,
+        NarRepresentation::Raw(upstream_fixture.identity),
+        &signing_key(),
+    );
+    let gate = Arc::new(Gate::default());
+    let upstream = {
+        let (gate, payload) = (Arc::clone(&gate), upstream_fixture.raw.clone());
+        Upstream::new(move |route, stream| {
+            if route.ends_with(".narinfo") {
+                reply(stream, 200, &metadata);
+            } else {
+                gate.wait();
+                reply(stream, 200, &payload);
+            }
+        })
+    };
+    let mut edge_settings = settings(upstream.url());
+    edge_settings.writable_push = true;
+    let source =
+        ReadThroughSource::new(edge_settings, trusted_keys(), NarUploadPolicy::new(4096, 0))
+            .unwrap();
+    let (_directory, storage) = storage();
+    let store = StoreHash::parse(STORE).unwrap();
+    thread::scope(|scope| {
+        let fill = scope.spawn(|| source.ensure_local(&storage, &store));
+        wait_for(|| upstream.count(".nar") == 1);
+
+        let policy = NarUploadPolicy::new(4096, 0);
+        storage
+            .publish_nar(
+                NarFileName::raw(pushed_fixture.identity.hash()),
+                pushed_fixture.raw.as_slice(),
+                pushed_fixture.raw.len() as u64,
+                policy,
+            )
+            .unwrap();
+        let pushed = trusted_keys()
+            .validate(
+                &store,
+                pushed_fixture.metadata(
+                    STORE,
+                    NarRepresentation::Raw(pushed_fixture.identity),
+                    &signing_key(),
+                ),
+            )
+            .unwrap();
+        storage
+            .bind_narinfo(pushed, WireEncoding::Raw, policy)
+            .unwrap()
+            .publish()
+            .unwrap();
+        gate.release();
+        assert!(fill.join().unwrap().is_err());
+    });
+
+    let info = storage.open_narinfo(&store).unwrap().unwrap();
+    let stored = trusted_keys()
+        .validate(&store, read_narinfo_file(info).unwrap())
+        .unwrap();
+    assert_eq!(stored.payload().identity(), pushed_fixture.identity);
+    assert_eq!(source.ensure_local(&storage, &store), Ok(EdgeHit::Local));
+    assert_eq!(upstream.count(".narinfo"), 1);
 }
 
 #[test]
@@ -1369,6 +1538,34 @@ fn a_redirect_outside_the_configured_path_is_not_requested() {
     );
     assert_eq!(upstream.count(".narinfo"), 1);
     assert_eq!(upstream.count(".nar"), 1);
+}
+
+#[test]
+fn multi_upstream_mode_rejects_even_a_same_scope_redirect() {
+    let redirected = Arc::new(AtomicUsize::new(0));
+    let upstream = {
+        let redirected = Arc::clone(&redirected);
+        Upstream::new(move |route, stream| {
+            if route.ends_with(".narinfo") {
+                write!(stream, "HTTP/1.1 307 Redirect\r\nLocation: redirected.narinfo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            } else {
+                redirected.fetch_add(1, Ordering::Relaxed);
+                reply(stream, 404, b"");
+            }
+        })
+    };
+    let mut edge_settings = settings(upstream.url());
+    edge_settings.allow_scoped_redirects = false;
+    edge_settings.upstreams[0].keys = trusted_keys();
+    let source =
+        ReadThroughSource::new(edge_settings, trusted_keys(), NarUploadPolicy::new(1024, 0))
+            .unwrap();
+    let (_directory, storage) = storage();
+    assert_eq!(
+        source.ensure_local(&storage, &StoreHash::parse(STORE).unwrap()),
+        Err(EdgeMiss::Failed(EdgeFailure::Invalid))
+    );
+    assert_eq!(redirected.load(Ordering::Relaxed), 0);
 }
 
 #[test]
