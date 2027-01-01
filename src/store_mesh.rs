@@ -75,6 +75,8 @@ const MAX_PEER_FILLS: usize = 16;
 pub(crate) const MAX_PEER_PROVIDER_CANDIDATES: usize = 64;
 const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
+// Let discoveries already completing at the request boundary flush their final candidates.
+const PEER_DISCOVERY_DRAIN_GRACE: Duration = Duration::from_millis(50);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_NAR_ROUTES: usize = 4096;
@@ -3020,16 +3022,19 @@ async fn lookup_external_provider(
     let mut candidate_budget = PeerCandidateBudget::default();
     loop {
         let candidate = tokio::select! {
+            biased;
+            // A provider can enqueue its final hit and finish at the same
+            // instant as the deadline. Drain that ready hit before timeout.
+            candidate = receiver.recv() => candidate,
+            result = &mut discovery, if !discovery_finished => {
+                discovery_finished = true;
+                if result.is_err() { failed |= !attempt_is_share; }
+                continue;
+            }
             _ = tokio::time::sleep_until(attempt_deadline) => {
                 failed |= !attempt_is_share;
                 break;
             }
-            result = &mut discovery, if !discovery_finished => {
-                discovery_finished = true;
-                    if result.is_err() { failed |= !attempt_is_share; }
-                continue;
-            }
-            candidate = receiver.recv() => candidate,
         };
         let Some(candidate) = candidate else {
             break;
@@ -3120,7 +3125,7 @@ async fn lookup_external_provider(
                             Arc::clone(&state.routes),
                             route_path,
                             identity,
-                            attempt_deadline,
+                            attempt_deadline + PEER_DISCOVERY_DRAIN_GRACE,
                             tracker,
                             Arc::clone(&state.external_discoveries),
                         ));
@@ -3165,15 +3170,16 @@ async fn retain_external_alternates(
     let mut budget = PeerCandidateBudget::default();
     loop {
         let candidate = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break,
+            biased;
+            // Discovery completion may enqueue its final hit on the deadline.
+            // Prefer draining the channel before the timeout branch.
+            candidate = receiver.recv() => candidate,
             result = &mut discovery, if !discovery_finished => {
                 discovery_finished = true;
-                if result.is_err() {
-                    break;
-                }
+                let _discovery_result = result;
                 continue;
             }
-            candidate = receiver.recv() => candidate,
+            _ = tokio::time::sleep_until(deadline) => break,
         };
         let Some(candidate) = candidate else {
             break;
@@ -5147,6 +5153,7 @@ mod tests {
 
     struct MultiCandidateProvider {
         hits: Vec<PeerProviderHit>,
+        last_hit_at: Option<tokio::time::Instant>,
         finish_delay: Duration,
     }
 
@@ -5227,7 +5234,11 @@ mod tests {
             sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
         ) -> PeerProviderFuture<'a, ()> {
             Box::pin(async move {
-                for hit in self.lookup_candidates(hash).await? {
+                let mut hits = self.lookup_candidates(hash).await?.into_iter().peekable();
+                while let Some(hit) = hits.next() {
+                    if let (true, Some(last_hit_at)) = (hits.peek().is_none(), self.last_hit_at) {
+                        tokio::time::sleep_until(last_hit_at).await;
+                    }
                     if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
                         return Ok(());
                     }
@@ -5786,6 +5797,7 @@ mod tests {
         };
         let provider: Arc<dyn PeerProvider> = Arc::new(MultiCandidateProvider {
             hits: vec![hit(), hit()],
+            last_hit_at: None,
             finish_delay: Duration::from_secs(5),
         });
         let root = tempfile::tempdir().unwrap();
@@ -5826,6 +5838,64 @@ mod tests {
         })
         .await
         .expect("alternate provider should be retained while discovery drains");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_alternate_is_retained_when_discovery_finishes_at_deadline() {
+        use crate::cache::narinfo::NarInfoMetadata;
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let body = b"deadline alternate NAR";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            (body.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-deadline", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let hit = || PeerProviderHit {
+            narinfo: narinfo.clone(),
+            fetcher: Arc::new(TestPeerFetcher(body.to_vec())),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let provider: Arc<dyn PeerProvider> = Arc::new(MultiCandidateProvider {
+            hits: vec![hit(), hit()],
+            last_hit_at: Some(deadline),
+            finish_delay: Duration::ZERO,
+        });
+        let state = scripted_state(
+            Vec::new(),
+            FetchMode::Http,
+            Arc::new(Semaphore::new(1)),
+            DEFAULT_MAX_NAR_BYTES,
+        );
+        let result =
+            lookup_external_provider(&state, &provider, &store, Some(identity), deadline, false)
+                .await;
+        assert!(matches!(result, PeerLookupResult::Hit { .. }));
+
+        let route_path = format!("/nar/{}", nar_route_id(&store, identity));
+        tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                if locked(&state.routes)
+                    .get(&route_path, Instant::now())
+                    .is_some_and(|route| route.external_fallbacks.len() == 1)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("final candidate queued at discovery completion must be retained");
     }
 
     #[test]
@@ -5918,6 +5988,7 @@ mod tests {
                     fetcher: Arc::clone(&provider.fetcher),
                 },
             ],
+            last_hit_at: None,
             finish_delay: Duration::from_millis(750),
         });
         let mut state = MeshState {
