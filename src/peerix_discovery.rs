@@ -412,16 +412,18 @@ impl PeerProvider for Provider {
                 let test_hooks = self.discovery_test_hooks.clone();
                 sources.spawn(async move {
                     #[cfg(test)]
-                    let permit_future = {
+                    let permit_future = async {
                         let semaphore =
                             test_hooks.as_ref().map(|hooks| Arc::clone(&hooks.lan_pool));
                         match semaphore {
-                            Some(semaphore) => blocking_discovery_permit_from(semaphore, deadline),
-                            None => blocking_discovery_permit(true, deadline),
+                            Some(semaphore) => {
+                                blocking_discovery_permit_from(semaphore, deadline).await
+                            }
+                            None => blocking_discovery_permit(true, deadline).await,
                         }
                     };
                     #[cfg(not(test))]
-                    let permit_future = blocking_discovery_permit(true, deadline);
+                    let permit_future = async { blocking_discovery_permit(true, deadline).await };
                     let permit = tokio::select! {
                         permit = permit_future => permit,
                         _ = sender.closed() => {
@@ -1093,6 +1095,7 @@ fn tracker_peers(
     Ok(by_id.into_values().collect())
 }
 
+#[cfg(test)]
 fn tracker_peers_stream(
     trackers: &[HttpUrl],
     hash: &str,
