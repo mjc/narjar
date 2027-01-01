@@ -395,7 +395,11 @@ impl QueueLayout {
         }
 
         let mut item = self.load_item(name, Some(store_path));
-        let now = unix_now();
+        let wall_now = SystemTime::now();
+        let now = wall_now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         item.updated_at = now;
         item.last_status = status.to_owned();
         item.last_reason = reason.to_owned();
@@ -407,8 +411,8 @@ impl QueueLayout {
             let delay = base_backoff_secs
                 .saturating_mul(1u64 << exp)
                 .min(max_backoff_secs);
-            let jittered = ceil_seconds(crate::retry::randomized_delay(Duration::from_secs(delay)));
-            item.next_retry_at = now.saturating_add(jittered);
+            let jittered = crate::retry::randomized_delay(Duration::from_secs(delay));
+            item.next_retry_at = retry_deadline_at(wall_now, jittered);
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
@@ -680,6 +684,11 @@ fn ceil_seconds(duration: Duration) -> u64 {
     duration
         .as_secs()
         .saturating_add(u64::from(duration.subsec_nanos() != 0))
+}
+
+fn retry_deadline_at(now: SystemTime, delay: Duration) -> u64 {
+    let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    ceil_seconds(since_epoch.saturating_add(delay))
 }
 
 fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
@@ -1376,6 +1385,13 @@ mod tests {
         assert_eq!(ceil_seconds(Duration::from_millis(501)), 1);
         assert_eq!(ceil_seconds(Duration::from_secs(1)), 1);
         assert_eq!(ceil_seconds(Duration::from_millis(1501)), 2);
+    }
+
+    #[test]
+    fn retry_deadline_ceil_uses_subsecond_current_time() {
+        let now = UNIX_EPOCH + Duration::from_millis(999);
+        assert_eq!(retry_deadline_at(now, Duration::from_millis(501)), 2);
+        assert_eq!(retry_deadline_at(now, Duration::from_millis(1)), 1);
     }
     use tempfile::tempdir;
 

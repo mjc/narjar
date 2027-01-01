@@ -19,9 +19,12 @@ struct Entry {
 }
 
 /// Tracks transient failures without allowing discovered peers to grow memory
-/// use without bound. At capacity the least recently failed peer is evicted,
-/// allowing new peers to be tried. Admission is best-effort: checking does not
-/// reserve a slot, so concurrent attempts can pass before failures are recorded.
+/// use without bound. At capacity, the earliest expired history is evicted;
+/// when all entries are active, the least recently failed entry is evicted to
+/// admit a new peer. This guarantees progress for newly discovered peers, but
+/// active retry protection is necessarily finite: sustained churn beyond the
+/// configured capacity can evict a still-backed-off peer and let it be tried
+/// again. Admission is best-effort because checking does not reserve a slot.
 #[derive(Debug)]
 pub(crate) struct PeerBackoff<K> {
     entries: Mutex<BTreeMap<K, Entry>>,
@@ -191,11 +194,11 @@ mod tests {
         let now = Instant::now();
         backoff.record_failure_at_with_delay("peer-a", now, INITIAL_DELAY);
         backoff.record_failure_at_with_delay("peer-b", now, INITIAL_DELAY);
-        assert!(backoff.is_backed_off(&"peer-b"));
+        assert!(backoff.is_backed_off_at(&"peer-b", now));
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
 
         backoff.clear(&"peer-b");
-        assert!(!backoff.is_backed_off(&"peer-b"));
+        assert!(!backoff.is_backed_off_at(&"peer-b", now));
     }
 
     #[test]
@@ -229,9 +232,9 @@ mod tests {
     fn full_active_capacity_evicts_history_to_admit_unknown_peer() {
         let backoff = PeerBackoff::with_capacity(1);
         let now = Instant::now();
-        backoff.record_failure_at("a", now);
+        backoff.record_failure_at_with_delay("a", now, INITIAL_DELAY);
         assert!(!backoff.is_backed_off_at(&"b", now));
-        backoff.record_failure_at("b", now);
+        backoff.record_failure_at_with_delay("b", now, INITIAL_DELAY);
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
         assert!(!backoff.entries.lock().unwrap().contains_key("a"));
         assert!(backoff.entries.lock().unwrap().contains_key("b"));
