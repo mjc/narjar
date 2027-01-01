@@ -2793,6 +2793,45 @@ enum PeerLookupResult {
     },
 }
 
+enum PeerNarinfoCheck {
+    Candidate {
+        identity: NarIdentity,
+        normalized: Vec<u8>,
+    },
+    Ineligible,
+    Invalid,
+}
+
+/// Apply the identity and resource policy shared by mesh, mDNS, and Peerix
+/// after each transport has parsed its own narinfo format.
+fn prepare_peer_narinfo(
+    hash: &StoreHash,
+    body: &[u8],
+    claims: &NarInfoClaims,
+    expected_identity: Option<NarIdentity>,
+    max_nar_bytes: u64,
+    encoded_size: Option<(u64, u64)>,
+) -> PeerNarinfoCheck {
+    let identity = claims.identity();
+    if identity.size().get() == 0 {
+        return PeerNarinfoCheck::Invalid;
+    }
+    if expected_identity.is_some_and(|expected| expected != identity)
+        || identity.size().get() > max_nar_bytes
+        || encoded_size.is_some_and(|(size, limit)| size > limit)
+    {
+        return PeerNarinfoCheck::Ineligible;
+    }
+    let route_id = nar_route_id(hash, identity);
+    match normalize_mesh_narinfo(body, claims, &route_id) {
+        Ok(normalized) => PeerNarinfoCheck::Candidate {
+            identity,
+            normalized,
+        },
+        Err(_) => PeerNarinfoCheck::Invalid,
+    }
+}
+
 async fn lookup_mesh_host(
     state: &MeshState,
     host: &MeshHost,
@@ -2813,23 +2852,27 @@ async fn lookup_mesh_host(
                 back_off_mesh_peer(state, host, Instant::now());
                 return PeerLookupResult::MeshMiss { failed: true };
             };
-            let identity = claims.identity();
-            if expected_identity.is_some_and(|expected| expected != identity) {
-                return PeerLookupResult::MeshMiss { failed: false };
-            }
-            let Some(upstream_path) = nar_request_path(&body) else {
-                back_off_mesh_peer(state, host, Instant::now());
-                return PeerLookupResult::MeshMiss { failed: true };
+            let (identity, normalized) = match prepare_peer_narinfo(
+                hash,
+                &body,
+                &claims,
+                expected_identity,
+                state.max_nar_bytes,
+                None,
+            ) {
+                PeerNarinfoCheck::Candidate {
+                    identity,
+                    normalized,
+                } => (identity, normalized),
+                PeerNarinfoCheck::Ineligible => {
+                    return PeerLookupResult::MeshMiss { failed: false };
+                }
+                PeerNarinfoCheck::Invalid => {
+                    back_off_mesh_peer(state, host, Instant::now());
+                    return PeerLookupResult::MeshMiss { failed: true };
+                }
             };
-            if identity.size().get() == 0 {
-                back_off_mesh_peer(state, host, Instant::now());
-                return PeerLookupResult::MeshMiss { failed: true };
-            }
-            if identity.size().get() > state.max_nar_bytes {
-                return PeerLookupResult::MeshMiss { failed: false };
-            }
-            let route_id = nar_route_id(hash, identity);
-            let Ok(normalized) = normalize_mesh_narinfo(&body, &claims, &route_id) else {
+            let Some(upstream_path) = nar_request_path(&body) else {
                 back_off_mesh_peer(state, host, Instant::now());
                 return PeerLookupResult::MeshMiss { failed: true };
             };
@@ -2926,30 +2969,33 @@ async fn lookup_mdns_cache(
         state.mdns_catalog.back_off(&cache.fullname, Instant::now());
         return PeerLookupResult::MdnsMiss { failed: true };
     };
-    let identity = claims.identity();
-    if expected_identity.is_some_and(|expected| expected != identity) {
-        return PeerLookupResult::MdnsMiss { failed: false };
-    }
-    if identity.size().get() == 0 {
-        state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-        return PeerLookupResult::MdnsMiss { failed: true };
-    }
-    if identity.size().get() > state.max_nar_bytes
-        || representation.encoded_size().get() > state.max_encoded_nar_bytes
-    {
-        return PeerLookupResult::MdnsMiss { failed: false };
-    }
+    let (identity, normalized) = match prepare_peer_narinfo(
+        hash,
+        &response.body,
+        &claims,
+        expected_identity,
+        state.max_nar_bytes,
+        Some((
+            representation.encoded_size().get(),
+            state.max_encoded_nar_bytes,
+        )),
+    ) {
+        PeerNarinfoCheck::Candidate {
+            identity,
+            normalized,
+        } => (identity, normalized),
+        PeerNarinfoCheck::Ineligible => return PeerLookupResult::MdnsMiss { failed: false },
+        PeerNarinfoCheck::Invalid => {
+            state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            return PeerLookupResult::MdnsMiss { failed: true };
+        }
+    };
     let Ok(upstream_url) = cache
         .cache
         .origin
         .url()
         .resolve_trusted_cache_resource(&download_url)
     else {
-        state.mdns_catalog.back_off(&cache.fullname, Instant::now());
-        return PeerLookupResult::MdnsMiss { failed: true };
-    };
-    let route_id = nar_route_id(hash, identity);
-    let Ok(normalized) = normalize_mesh_narinfo(&response.body, &claims, &route_id) else {
         state.mdns_catalog.back_off(&cache.fullname, Instant::now());
         return PeerLookupResult::MdnsMiss { failed: true };
     };
@@ -3053,21 +3099,25 @@ async fn lookup_external_provider(
             failed = true;
             continue;
         };
-        let identity = claims.identity();
-        if expected_identity.is_some_and(|expected| expected != identity)
-            || identity.size().get() > state.max_nar_bytes
-        {
-            continue;
-        }
-        if identity.size().get() == 0 {
-            failed = true;
-            continue;
-        }
-        let route_id = nar_route_id(hash, identity);
-        let Ok(normalized) = normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id) else {
-            failed = true;
-            continue;
+        let (identity, normalized) = match prepare_peer_narinfo(
+            hash,
+            &hit.narinfo,
+            &claims,
+            expected_identity,
+            state.max_nar_bytes,
+            None,
+        ) {
+            PeerNarinfoCheck::Candidate {
+                identity,
+                normalized,
+            } => (identity, normalized),
+            PeerNarinfoCheck::Ineligible => continue,
+            PeerNarinfoCheck::Invalid => {
+                failed = true;
+                continue;
+            }
         };
+        let route_id = nar_route_id(hash, identity);
         let fill_enabled = state
             .local_storage
             .as_ref()
@@ -5342,6 +5392,57 @@ mod tests {
         parse_host(spec).expect("host")
     }
 
+    #[test]
+    fn shared_peer_narinfo_policy_preserves_identity_and_encoded_size_bounds() {
+        use crate::cache::narinfo::NarInfoMetadata;
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let body = b"bounded peer NAR";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            (body.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-bounded", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let claims = NarInfoClaims::parse_external_logical_claims(&store, &narinfo).unwrap();
+
+        assert!(matches!(
+            prepare_peer_narinfo(&store, &narinfo, &claims, Some(identity), 1024, Some((16, 16))),
+            PeerNarinfoCheck::Candidate { identity: found, .. } if found == identity
+        ));
+        assert!(matches!(
+            prepare_peer_narinfo(
+                &store,
+                &narinfo,
+                &claims,
+                Some(identity),
+                1024,
+                Some((17, 16))
+            ),
+            PeerNarinfoCheck::Ineligible
+        ));
+        assert!(matches!(
+            prepare_peer_narinfo(
+                &store,
+                &narinfo,
+                &claims,
+                None,
+                identity.size().get() - 1,
+                None
+            ),
+            PeerNarinfoCheck::Ineligible
+        ));
+    }
+
     fn scripted_state(
         hosts: Vec<MeshHost>,
         fetch: FetchMode,
@@ -6190,6 +6291,54 @@ mod tests {
         let (headers, served) = split_http_response(&response);
         assert!(headers.starts_with(b"HTTP/1.1 200"));
         assert_eq!(served, body);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mixed_mesh_and_peerix_lookup_uses_shared_candidate_coordinator() {
+        use crate::cache::narinfo::NarInfoMetadata;
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let body = b"peerix wins after mesh miss";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            (body.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-mixed", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let mut state = scripted_state(
+            vec![host("mesh=192.168.1.23")],
+            FetchMode::Script(Arc::new(|_, _| Ok(ScriptReply::Miss))),
+            Arc::new(Semaphore::new(1)),
+            1024 * 1024,
+        );
+        state.peer_providers.push(Arc::new(TestPeerProvider {
+            narinfo,
+            fetcher: Arc::new(TestPeerFetcher(body.to_vec())),
+        }));
+
+        let found = lookup_peer_narinfo(
+            &state,
+            &store,
+            &format!("/{}.narinfo", store.as_str()),
+            Some(identity),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .expect("a peerix candidate should satisfy a lookup with a mesh peer configured");
+        assert!(
+            String::from_utf8(found)
+                .unwrap()
+                .contains(&format!("URL: nar/{}", nar_route_id(&store, identity)))
+        );
     }
 
     #[test]
