@@ -541,7 +541,7 @@ impl PeerProvider for Provider {
                         output.mark_timed_out();
                         return;
                     }
-                    let (hit_sender, mut hit_receiver) =
+                    let (hit_sender, hit_receiver) =
                         tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
                     let discovery_cancelled = Arc::clone(&output.cancelled);
                     #[cfg(test)]
