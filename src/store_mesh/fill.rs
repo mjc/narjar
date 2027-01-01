@@ -1,7 +1,7 @@
 //! Peer fills use Narjar's publication API. No Nix store handle is available here.
 use super::{
     Bytes, H2Response, MeshNarRoute, MeshState, NarProvider, NarRepresentation, Storage, StoreHash,
-    WireEncoding, http2_open, listener_addresses, locked, mdns_agent, parse_content_length,
+    WireEncoding, listener_addresses, locked, mdns_agent, parse_content_length,
 };
 use crate::cache::{
     narinfo::TrustedPublicKeys,
@@ -10,7 +10,10 @@ use crate::cache::{
 use std::{
     collections::HashMap,
     io::{self, Read},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -141,7 +144,7 @@ impl PeerFill {
     pub(super) async fn publish(
         &self,
         state: &MeshState,
-        storage: &Storage,
+        storage: &Arc<Storage>,
         hash: &StoreHash,
         normalized: &[u8],
         route: &MeshNarRoute,
@@ -173,42 +176,153 @@ impl PeerFill {
                     .map_err(|_| "decoder busy")?,
             ),
         };
-        tokio::task::block_in_place(|| {
-            match storage.verify_read_through_payloads(NarRepresentation::Raw(identity)) {
-                Ok(()) => {}
-                Err(StorageError::MissingNar) => {
-                    let staging = storage
-                        .reserve_read_through_staging(
-                            identity,
-                            size,
-                            self.policy.min_free_bytes(),
-                            None,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    let reader = open_peer(state, route, attempt_deadline)?;
-                    storage
-                        .publish_read_through_nar(
-                            route.representation.file_name(),
-                            reader,
-                            size,
-                            self.policy.bounded_by_nar_size(identity),
-                            staging,
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                Err(e) => return Err(FillError::Failed(e.to_string())),
+        let context = FillContext::from_state(state);
+        let storage = Arc::clone(storage);
+        let policy = self.policy;
+        let encoding = self.encoding;
+        let route = route.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+        let work = tokio::task::spawn_blocking(move || {
+            publish_blocking(
+                &context,
+                &storage,
+                metadata,
+                &route,
+                size,
+                policy,
+                encoding,
+                attempt_deadline,
+                cancelled,
+            )
+        });
+        match tokio::time::timeout_at(attempt_deadline, work).await {
+            Ok(Ok(result)) => {
+                drop(cancel_on_drop);
+                result.map_err(FillError::Failed)
             }
+            Ok(Err(error)) => Err(FillError::Failed(format!("peer fill task failed: {error}"))),
+            Err(_) => Err(FillError::Failed("peer fill deadline expired".to_owned())),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct FillContext {
+    http2_pool: Arc<Mutex<super::Http2Pool>>,
+    blocking_peer_io: Arc<tokio::sync::Semaphore>,
+    connect_timeout: Duration,
+    mdns_catalog: Arc<super::MdnsCatalog>,
+    stall: Duration,
+}
+
+impl FillContext {
+    fn from_state(state: &MeshState) -> Self {
+        Self {
+            http2_pool: Arc::clone(&state.http2_pool),
+            blocking_peer_io: Arc::clone(&state.blocking_peer_io),
+            connect_timeout: state.connect_timeout,
+            mdns_catalog: Arc::clone(&state.mdns_catalog),
+            stall: state.stall,
+        }
+    }
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn publish_blocking(
+    context: &FillContext,
+    storage: &Storage,
+    metadata: crate::cache::narinfo::ValidatedNarInfo,
+    route: &MeshNarRoute,
+    size: u64,
+    policy: NarUploadPolicy,
+    encoding: WireEncoding,
+    deadline: tokio::time::Instant,
+    cancelled: Arc<AtomicBool>,
+) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline {
+        return Err("peer fill cancelled or deadline expired".to_owned());
+    }
+    match storage.verify_read_through_payloads(NarRepresentation::Raw(route.identity)) {
+        Ok(()) => {}
+        Err(StorageError::MissingNar) => {
+            let staging = storage
+                .reserve_read_through_staging(route.identity, size, policy.min_free_bytes(), None)
+                .map_err(|error| error.to_string())?;
+            let reader = open_peer(context, route, deadline)?;
+            let reader = CancellableReader {
+                inner: reader,
+                cancelled,
+                deadline,
+            };
             storage
-                .bind_read_through_narinfo(metadata, self.encoding, self.policy)
-                .and_then(|bound| bound.publish_read_through(None))
-                .map(|_| ())
-                .map_err(|e| FillError::Failed(e.to_string()))
-        })
+                .publish_read_through_nar(
+                    route.representation.file_name(),
+                    Box::new(reader),
+                    size,
+                    policy.bounded_by_nar_size(route.identity),
+                    staging,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err("peer fill deadline expired".to_owned());
+    }
+    storage
+        .bind_read_through_narinfo(metadata, encoding, policy)
+        .and_then(|bound| bound.publish_read_through(None))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+struct CancellableReader {
+    inner: Box<dyn Read>,
+    cancelled: Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
+}
+
+impl Read for CancellableReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "peer fill cancelled",
+            ));
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer fill deadline expired",
+            ));
+        }
+        let read = self.inner.read(output)?;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "peer fill cancelled",
+            ));
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "peer fill deadline expired",
+            ));
+        }
+        Ok(read)
     }
 }
 
 fn open_peer(
-    state: &MeshState,
+    state: &FillContext,
     route: &MeshNarRoute,
     deadline: tokio::time::Instant,
 ) -> Result<Box<dyn Read>, String> {
@@ -220,7 +334,20 @@ fn open_peer(
     match &route.provider {
         NarProvider::Mesh(host) => {
             let response = tokio::runtime::Handle::current()
-                .block_on(http2_open(state, host, &route.upstream_url, deadline))
+                .block_on(super::http2_open_with(
+                    &state.http2_pool,
+                    host.name(),
+                    &route.upstream_url,
+                    deadline,
+                    || {
+                        super::connect_host(
+                            host,
+                            deadline,
+                            state.connect_timeout,
+                            &state.blocking_peer_io,
+                        )
+                    },
+                ))
                 .map_err(|e| e.to_string())?;
             if response.status != 200 || response.content_length.is_some_and(|n| n != size) {
                 return Err("invalid mesh NAR response".into());
@@ -315,13 +442,19 @@ impl Read for ExternalReader {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer NAR transfer stalled"))?
         })?;
         if count == 0
-            && let Some(transfer) = self.transfer.take()
+            && let Some(mut transfer) = self.transfer.take()
         {
             tokio::runtime::Handle::current().block_on(async {
-                transfer
-                    .await
-                    .map_err(io::Error::other)?
-                    .map_err(io::Error::other)
+                match tokio::time::timeout_at(self.deadline, &mut transfer).await {
+                    Ok(result) => result.map_err(io::Error::other)?.map_err(io::Error::other),
+                    Err(_) => {
+                        transfer.abort();
+                        Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "peer fill deadline expired while joining fetch",
+                        ))
+                    }
+                }
             })?;
         }
         Ok(count)
@@ -377,11 +510,14 @@ impl Read for MeshReader {
 
 #[cfg(test)]
 mod tests {
+    use super::super::PeerNarFetcher;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
 
     struct StreamingFetcher(Vec<u8>);
+
+    struct CloseThenHangFetcher;
 
     impl super::super::PeerNarFetcher for StreamingFetcher {
         fn fetch<'a>(
@@ -400,6 +536,64 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    impl super::super::PeerNarFetcher for CloseThenHangFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _identity: super::super::NarIdentity,
+            output: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            _timeout: Duration,
+        ) -> super::super::PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                output.shutdown().await.map_err(|error| error.to_string())?;
+                std::future::pending().await
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_reader_bounds_fetch_join_after_writer_closes() {
+        let identity = super::super::NarIdentity::new(
+            crate::cache::object::NarHash::from_digest([7; 32]),
+            1_u64.into(),
+        );
+        let (mut writer, reader) = tokio::io::duplex(32);
+        let fetcher = Arc::new(CloseThenHangFetcher);
+        let transfer = tokio::spawn(async move {
+            fetcher
+                .fetch(identity, &mut writer, Duration::from_secs(1))
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let input = ExternalReader {
+            reader,
+            transfer: Some(transfer),
+            stall: Duration::from_secs(1),
+            deadline,
+        };
+        let error = tokio::task::spawn_blocking(move || {
+            let mut input = input;
+            input.read(&mut [0; 1]).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(tokio::time::Instant::now() < deadline + Duration::from_millis(250));
+    }
+
+    #[test]
+    fn fill_reader_observes_cancellation_after_another_provider_wins() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancellation = CancelOnDrop(Arc::clone(&cancelled));
+        let mut reader = CancellableReader {
+            inner: Box::new(io::Cursor::new(b"must not publish".to_vec())),
+            cancelled: Arc::clone(&cancelled),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+        };
+        drop(cancellation);
+        let error = reader.read(&mut [0; 8]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[tokio::test]
@@ -438,6 +632,27 @@ mod tests {
 
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         assert!(locked(&gate.entries).is_empty());
+    }
+
+    #[tokio::test]
+    async fn healthy_later_fill_can_acquire_after_first_candidate_budget_expires() {
+        let gate = Arc::new(FillGate::default());
+        let hash = StoreHash::parse("00000000000000000000000000000000").unwrap();
+        let overall = tokio::time::Instant::now() + Duration::from_millis(200);
+        let first_deadline = super::super::staggered_candidate_deadline(overall, 0, 2);
+        assert!(first_deadline < overall);
+
+        let first = gate.lock(hash).await;
+        let healthy = tokio::time::timeout_at(overall, gate.lock(hash));
+        tokio::pin!(healthy);
+        tokio::time::sleep_until(first_deadline).await;
+        drop(first);
+
+        let permit = tokio::time::timeout(Duration::from_millis(150), &mut healthy)
+            .await
+            .expect("later candidate retains time after the first budget")
+            .expect("fill gate released before overall deadline");
+        drop(permit);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
