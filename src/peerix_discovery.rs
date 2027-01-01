@@ -360,16 +360,30 @@ impl PeerProvider for Provider {
                     let discovery_cancelled = Arc::clone(&cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        tracker_peers_stream(&trackers, &tracker_query, remaining, |peers| {
-                            let sent = peer_sender.blocking_send(peers).is_ok();
-                            if !sent {
-                                discovery_cancelled.store(true, Ordering::Release);
-                            }
-                            sent
-                        })
+                        tracker_peers_stream(
+                            &trackers,
+                            &tracker_query,
+                            remaining,
+                            Arc::clone(&discovery_cancelled),
+                            |peers| {
+                                let sent = peer_sender.blocking_send(peers).is_ok();
+                                if !sent {
+                                    discovery_cancelled.store(true, Ordering::Release);
+                                }
+                                sent
+                            },
+                        )
                     });
                     let mut probes = tokio::task::JoinSet::new();
-                    while let Some(peers) = peer_receiver.recv().await {
+                    loop {
+                        let peers = tokio::select! {
+                            peers = peer_receiver.recv() => peers,
+                            _ = sender.closed() => {
+                                cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                        };
+                        let Some(peers) = peers else { break };
                         let endpoint = Arc::clone(&endpoint);
                         let query = query.clone();
                         let sender = sender.clone();
@@ -389,6 +403,7 @@ impl PeerProvider for Provider {
                             .await;
                         });
                     }
+                    drop(peer_receiver);
                     while probes.join_next().await.is_some() {}
                     if !matches!(discovery.await, Ok(Ok(()))) {
                         let _ = sender.send(PeerProviderCandidate::Failure).await;
@@ -424,7 +439,7 @@ impl PeerProvider for Provider {
                     let discovery_cancelled = Arc::clone(&cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        lan_hits_stream(&hash, remaining, |hit| {
+                        lan_hits_stream(&hash, remaining, Arc::clone(&discovery_cancelled), |hit| {
                             let sent = hit_sender.blocking_send(hit).is_ok();
                             if !sent {
                                 discovery_cancelled.store(true, Ordering::Release);
@@ -432,7 +447,15 @@ impl PeerProvider for Provider {
                             sent
                         })
                     });
-                    while let Some(hit) = hit_receiver.recv().await {
+                    loop {
+                        let hit = tokio::select! {
+                            hit = hit_receiver.recv() => hit,
+                            _ = sender.closed() => {
+                                cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                        };
+                        let Some(hit) = hit else { break };
                         if emitted.fetch_add(1, Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
                             cancelled.store(true, Ordering::Release);
                             break;
@@ -442,6 +465,7 @@ impl PeerProvider for Provider {
                             break;
                         }
                     }
+                    drop(hit_receiver);
                     if !matches!(discovery.await, Ok(Ok(()))) {
                         let _ = sender.send(PeerProviderCandidate::Failure).await;
                     }
@@ -623,7 +647,7 @@ fn lan_lookup(hash: &StoreHash, timeout: Duration) -> Result<Option<PeerProvider
 
 fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>, String> {
     let mut hits = Vec::new();
-    lan_hits_stream(hash, timeout, |hit| {
+    lan_hits_stream(hash, timeout, Arc::new(AtomicBool::new(false)), |hit| {
         hits.push(hit);
         true
     })?;
@@ -633,6 +657,7 @@ fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>,
 fn lan_hits_stream(
     hash: &StoreHash,
     timeout: Duration,
+    cancelled: Arc<AtomicBool>,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     lan_hits_stream_with(
@@ -642,6 +667,7 @@ fn lan_hits_stream(
             let discovery_timeout = timeout / 2;
             discover_lan_peers(hash, discovery_timeout)
         },
+        cancelled,
         &mut on_hit,
     )
 }
@@ -650,12 +676,12 @@ fn lan_hits_stream_with(
     hash: &StoreHash,
     timeout: Duration,
     discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    cancelled: Arc<AtomicBool>,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_error = None;
     let mut emitted_hit = false;
-    let cancelled = Arc::new(AtomicBool::new(false));
     let mut active = 0;
     let (sender, receiver) = mpsc::channel();
     let peers = discover()?;
@@ -677,6 +703,9 @@ fn lan_hits_stream_with(
                     let _ = sender.send(Err("peerix LAN probe admission deadline expired".into()));
                     return;
                 };
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let result = if remaining.is_zero() {
                     Err("peerix LAN probe deadline expired".into())
@@ -689,11 +718,14 @@ fn lan_hits_stream_with(
         if active == 0 {
             break;
         }
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match receiver.recv_timeout(remaining) {
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(Ok(Some(hit))) => {
                 emitted_hit = true;
                 if !on_hit(hit) {
@@ -703,7 +735,8 @@ fn lan_hits_stream_with(
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => last_error = Some(error),
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         active -= 1;
     }
@@ -904,10 +937,16 @@ fn tracker_peers(
     timeout: Duration,
 ) -> Result<Vec<EndpointAddr>, String> {
     let mut by_id = std::collections::BTreeMap::new();
-    tracker_peers_stream(trackers, hash, timeout, |peers| {
-        by_id.extend(peers.into_iter().map(|addr| (addr.id.to_string(), addr)));
-        true
-    })?;
+    tracker_peers_stream(
+        trackers,
+        hash,
+        timeout,
+        Arc::new(AtomicBool::new(false)),
+        |peers| {
+            by_id.extend(peers.into_iter().map(|addr| (addr.id.to_string(), addr)));
+            true
+        },
+    )?;
     Ok(by_id.into_values().collect())
 }
 
@@ -915,6 +954,7 @@ fn tracker_peers_stream(
     trackers: &[HttpUrl],
     hash: &str,
     timeout: Duration,
+    cancelled: Arc<AtomicBool>,
     mut on_peers: impl FnMut(Vec<EndpointAddr>) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -924,29 +964,46 @@ fn tracker_peers_stream(
     let mut next = 0;
     let mut active = 0;
     while next < trackers.len() && active < MAX_PARALLEL_ENDPOINT_PROBES {
-        if spawn_tracker_probe(&trackers[next], hash, deadline, sender.clone()) {
+        if spawn_tracker_probe(
+            &trackers[next],
+            hash,
+            deadline,
+            sender.clone(),
+            Arc::clone(&cancelled),
+        ) {
             active += 1;
         }
         next += 1;
     }
     while active > 0 {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match receiver.recv_timeout(remaining) {
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(Ok(peers)) => {
                 succeeded = true;
                 if !on_peers(peers) {
+                    cancelled.store(true, Ordering::Release);
                     return Ok(());
                 }
             }
             Ok(Err(error)) => last_error = Some(error),
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         active -= 1;
         if next < trackers.len() {
-            if spawn_tracker_probe(&trackers[next], hash, deadline, sender.clone()) {
+            if spawn_tracker_probe(
+                &trackers[next],
+                hash,
+                deadline,
+                sender.clone(),
+                Arc::clone(&cancelled),
+            ) {
                 active += 1;
             }
             next += 1;
@@ -963,15 +1020,22 @@ fn spawn_tracker_probe(
     hash: &str,
     deadline: Instant,
     sender: mpsc::Sender<Result<Vec<EndpointAddr>, String>>,
+    cancelled: Arc<AtomicBool>,
 ) -> bool {
     let pool = TRACKER_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
     let tracker = tracker.clone();
     let hash = hash.to_owned();
     thread::spawn(move || {
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let Some(_permit) = pool.acquire_until(deadline) else {
             let _ = sender.send(Err("peerix tracker admission deadline expired".to_owned()));
             return;
         };
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let _ = sender.send(Err("peerix tracker deadline expired".to_owned()));
@@ -1237,6 +1301,7 @@ mod tests {
                 &[stale, healthy],
                 "hash",
                 Duration::from_millis(500),
+                Arc::new(AtomicBool::new(false)),
                 |peers| {
                     sender.send(peers).unwrap();
                     true
@@ -1577,6 +1642,7 @@ mod tests {
                 &hash,
                 Duration::from_millis(700),
                 || discover_lan_peers_on(&hash, Duration::from_millis(350), target),
+                Arc::new(AtomicBool::new(false)),
                 |hit| sender.send(hit).is_ok(),
             )
         });
