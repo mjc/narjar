@@ -144,7 +144,7 @@ struct PendingTransition<'a> {
     max_backoff_secs: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct RetryAfterDeferral {
     deadline_at: u64,
     reason: String,
@@ -161,6 +161,15 @@ impl DestinationCooldowns {
         Self {
             schema: SCHEMA_VERSION,
             deadlines: BTreeMap::new(),
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (destination_url, deadline_at) in other.deadlines {
+            self.deadlines
+                .entry(destination_url)
+                .and_modify(|saved| *saved = (*saved).max(deadline_at))
+                .or_insert(deadline_at);
         }
     }
 }
@@ -195,6 +204,21 @@ impl QueueLayout {
 
     fn destination_cooldowns_file(&self) -> PathBuf {
         self.state_dir.join("destination-cooldowns.json")
+    }
+
+    fn destination_cooldowns_backup_file(&self) -> PathBuf {
+        self.roots_dir.join("destination-cooldowns.json")
+    }
+
+    fn destination_cooldowns_paths(&self) -> Vec<PathBuf> {
+        // Persist the roots-side copy first so a failed state-directory write has a mirror.
+        let roots_copy = self.destination_cooldowns_backup_file();
+        let state_copy = self.destination_cooldowns_file();
+        if roots_copy == state_copy {
+            vec![roots_copy]
+        } else {
+            vec![roots_copy, state_copy]
+        }
     }
 
     fn lock_file(&self) -> PathBuf {
@@ -663,7 +687,19 @@ impl QueueLayout {
         if deadline_at <= now {
             return Ok(());
         }
-        let mut cooldowns = self.load_destination_cooldowns()?;
+        let mut cooldowns = DestinationCooldowns::empty();
+        let mut write_paths = Vec::new();
+        let mut errors = Vec::new();
+        for path in self.destination_cooldowns_paths() {
+            match read_destination_cooldowns(&path) {
+                Ok(Some(saved)) => {
+                    cooldowns.merge(saved);
+                    write_paths.push(path);
+                }
+                Ok(None) => write_paths.push(path),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
         cooldowns.deadlines.retain(|_, deadline| *deadline > now);
         cooldowns
             .deadlines
@@ -671,29 +707,37 @@ impl QueueLayout {
             .and_modify(|saved| *saved = (*saved).max(deadline_at))
             .or_insert(deadline_at);
         let bytes = serde_json::to_vec_pretty(&cooldowns).map_err(io::Error::other)?;
-        atomic_write_private(&self.destination_cooldowns_file(), &bytes)
+        let mut persisted = false;
+        for path in write_paths {
+            match atomic_write_private(&path, &bytes) {
+                Ok(()) => persisted = true,
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        if persisted {
+            if !errors.is_empty() {
+                eprintln!(
+                    "narjar push: one destination Retry-After record for {destination_url} could not be saved; another durable copy is available: {}",
+                    errors.join("; ")
+                );
+            }
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "could not persist destination Retry-After for {destination_url}: {}",
+                errors.join("; ")
+            )))
+        }
     }
 
     fn load_destination_cooldowns(&self) -> io::Result<DestinationCooldowns> {
-        let bytes = match fs::read(self.destination_cooldowns_file()) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(DestinationCooldowns::empty());
+        let mut merged = DestinationCooldowns::empty();
+        for path in self.destination_cooldowns_paths() {
+            if let Some(saved) = read_destination_cooldowns(&path)? {
+                merged.merge(saved);
             }
-            Err(error) => return Err(error),
-        };
-        let cooldowns: DestinationCooldowns =
-            serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-        if cooldowns.schema != SCHEMA_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported destination cooldown schema {}",
-                    cooldowns.schema
-                ),
-            ));
         }
-        Ok(cooldowns)
+        Ok(merged)
     }
 
     fn eligible_items(
@@ -804,6 +848,26 @@ impl QueueLayout {
             items,
         }
     }
+}
+
+fn read_destination_cooldowns(path: &Path) -> io::Result<Option<DestinationCooldowns>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let cooldowns: DestinationCooldowns =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if cooldowns.schema != SCHEMA_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported destination cooldown schema {}",
+                cooldowns.schema
+            ),
+        ));
+    }
+    Ok(Some(cooldowns))
 }
 
 fn ceil_seconds(duration: Duration) -> u64 {
@@ -1022,27 +1086,14 @@ fn drain_batch(
                     deadline_at,
                     reason: failure.short_reason.clone(),
                 };
-                if let Err(cooldown_error) = layout
+                layout
                     .save_destination_retry_after_at(copy_options.target.as_str(), deadline_at)
-                {
-                    defer_queue_for_retry_after(
-                        layout,
-                        &deferral.reason,
-                        deferral.deadline_at,
-                    )
-                    .map_err(|fallback_error| {
+                    .map_err(|error| {
                         Error::runtime(format!(
-                            "persisting destination retry deadline for {} failed: {cooldown_error}; \
-                             per-item fallback also failed: {fallback_error}",
+                            "persisting destination retry deadline for {} failed: {error}",
                             copy_options.target
                         ))
                     })?;
-                    return Err(Error::runtime(format!(
-                        "persisting destination retry deadline for {} failed: {cooldown_error}; \
-                         applied per-item retry deadlines instead",
-                        copy_options.target
-                    )));
-                }
                 defer_batch_for_retry_after(
                     layout,
                     batch,
@@ -1176,47 +1227,6 @@ fn defer_batch_for_retry_after(
                     "persisting retry state for queued path {name}: {error}"
                 ))
             })?;
-    }
-    Ok(())
-}
-
-fn defer_queue_for_retry_after(
-    layout: &QueueLayout,
-    reason: &str,
-    deadline_at: u64,
-) -> Result<(), Error> {
-    let now = unix_now();
-    for name in read_dir_names(&layout.pending_dir()).map_err(|error| {
-        Error::runtime(format!("listing pending queue for retry deferral: {error}"))
-    })? {
-        let mut item = layout.load_item(&name, None);
-        item.updated_at = now;
-        item.next_retry_at = item.next_retry_at.max(deadline_at);
-        if !item.conflict && !item.permanent {
-            item.last_status = "retry_wait".to_owned();
-            item.last_reason = reason.to_owned();
-        }
-        layout.save_item(&item).map_err(|error| {
-            Error::runtime(format!(
-                "persisting Retry-After fallback for queued path {name}: {error}"
-            ))
-        })?;
-    }
-
-    for name in read_dir_names(&layout.claimed_dir()).map_err(|error| {
-        Error::runtime(format!("listing claimed queue for retry deferral: {error}"))
-    })? {
-        let mut item = layout.load_item(&name, None);
-        item.updated_at = now;
-        item.retry_count = item.retry_count.saturating_add(1);
-        item.last_status = "retry_wait".to_owned();
-        item.last_reason = reason.to_owned();
-        item.next_retry_at = item.next_retry_at.max(deadline_at);
-        layout.save_item(&item).map_err(|error| {
-            Error::runtime(format!(
-                "persisting Retry-After fallback for claimed path {name}: {error}"
-            ))
-        })?;
     }
     Ok(())
 }
@@ -1852,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_write_failure_persists_fallback_before_a_later_drain() {
+    fn primary_cooldown_failure_uses_mirror_for_unclaimed_and_new_roots() {
         let tmp = tempdir().unwrap();
         let l = layout(tmp.path());
         l.ensure_dirs().unwrap();
@@ -1869,7 +1879,7 @@ mod tests {
         let claimed = l.claim_items(&claimed_names);
         assert_eq!(claimed.len(), 2);
 
-        // Force the global cooldown read/write to fail while leaving per-item metadata writable.
+        // Force the state-directory record to fail; the roots-directory mirror must succeed.
         fs::create_dir(l.destination_cooldowns_file()).unwrap();
         let opts = test_copy_options();
         let client = DestinationClient::new(&opts).unwrap();
@@ -1892,19 +1902,23 @@ mod tests {
             },
             &mut |_| true,
         );
-        assert!(result.is_err(), "the failed cooldown write must propagate");
+        assert_eq!(
+            result.expect("the mirrored cooldown should persist"),
+            Some(RetryAfterDeferral {
+                deadline_at: u64::MAX,
+                reason: "http_503_service_unavailable".to_owned(),
+            })
+        );
+
+        let newly_enqueued = make_output(&l.store_dir, 907, "queued-during-cooldown");
+        let newly_enqueued_name = basename(&newly_enqueued).to_owned();
+        l.enqueue_paths(std::slice::from_ref(&newly_enqueued), "system", None, None)
+            .unwrap();
 
         let next_drain = layout(tmp.path());
         fs::remove_dir(next_drain.destination_cooldowns_file()).unwrap();
         let recovered = next_drain.recover_abandoned_claims().unwrap();
-        assert_eq!(
-            recovered, 2,
-            "recovery exposes roots with the saved deadline"
-        );
-        for path in paths {
-            let name = basename(&path);
-            assert_eq!(next_drain.load_item(name, None).next_retry_at, u64::MAX);
-        }
+        assert_eq!(recovered, 0, "the failed batch was safely returned");
         assert!(
             next_drain
                 .eligible_items(opts.target.as_str(), unix_now(), &BTreeSet::new())
@@ -1912,6 +1926,61 @@ mod tests {
                 .is_empty(),
             "a later drain must not retry any root before the fallback deadline"
         );
+        let other_destination = next_drain
+            .eligible_items("http://another-cache:1", unix_now(), &BTreeSet::new())
+            .unwrap()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            other_destination,
+            BTreeSet::from([unclaimed_name, newly_enqueued_name]),
+            "the mirror blocks roots added after the failed batch for this destination only"
+        );
+    }
+
+    #[test]
+    fn retry_after_persistence_error_propagates_when_both_copies_fail() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let store_path = make_output(&l.store_dir, 908, "unpersistable-retry-after");
+        let name = basename(&store_path).to_owned();
+        l.enqueue_paths(std::slice::from_ref(&store_path), "system", None, None)
+            .unwrap();
+        let claimed = l.claim_items(std::slice::from_ref(&name));
+        assert_eq!(claimed.len(), 1);
+        fs::create_dir(l.destination_cooldowns_file()).unwrap();
+        fs::create_dir(l.destination_cooldowns_backup_file()).unwrap();
+
+        let opts = test_copy_options();
+        let client = DestinationClient::new(&opts).unwrap();
+        let result = drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &client,
+            None,
+            std::num::NonZeroUsize::new(1).unwrap(),
+            1,
+            60,
+            &mut |_| {
+                Err(PushBatchFailure {
+                    kind: PushFailureKind::Transient,
+                    short_reason: "http_503_service_unavailable".to_owned(),
+                    message: "HTTP 503 Service Unavailable".to_owned(),
+                    retry_after_at: Some(u64::MAX),
+                })
+            },
+            &mut |_| true,
+        );
+
+        assert!(
+            result.is_err(),
+            "both failed durable copies must be reported"
+        );
+        assert!(l.claimed_dir().join(&name).exists());
+        assert!(!l.pending_dir().join(&name).exists());
     }
 
     #[test]
