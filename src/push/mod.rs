@@ -74,22 +74,35 @@ use plan::dependency_waves;
 use root::StoreRoots;
 use signing::sign_metadata;
 use store::LocalStore;
+use transfer::{LookupPurpose, get_bounded, put_with_retry_after};
 #[cfg(test)]
-use transfer::request_status;
-use transfer::{LookupPurpose, get_bounded, put};
+use transfer::{put, request_status};
 use upstream::{CacheLookup, PushDisposition, TrustedUpstreams};
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 #[error("{message}")]
 pub(super) struct PushError {
     message: String,
+    retry_after_at: Option<u64>,
 }
 
 impl PushError {
     pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            retry_after_at: None,
         }
+    }
+
+    pub(super) fn with_retry_after_at(message: impl Into<String>, retry_after_at: u64) -> Self {
+        Self {
+            message: message.into(),
+            retry_after_at: Some(retry_after_at),
+        }
+    }
+
+    fn retry_after_at(&self) -> Option<u64> {
+        self.retry_after_at
     }
 
     #[cfg(test)]
@@ -310,6 +323,7 @@ pub(super) struct PushBatchFailure {
     pub(super) kind: PushFailureKind,
     pub(super) short_reason: String,
     pub(super) message: String,
+    pub(super) retry_after_at: Option<u64>,
 }
 
 impl PushBatchFailure {
@@ -320,6 +334,7 @@ impl PushBatchFailure {
             kind,
             short_reason,
             message,
+            retry_after_at: None,
         }
     }
 }
@@ -351,15 +366,15 @@ pub(super) fn classify_push_error(message: &str) -> (PushFailureKind, String) {
 }
 
 fn summarize_worker_failures(
-    transient: (usize, Option<String>),
-    permanent: (usize, Option<String>),
-    conflict: (usize, Option<String>),
+    transient: (usize, Option<String>, Option<u64>),
+    permanent: (usize, Option<String>, Option<u64>),
+    conflict: (usize, Option<String>, Option<u64>),
 ) -> PushBatchFailure {
-    let (transient_count, first_transient) = transient;
-    let (permanent_count, first_permanent) = permanent;
-    let (conflict_count, first_conflict) = conflict;
+    let (transient_count, first_transient, transient_retry_after_at) = transient;
+    let (permanent_count, first_permanent, permanent_retry_after_at) = permanent;
+    let (conflict_count, first_conflict, conflict_retry_after_at) = conflict;
 
-    let (kind, base, extras) = if transient_count > 0 {
+    let (kind, base, extras, retry_after_at) = if transient_count > 0 {
         let mut extras = Vec::new();
         if permanent_count > 0 {
             extras.push(format!("{permanent_count} permanent failure(s)"));
@@ -371,6 +386,7 @@ fn summarize_worker_failures(
             PushFailureKind::Transient,
             first_transient.unwrap_or_else(|| format!("{transient_count} push workers failed")),
             extras,
+            transient_retry_after_at,
         )
     } else if permanent_count > 0 {
         let mut extras = Vec::new();
@@ -381,6 +397,7 @@ fn summarize_worker_failures(
             PushFailureKind::Permanent,
             first_permanent.unwrap_or_else(|| format!("{permanent_count} push workers failed")),
             extras,
+            permanent_retry_after_at,
         )
     } else {
         let msg = first_conflict
@@ -390,7 +407,12 @@ fn summarize_worker_failures(
         } else {
             msg
         };
-        (PushFailureKind::Conflict, msg, Vec::new())
+        (
+            PushFailureKind::Conflict,
+            msg,
+            Vec::new(),
+            conflict_retry_after_at,
+        )
     };
 
     let message = if extras.is_empty() {
@@ -417,6 +439,7 @@ fn summarize_worker_failures(
         kind,
         short_reason,
         message,
+        retry_after_at,
     }
 }
 
@@ -455,13 +478,17 @@ fn spawn_copy_worker(copy_options: &NativeCopyOptions, metadata: &[NarInfoMetada
 
 fn collect_copy_worker_results(workers: Vec<CopyWorker>) -> Result<PushReport, PushBatchFailure> {
     let mut report = PushReport::default();
-    let mut transient = (0usize, None);
-    let mut permanent = (0usize, None);
-    let mut conflict = (0usize, None);
+    let mut transient: (usize, Option<String>, Option<u64>) = (0, None, None);
+    let mut permanent: (usize, Option<String>, Option<u64>) = (0, None, None);
+    let mut conflict: (usize, Option<String>, Option<u64>) = (0, None, None);
     for worker in workers {
         match join_copy_worker(worker) {
             Ok(worker_report) => report.merge(worker_report),
             Err(failure) => {
+                let retry_after_at = match &failure {
+                    CopyWorkerFailure::Push(error) => error.retry_after_at(),
+                    CopyWorkerFailure::Panicked => None,
+                };
                 let text = failure.to_string();
                 eprintln!("narjar push: {text}");
                 let (kind, _) = classify_push_error(&text);
@@ -473,6 +500,13 @@ fn collect_copy_worker_results(workers: Vec<CopyWorker>) -> Result<PushReport, P
                 bucket.0 += 1;
                 if bucket.1.is_none() {
                     bucket.1 = Some(text);
+                }
+                if let Some(deadline_at) = retry_after_at {
+                    bucket.2 = Some(
+                        bucket
+                            .2
+                            .map_or(deadline_at, |current| current.max(deadline_at)),
+                    );
                 }
             }
         }
@@ -564,7 +598,7 @@ impl DestinationClient {
         let payload = prepare_nar_upload(info, compression)?;
         let nar_name = payload.file_name().to_string();
         let nar_url = self.base_url.endpoint(&["nar", &nar_name]);
-        let nar_status = put(
+        let nar_status = put_with_retry_after(
             &self.agent,
             &nar_url,
             payload.encoded_size().get(),
@@ -576,7 +610,7 @@ impl DestinationClient {
         self.accept_upload_response(UploadArtifact::Nar, info, nar_status)?;
 
         let narinfo = info.serialize(payload).map_err(|error| error.to_string())?;
-        let narinfo_status = put(
+        let narinfo_status = put_with_retry_after(
             &self.agent,
             &narinfo_url,
             narinfo.len() as u64,
@@ -592,8 +626,9 @@ impl DestinationClient {
         &self,
         artifact: UploadArtifact,
         info: &NarInfoMetadata,
-        status: StatusCode,
+        response: transfer::TransferStatus,
     ) -> Result<PushOutcome, PushError> {
+        let status = response.status;
         match (artifact, status) {
             (_, StatusCode::OK | StatusCode::CREATED) => Ok(PushOutcome::Uploaded),
             (UploadArtifact::Narinfo, StatusCode::CONFLICT) => match self.narinfo_state(info)? {
@@ -602,11 +637,16 @@ impl DestinationClient {
                 | DestinationNarinfoState::Unusable
                 | DestinationNarinfoState::Missing => Ok(PushOutcome::Conflict),
             },
-            _ => Err(format!(
-                "{artifact} upload for {} returned HTTP {status}",
-                info.claims().store_path()
-            )
-            .into()),
+            _ => {
+                let message = format!(
+                    "{artifact} upload for {} returned HTTP {status}",
+                    info.claims().store_path()
+                );
+                match response.retry_after_at {
+                    Some(deadline_at) => Err(PushError::with_retry_after_at(message, deadline_at)),
+                    None => Err(PushError::new(message)),
+                }
+            }
         }
     }
 
@@ -1052,13 +1092,27 @@ mod tests {
         let result = client.accept_upload_response(
             super::UploadArtifact::Narinfo,
             &info,
-            StatusCode::CONFLICT,
+            transfer::TransferStatus {
+                status: StatusCode::CONFLICT,
+                retry_after_at: None,
+            },
         );
 
         assert!(
             result.is_ok(),
             "matching immutable narinfo should be accepted"
         );
+        let retry_after = client
+            .accept_upload_response(
+                super::UploadArtifact::Nar,
+                &info,
+                transfer::TransferStatus {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    retry_after_at: Some(180),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(retry_after.retry_after_at(), Some(180));
         server
             .join()
             .expect("narinfo verification server should exit");
@@ -1404,7 +1458,10 @@ mod tests {
             let conflict_result = client.accept_upload_response(
                 super::UploadArtifact::Narinfo,
                 &info,
-                StatusCode::CONFLICT,
+                transfer::TransferStatus {
+                    status: StatusCode::CONFLICT,
+                    retry_after_at: None,
+                },
             );
             server.join().unwrap();
             assert_eq!(preflight_result.unwrap(), preflight);
@@ -2265,6 +2322,24 @@ mod error_contract_tests {
         assert_eq!(err.kind, PushFailureKind::Transient);
         assert!(err.message.contains("timed out"));
         assert!(err.message.contains("1 conflict(s)"));
+
+        let server_waits = vec![
+            thread::spawn(|| {
+                Err(PushError::with_retry_after_at(
+                    "NAR upload returned HTTP 503",
+                    120,
+                ))
+            }),
+            thread::spawn(|| {
+                Err(PushError::with_retry_after_at(
+                    "narinfo upload returned HTTP 503",
+                    180,
+                ))
+            }),
+        ];
+        let err = collect_copy_worker_results(server_waits).unwrap_err();
+        assert_eq!(err.kind, PushFailureKind::Transient);
+        assert_eq!(err.retry_after_at, Some(180));
 
         let mixed_permanent = vec![
             thread::spawn(|| {

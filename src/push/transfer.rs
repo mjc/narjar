@@ -41,6 +41,12 @@ struct RetryState {
     transport: Range<usize>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RetryDecision {
+    delay: Option<Duration>,
+    retry_after_at: Option<u64>,
+}
+
 impl RetryState {
     fn new(kind: RequestKind) -> Self {
         let (status, gateway, transport) = match kind {
@@ -57,32 +63,67 @@ impl RetryState {
         }
     }
 
-    fn delay_for(&mut self, result: &Result<Response, PushError>) -> Option<Duration> {
-        let (attempt, retry_after) = match result {
-            Ok(response) => {
-                let attempt = match response.status() {
-                    StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => {
-                        self.gateway.next()?
-                    }
-                    StatusCode::REQUEST_TIMEOUT
-                    | StatusCode::TOO_MANY_REQUESTS
-                    | StatusCode::INTERNAL_SERVER_ERROR
-                    | StatusCode::GATEWAY_TIMEOUT => self.status.next()?,
-                    _ => return None,
-                };
-                let retry_after = match response_header(response, "Retry-After")
-                    .map(|value| retry_after_delay_at(value, SystemTime::now()))
-                {
-                    Some(RetryAfter::Delay(delay)) => Some(delay),
-                    Some(RetryAfter::BeyondClientWait) => return None,
-                    Some(RetryAfter::Invalid) | None => None,
-                };
-                (attempt, retry_after)
-            }
-            Err(_) => (self.transport.next()?, None),
+    fn delay_for(&mut self, result: &Result<Response, PushError>) -> RetryDecision {
+        let Ok(response) = result else {
+            return RetryDecision {
+                delay: self
+                    .transport
+                    .next()
+                    .map(|attempt| retry_delay(attempt, None)),
+                retry_after_at: None,
+            };
         };
-        Some(retry_delay(attempt, retry_after))
+
+        let Some(class) = retry_class(response.status()) else {
+            return RetryDecision {
+                delay: None,
+                retry_after_at: None,
+            };
+        };
+        let retry_after = response_header(response, "Retry-After")
+            .map(|value| retry_after_delay_at(value, SystemTime::now()))
+            .unwrap_or(RetryAfter::Invalid);
+        let retry_after_at = retry_after.deadline_at();
+        let retry_after_minimum = match retry_after {
+            RetryAfter::Delay { delay, .. } => Some(delay),
+            RetryAfter::BeyondClientWait { .. } => {
+                return RetryDecision {
+                    delay: None,
+                    retry_after_at,
+                };
+            }
+            RetryAfter::Invalid => None,
+        };
+        let attempt = match class {
+            RetryClass::Status => self.status.next(),
+            RetryClass::Gateway => self.gateway.next(),
+        };
+        RetryDecision {
+            delay: attempt.map(|attempt| retry_delay(attempt, retry_after_minimum)),
+            retry_after_at,
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryClass {
+    Status,
+    Gateway,
+}
+
+fn retry_class(status: StatusCode) -> Option<RetryClass> {
+    match status {
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => Some(RetryClass::Gateway),
+        StatusCode::REQUEST_TIMEOUT
+        | StatusCode::TOO_MANY_REQUESTS
+        | StatusCode::INTERNAL_SERVER_ERROR
+        | StatusCode::GATEWAY_TIMEOUT => Some(RetryClass::Status),
+        _ => None,
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    retry_class(status).is_some()
 }
 
 #[derive(Debug)]
@@ -135,16 +176,27 @@ impl RequestKind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetryAfter {
-    Delay(Duration),
-    BeyondClientWait,
+    Delay { delay: Duration, deadline_at: u64 },
+    BeyondClientWait { deadline_at: u64 },
     Invalid,
+}
+
+impl RetryAfter {
+    fn deadline_at(self) -> Option<u64> {
+        match self {
+            Self::Delay { deadline_at, .. } | Self::BeyondClientWait { deadline_at } => {
+                Some(deadline_at)
+            }
+            Self::Invalid => None,
+        }
+    }
 }
 
 #[cfg(test)]
 pub(super) fn retry_after_delay(value: &str) -> Option<Duration> {
     match retry_after_delay_at(value, SystemTime::now()) {
-        RetryAfter::Delay(delay) => Some(delay),
-        RetryAfter::BeyondClientWait => Some(MAX_RETRY_AFTER_WAIT),
+        RetryAfter::Delay { delay, .. } => Some(delay),
+        RetryAfter::BeyondClientWait { .. } => Some(MAX_RETRY_AFTER_WAIT),
         RetryAfter::Invalid => None,
     }
 }
@@ -154,7 +206,11 @@ fn retry_after_delay_at(value: &str, now: SystemTime) -> RetryAfter {
     let delay = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
         match value.parse::<u64>() {
             Ok(seconds) => Duration::from_secs(seconds),
-            Err(_) => return RetryAfter::BeyondClientWait,
+            Err(_) => {
+                return RetryAfter::BeyondClientWait {
+                    deadline_at: u64::MAX,
+                };
+            }
         }
     } else if let Some(retry_at) = parse_http_date(value, now) {
         retry_at.duration_since(now).unwrap_or_default()
@@ -162,11 +218,22 @@ fn retry_after_delay_at(value: &str, now: SystemTime) -> RetryAfter {
         return RetryAfter::Invalid;
     };
 
+    let deadline_at = retry_after_deadline_at(now, delay);
     if delay > MAX_RETRY_AFTER_WAIT {
-        RetryAfter::BeyondClientWait
+        RetryAfter::BeyondClientWait { deadline_at }
     } else {
-        RetryAfter::Delay(delay)
+        RetryAfter::Delay { delay, deadline_at }
     }
+}
+
+fn retry_after_deadline_at(now: SystemTime, delay: Duration) -> u64 {
+    let deadline = now
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .saturating_add(delay);
+    deadline
+        .as_secs()
+        .saturating_add(u64::from(deadline.subsec_nanos() != 0))
 }
 
 fn retry_delay(retry: usize, retry_after: Option<Duration>) -> Duration {
@@ -417,18 +484,27 @@ pub(crate) fn head_or_range_status(
     url: &HttpUrl,
     authorization: Option<&str>,
 ) -> Result<StatusCode, PushError> {
-    let (_, response) = send_with_retries(RequestKind::Head, url, |request_url| {
-        crate::http_client::get_retrying_stale_reset(|| {
-            configure_request(agent.head(request_url.as_str()), authorization, None).call()
-        })
-        .map_err(|error| format!("HEAD {request_url} failed: {error}").into())
-    })?;
+    let (request_url, response, retry_after_at) =
+        send_with_retries(RequestKind::Head, url, |request_url| {
+            crate::http_client::get_retrying_stale_reset(|| {
+                configure_request(agent.head(request_url.as_str()), authorization, None).call()
+            })
+            .map_err(|error| format!("HEAD {request_url} failed: {error}").into())
+        })?;
     let status = response.status();
+    if is_retryable_status(status)
+        && let Some(deadline_at) = retry_after_at
+    {
+        return Err(PushError::with_retry_after_at(
+            format!("HEAD {request_url} returned HTTP {status}"),
+            deadline_at,
+        ));
+    }
     if status != StatusCode::METHOD_NOT_ALLOWED && status != StatusCode::NOT_IMPLEMENTED {
         return Ok(status);
     }
     drop(response);
-    let (_, response) = send_with_retries(
+    let (request_url, response, retry_after_at) = send_with_retries(
         RequestKind::Get(LookupPurpose::Destination),
         url,
         |request_url| {
@@ -440,7 +516,16 @@ pub(crate) fn head_or_range_status(
             .map_err(|error| format!("GET {request_url} (Range) failed: {error}").into())
         },
     )?;
-    Ok(response.status())
+    let status = response.status();
+    if is_retryable_status(status)
+        && let Some(deadline_at) = retry_after_at
+    {
+        return Err(PushError::with_retry_after_at(
+            format!("GET {request_url} (Range) returned HTTP {status}"),
+            deadline_at,
+        ));
+    }
+    Ok(status)
 }
 
 pub(crate) fn get_bounded(
@@ -450,14 +535,24 @@ pub(crate) fn get_bounded(
     max_body_bytes: u64,
     purpose: LookupPurpose,
 ) -> Result<GetResponse, PushError> {
-    let (request_url, response) =
+    let (request_url, response, retry_after_at) =
         send_with_retries(RequestKind::Get(purpose), url, |request_url| {
             crate::http_client::get_retrying_stale_reset(|| {
                 configure_request(agent.get(request_url.as_str()), authorization, None).call()
             })
             .map_err(|error| format!("GET {request_url} failed: {error}").into())
         })?;
-    match response.status() {
+    let status = response.status();
+    if matches!(purpose, LookupPurpose::Destination)
+        && is_retryable_status(status)
+        && let Some(deadline_at) = retry_after_at
+    {
+        return Err(PushError::with_retry_after_at(
+            format!("GET {request_url} returned HTTP {status}"),
+            deadline_at,
+        ));
+    }
+    match status {
         StatusCode::OK => read_bounded_success_body(response, &request_url, max_body_bytes)
             .map(GetResponse::Found),
         StatusCode::NOT_FOUND => Ok(GetResponse::Missing),
@@ -469,13 +564,14 @@ fn send_with_retries(
     kind: RequestKind,
     original_url: &HttpUrl,
     mut send: impl FnMut(&HttpUrl) -> Result<Response, PushError>,
-) -> Result<(HttpUrl, Response), PushError> {
+) -> Result<(HttpUrl, Response, Option<u64>), PushError> {
     let mut request_url = original_url.clone();
     let mut redirects = 0;
     let mut retries = RetryState::new(kind);
     loop {
         let response = send(&request_url);
-        match retries.delay_for(&response) {
+        let decision = retries.delay_for(&response);
+        match decision.delay {
             Some(delay) => {
                 drop(response);
                 redirects = 0;
@@ -489,7 +585,7 @@ fn send_with_retries(
                         request_url = next_url;
                         redirects += 1;
                     }
-                    None => return Ok((request_url, response)),
+                    None => return Ok((request_url, response, decision.retry_after_at)),
                 }
             }
         }
@@ -531,6 +627,7 @@ fn configure_request<State>(
     }
 }
 
+#[cfg(test)]
 pub(super) fn put<Body: AsSendBody>(
     agent: &Agent,
     url: &HttpUrl,
@@ -538,9 +635,36 @@ pub(super) fn put<Body: AsSendBody>(
     content_type: &str,
     authorization: Option<&str>,
     response_timeout: Duration,
-    mut open: impl FnMut() -> Result<Body, PushError>,
+    open: impl FnMut() -> Result<Body, PushError>,
 ) -> Result<StatusCode, PushError> {
-    let (url, response) = send_with_retries(RequestKind::Put, url, |upload_url| {
+    put_with_retry_after(
+        agent,
+        url,
+        content_length,
+        content_type,
+        authorization,
+        response_timeout,
+        open,
+    )
+    .map(|response| response.status)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TransferStatus {
+    pub(super) status: StatusCode,
+    pub(super) retry_after_at: Option<u64>,
+}
+
+pub(super) fn put_with_retry_after<Body: AsSendBody>(
+    agent: &Agent,
+    url: &HttpUrl,
+    content_length: u64,
+    content_type: &str,
+    authorization: Option<&str>,
+    response_timeout: Duration,
+    mut open: impl FnMut() -> Result<Body, PushError>,
+) -> Result<TransferStatus, PushError> {
+    let (url, response, retry_after_at) = send_with_retries(RequestKind::Put, url, |upload_url| {
         let body = open()?;
         configure_request(
             agent.put(upload_url.as_str()),
@@ -552,7 +676,14 @@ pub(super) fn put<Body: AsSendBody>(
         .send(body)
         .map_err(|error| PushError::new(format!("PUT {upload_url} failed: {error}")))
     })?;
-    finish_upload_response(&url, response)
+    let status = finish_upload_response(&url, response).map_err(|error| match retry_after_at {
+        Some(deadline_at) => PushError::with_retry_after_at(error.to_string(), deadline_at),
+        None => error,
+    })?;
+    Ok(TransferStatus {
+        status,
+        retry_after_at,
+    })
 }
 
 #[cfg(test)]
@@ -572,17 +703,26 @@ mod tests {
         ] {
             assert_eq!(
                 retry_after_delay_at(value, now),
-                RetryAfter::Delay(Duration::from_secs(10)),
+                RetryAfter::Delay {
+                    delay: Duration::from_secs(10),
+                    deadline_at: 1_445_412_480,
+                },
                 "{value}"
             );
         }
         assert_eq!(
             retry_after_delay_at("Wed, 21 Oct 2015 07:27:49 GMT", now),
-            RetryAfter::Delay(Duration::ZERO)
+            RetryAfter::Delay {
+                delay: Duration::ZERO,
+                deadline_at: 1_445_412_470,
+            }
         );
         assert_eq!(
             retry_after_delay_at("60", now),
-            RetryAfter::Delay(MAX_RETRY_AFTER_WAIT)
+            RetryAfter::Delay {
+                delay: MAX_RETRY_AFTER_WAIT,
+                deadline_at: 1_445_412_530,
+            }
         );
         assert_eq!(retry_after_delay_at("not a date", now), RetryAfter::Invalid);
     }
@@ -592,7 +732,10 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_798_761_600);
         assert_eq!(
             retry_after_delay_at("Sunday, 06-Nov-94 08:49:37 GMT", now),
-            RetryAfter::Delay(Duration::ZERO)
+            RetryAfter::Delay {
+                delay: Duration::ZERO,
+                deadline_at: 1_798_761_600,
+            }
         );
     }
 
@@ -601,22 +744,62 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470);
         assert_eq!(
             retry_after_delay_at("61", now),
-            RetryAfter::BeyondClientWait
+            RetryAfter::BeyondClientWait {
+                deadline_at: 1_445_412_531,
+            }
         );
         assert_eq!(
             retry_after_delay_at("Wed, 21 Oct 2015 07:29:01 GMT", now),
-            RetryAfter::BeyondClientWait
+            RetryAfter::BeyondClientWait {
+                deadline_at: 1_445_412_531,
+            }
         );
 
         let mut retries = RetryState::new(DESTINATION_GET);
-        let mut response = response(503, "");
-        response
+        let mut response_with_long_wait = response(503, "");
+        response_with_long_wait
             .headers_mut()
             .insert("Retry-After", ureq::http::HeaderValue::from_static("61"));
-        assert_eq!(retries.delay_for(&Ok(response)), None);
+        let decision = retries.delay_for(&Ok(response_with_long_wait));
+        assert_eq!(decision.delay, None);
+        assert!(decision.retry_after_at.is_some());
         assert_eq!(
             retry_delay(0, Some(MAX_RETRY_AFTER_WAIT)),
             MAX_RETRY_AFTER_WAIT
+        );
+
+        let url: HttpUrl = "http://cache.example/start".parse().unwrap();
+        let request_started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut requests = 0;
+        let (_, result, retry_after_at) = send_with_retries(DESTINATION_GET, &url, |_| {
+            requests += 1;
+            let mut retryable_response = response(503, "");
+            retryable_response
+                .headers_mut()
+                .insert("Retry-After", ureq::http::HeaderValue::from_static("61"));
+            Ok(retryable_response)
+        })
+        .unwrap();
+        assert_eq!(requests, 1);
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(retry_after_at.unwrap() >= request_started_at.saturating_add(61));
+    }
+
+    #[test]
+    fn retry_after_deadlines_saturate_instead_of_wrapping() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470);
+        assert_eq!(
+            retry_after_delay_at("18446744073709551616", now),
+            RetryAfter::BeyondClientWait {
+                deadline_at: u64::MAX,
+            }
+        );
+        assert_eq!(
+            retry_after_deadline_at(now, Duration::from_secs(u64::MAX)),
+            u64::MAX
         );
     }
 
@@ -626,7 +809,7 @@ mod tests {
         let kind = RequestKind::Get(LookupPurpose::UpstreamProbe);
         for status in [408, 429, 500, 502, 503, 504] {
             let mut requests = 0;
-            let (_, result) = send_with_retries(kind, &url, |_| {
+            let (_, result, _) = send_with_retries(kind, &url, |_| {
                 requests += 1;
                 Ok(response(status, ""))
             })
@@ -650,7 +833,7 @@ mod tests {
             .body(ureq::Body::builder().data(Vec::new()))
             .unwrap();
         assert_eq!(
-            retries.delay_for(&Ok(delayed)),
+            retries.delay_for(&Ok(delayed)).delay,
             None,
             "an optional probe must not wait for Retry-After"
         );
@@ -816,14 +999,14 @@ mod tests {
         for (kind, attempts) in [(DESTINATION_GET, 7), (RequestKind::Put, 2)] {
             let mut retries = RetryState::new(kind);
             for _ in 0..attempts {
-                assert!(retries.delay_for(&Ok(response(502, ""))).is_some());
+                assert!(retries.delay_for(&Ok(response(502, ""))).delay.is_some());
             }
             assert_eq!(
-                retries.delay_for(&Ok(response(503, ""))),
+                retries.delay_for(&Ok(response(503, ""))).delay,
                 None,
                 "502 and 503 share one budget; exhaustion must not fall through to another class"
             );
-            assert!(retries.delay_for(&Ok(response(429, ""))).is_some());
+            assert!(retries.delay_for(&Ok(response(429, ""))).delay.is_some());
         }
     }
 
@@ -833,6 +1016,7 @@ mod tests {
             assert!(
                 RetryState::new(DESTINATION_GET)
                     .delay_for(&Ok(response(status, "")))
+                    .delay
                     .is_some()
             );
         }
@@ -840,6 +1024,7 @@ mod tests {
             assert!(
                 RetryState::new(DESTINATION_GET)
                     .delay_for(&Ok(response(status, "")))
+                    .delay
                     .is_none()
             );
         }
@@ -864,7 +1049,7 @@ mod tests {
                 (last_path, response(200, "")),
             ]
             .into_iter();
-            let (final_url, final_response) = send_with_retries(kind, &original, |url| {
+            let (final_url, final_response, _) = send_with_retries(kind, &original, |url| {
                 let (path, response) = script
                     .next()
                     .expect("no additional requests should be made");
@@ -887,7 +1072,7 @@ mod tests {
         for status in [301, 302, 303, 307, 308] {
             for (kind, follows) in [(DESTINATION_GET, true), (RequestKind::Put, status >= 307)] {
                 let mut requests = 0;
-                let (_, result) = send_with_retries(kind, &original, |url| {
+                let (_, result, _) = send_with_retries(kind, &original, |url| {
                     requests += 1;
                     Ok(match requests {
                         1 => response(status, "/payload"),
@@ -943,7 +1128,7 @@ mod tests {
         let url: HttpUrl = "http://cache.example/start".parse().unwrap();
         for (kind, expected_requests) in [(DESTINATION_GET, 8), (RequestKind::Put, 3)] {
             let mut requests = 0;
-            let (_, result) = send_with_retries(kind, &url, |_| {
+            let (_, result, _) = send_with_retries(kind, &url, |_| {
                 requests += 1;
                 Ok(response(502, ""))
             })

@@ -139,8 +139,15 @@ struct PendingTransition<'a> {
     conflict: bool,
     permanent: bool,
     backoff: bool,
+    retry_after_at: Option<u64>,
     base_backoff_secs: u64,
     max_backoff_secs: u64,
+}
+
+#[derive(Clone)]
+struct RetryAfterDeferral {
+    deadline_at: u64,
+    reason: String,
 }
 
 #[derive(Clone)]
@@ -379,6 +386,7 @@ impl QueueLayout {
             conflict,
             permanent,
             backoff,
+            retry_after_at,
             base_backoff_secs,
             max_backoff_secs,
         } = transition;
@@ -413,8 +421,12 @@ impl QueueLayout {
                 Duration::from_secs(max_backoff_secs),
             );
             let jittered = crate::retry::randomized_delay(delay);
-            item.next_retry_at =
-                retry_deadline_at_after_failure(item.next_retry_at, wall_now, jittered);
+            item.next_retry_at = retry_deadline_at_after_failure(
+                item.next_retry_at,
+                wall_now,
+                jittered,
+                retry_after_at,
+            );
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
@@ -697,8 +709,15 @@ fn retry_deadline_at(now: SystemTime, delay: Duration) -> u64 {
     }
 }
 
-fn retry_deadline_at_after_failure(previous: u64, now: SystemTime, delay: Duration) -> u64 {
-    previous.max(retry_deadline_at(now, delay))
+fn retry_deadline_at_after_failure(
+    previous: u64,
+    now: SystemTime,
+    delay: Duration,
+    retry_after_at: Option<u64>,
+) -> u64 {
+    previous
+        .max(retry_deadline_at(now, delay))
+        .max(retry_after_at.unwrap_or_default())
 }
 
 fn order_eligible(eligible: &mut [(u64, String)]) {
@@ -815,7 +834,7 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
             break;
         }
 
-        drain_batch(
+        let retry_after_deferral = drain_batch(
             layout,
             &batch,
             &copy_options,
@@ -832,6 +851,9 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
             &mut |base| check_cache_reachable(&verify_url, &layout.store_dir, base),
         );
 
+        if retry_after_deferral.is_some() {
+            break;
+        }
         if !check_cache_reachable(&verify_url, &layout.store_dir, &verify_client) {
             break;
         }
@@ -874,9 +896,9 @@ fn drain_batch(
     max_backoff_secs: u64,
     run_push: &mut dyn FnMut(&[String]) -> Result<(), PushBatchFailure>,
     is_reachable: &mut dyn FnMut(&DestinationClient) -> bool,
-) {
+) -> Option<RetryAfterDeferral> {
     if batch.is_empty() {
-        return;
+        return None;
     }
     let paths = batch.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
     match run_push(&paths) {
@@ -884,8 +906,30 @@ fn drain_batch(
             for (name, _) in batch {
                 layout.release_covered(name);
             }
+            None
         }
         Err(failure) => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if failure.kind == PushFailureKind::Transient
+                && let Some(deadline_at) = failure.retry_after_at.filter(|deadline| *deadline > now)
+            {
+                let deferral = RetryAfterDeferral {
+                    deadline_at,
+                    reason: failure.short_reason.clone(),
+                };
+                defer_batch_for_retry_after(
+                    layout,
+                    batch,
+                    &deferral.reason,
+                    deferral.deadline_at,
+                    base_backoff_secs,
+                    max_backoff_secs,
+                );
+                return Some(deferral);
+            }
             if !is_reachable(verify_client) {
                 for (name, path) in batch {
                     layout.return_to_pending(PendingTransition {
@@ -896,15 +940,16 @@ fn drain_batch(
                         conflict: false,
                         permanent: false,
                         backoff: true,
+                        retry_after_at: failure.retry_after_at,
                         base_backoff_secs,
                         max_backoff_secs,
                     });
                 }
-                return;
+                return None;
             }
             if batch.len() > 1 {
                 let mid = batch.len() / 2;
-                drain_batch(
+                if let Some(deferral) = drain_batch(
                     layout,
                     &batch[..mid],
                     _copy_options,
@@ -915,8 +960,18 @@ fn drain_batch(
                     max_backoff_secs,
                     run_push,
                     is_reachable,
-                );
-                drain_batch(
+                ) {
+                    defer_batch_for_retry_after(
+                        layout,
+                        &batch[mid..],
+                        &deferral.reason,
+                        deferral.deadline_at,
+                        base_backoff_secs,
+                        max_backoff_secs,
+                    );
+                    return Some(deferral);
+                }
+                return drain_batch(
                     layout,
                     &batch[mid..],
                     _copy_options,
@@ -928,7 +983,6 @@ fn drain_batch(
                     run_push,
                     is_reachable,
                 );
-                return;
             }
             let (name, path) = &batch[0];
             let (conflict, permanent) = match failure.kind {
@@ -951,10 +1005,36 @@ fn drain_batch(
                 conflict,
                 permanent,
                 backoff: !(conflict || permanent),
+                retry_after_at: failure.retry_after_at,
                 base_backoff_secs,
                 max_backoff_secs,
             });
+            None
         }
+    }
+}
+
+fn defer_batch_for_retry_after(
+    layout: &QueueLayout,
+    batch: &[(String, String)],
+    reason: &str,
+    deadline_at: u64,
+    base_backoff_secs: u64,
+    max_backoff_secs: u64,
+) {
+    for (name, store_path) in batch {
+        layout.return_to_pending(PendingTransition {
+            name,
+            store_path,
+            status: "retry_wait",
+            reason,
+            conflict: false,
+            permanent: false,
+            backoff: true,
+            retry_after_at: Some(deadline_at),
+            base_backoff_secs,
+            max_backoff_secs,
+        });
     }
 }
 
@@ -1413,13 +1493,106 @@ mod tests {
     fn a_new_failure_never_shortens_a_persisted_retry_deadline() {
         let now = UNIX_EPOCH + Duration::from_millis(999);
         assert_eq!(
-            retry_deadline_at_after_failure(60, now, Duration::from_secs(1)),
+            retry_deadline_at_after_failure(60, now, Duration::from_secs(1), None),
             60
         );
         assert_eq!(
-            retry_deadline_at_after_failure(1, now, Duration::from_secs(1)),
+            retry_deadline_at_after_failure(1, now, Duration::from_secs(1), None),
             2
         );
+        assert_eq!(
+            retry_deadline_at_after_failure(1, now, Duration::from_secs(1), Some(90)),
+            90
+        );
+        assert_eq!(
+            retry_deadline_at_after_failure(120, now, Duration::from_secs(1), Some(90)),
+            120
+        );
+        assert_eq!(
+            retry_deadline_at_after_failure(1, now, Duration::from_secs(1), Some(u64::MAX)),
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn server_retry_after_deadline_is_persisted_without_retrying_the_batch() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let store_path = make_output(&l.store_dir, 900, "retry-after-overflow");
+        let second_path = make_output(&l.store_dir, 901, "also-deferred");
+        l.enqueue_paths(
+            &[store_path.clone(), second_path.clone()],
+            "system",
+            None,
+            None,
+        )
+        .unwrap();
+        let names = [
+            basename(&store_path).to_owned(),
+            basename(&second_path).to_owned(),
+        ];
+        let claimed = l.claim_items(&names);
+        let opts = NativeCopyOptions {
+            target: "http://127.0.0.1:1".parse().unwrap(),
+            netrc_file: None,
+            insecure_http: true,
+            destination_narinfo: super::super::DestinationNarinfoPolicy::ReuseExisting,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: false,
+            ignore_conflicts: false,
+            compression: narjar::object::WireEncoding::Raw,
+            timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            response_timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            trusted_upstreams: super::super::TrustedUpstreams::from_configuration(&[], &[])
+                .unwrap(),
+        };
+        let dummy_client = DestinationClient::new(&opts).unwrap();
+        let mut push_attempts = 0;
+        let mut reachability_checks = 0;
+
+        let deferral = drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &dummy_client,
+            None,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            1,
+            60,
+            &mut |_| {
+                push_attempts += 1;
+                Err(PushBatchFailure {
+                    kind: PushFailureKind::Transient,
+                    short_reason: "http_503_service_unavailable".to_owned(),
+                    message: "HTTP 503 Service Unavailable".to_owned(),
+                    retry_after_at: Some(u64::MAX),
+                })
+            },
+            &mut |_| {
+                reachability_checks += 1;
+                true
+            },
+        )
+        .expect("a future server deadline should defer the batch");
+
+        assert_eq!(deferral.deadline_at, u64::MAX);
+        assert_eq!(
+            push_attempts, 1,
+            "do not split and retry before the server deadline"
+        );
+        assert_eq!(
+            reachability_checks, 0,
+            "do not probe before the server deadline"
+        );
+        for name in names {
+            let loaded = l.load_item(&name, None);
+            assert_eq!(loaded.next_retry_at, u64::MAX);
+            let stored = fs::read_to_string(l.item_file(&name)).unwrap();
+            let restored: QueueItem = serde_json::from_str(&stored).unwrap();
+            assert_eq!(restored.next_retry_at, u64::MAX);
+        }
     }
 
     #[test]
@@ -1582,7 +1755,7 @@ mod tests {
         let dummy_client = DestinationClient::new(&opts).unwrap();
         let claimed = l.claim_items(&read_dir_names(&l.pending_dir()).unwrap());
         let mut uploaded = 0usize;
-        drain_batch(
+        let _ = drain_batch(
             &l,
             &claimed,
             &opts,
@@ -1675,7 +1848,7 @@ mod tests {
         let dummy_client = DestinationClient::new(&opts).unwrap();
         let claimed = l.claim_items(std::slice::from_ref(&conflict_name));
         let path_for_worker = conflict_path.clone();
-        drain_batch(
+        let _ = drain_batch(
             &l,
             &claimed,
             &opts,
@@ -1745,7 +1918,7 @@ mod tests {
         let dummy_client = DestinationClient::new(&opts).unwrap();
         let claimed = l.claim_items(&[conflict_name.clone(), transient_name.clone()]);
         let conflict_clone = conflict_path.clone();
-        drain_batch(
+        let _ = drain_batch(
             &l,
             &claimed,
             &opts,
@@ -1790,7 +1963,7 @@ mod tests {
         // stays retry_wait until the transient error clears.
         let single_claimed = l.claim_items(std::slice::from_ref(&conflict_name));
         let single_conflict = conflict_path.clone();
-        drain_batch(
+        let _ = drain_batch(
             &l,
             &single_claimed,
             &opts,
