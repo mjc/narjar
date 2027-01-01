@@ -260,6 +260,11 @@
         cargoExtraArgs = "--locked --target ${staticTarget}";
         extraArgs = {
           CARGO_BUILD_TARGET = staticTarget;
+          # Native build scripts must use musl headers and libraries for target objects.
+          CC_x86_64_unknown_linux_musl = "${staticPkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-cc";
+          CXX_x86_64_unknown_linux_musl = "${staticPkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-c++";
+          AR_x86_64_unknown_linux_musl = "${staticPkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-ar";
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "${staticPkgs.pkgsStatic.stdenv.cc}/bin/x86_64-unknown-linux-musl-cc";
           nativeBuildInputs = [
             staticPkgs.pkgsStatic.stdenv.cc
             staticPkgs.pkgsStatic.pkg-config
