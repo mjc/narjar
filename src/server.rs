@@ -34,7 +34,7 @@ mod idle;
 use crate::host::{self, notify_service_ready};
 
 const MAX_REQUESTS_PER_CONNECTION: usize = 100;
-const RECOVERY_PROGRESS_ENTRY_INTERVAL: u64 = 1_000;
+const RECOVERY_PROGRESS_ENTRY_INTERVAL: usize = 1_000;
 const RECOVERY_PROGRESS_TIME_INTERVAL: Duration = Duration::from_secs(10);
 const METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const POPULATION_SAMPLE_INITIAL_DELAY: Duration = Duration::from_secs(60);
