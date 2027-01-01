@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
@@ -150,6 +150,21 @@ struct RetryAfterDeferral {
     reason: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct DestinationCooldowns {
+    schema: u32,
+    deadlines: BTreeMap<String, u64>,
+}
+
+impl DestinationCooldowns {
+    fn empty() -> Self {
+        Self {
+            schema: SCHEMA_VERSION,
+            deadlines: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct QueueLayout {
     roots_dir: PathBuf,
@@ -176,6 +191,10 @@ impl QueueLayout {
 
     fn status_file(&self) -> PathBuf {
         self.state_dir.join("status.json")
+    }
+
+    fn destination_cooldowns_file(&self) -> PathBuf {
+        self.state_dir.join("destination-cooldowns.json")
     }
 
     fn lock_file(&self) -> PathBuf {
@@ -377,7 +396,7 @@ impl QueueLayout {
         let _ = fs::remove_file(self.item_file(name));
     }
 
-    fn return_to_pending(&self, transition: PendingTransition<'_>) {
+    fn return_to_pending(&self, transition: PendingTransition<'_>) -> io::Result<()> {
         let PendingTransition {
             name,
             store_path,
@@ -392,15 +411,6 @@ impl QueueLayout {
         } = transition;
         let claimed = self.claimed_dir().join(name);
         let pending = self.pending_dir().join(name);
-        if fs::symlink_metadata(&claimed).is_ok() {
-            if fs::symlink_metadata(&pending).is_ok() {
-                let _ = fs::remove_file(&claimed);
-            } else {
-                let _ = fs::rename(&claimed, &pending);
-            }
-        } else if fs::symlink_metadata(&pending).is_err() {
-            let _ = atomic_symlink(store_path, &pending);
-        }
 
         let mut item = self.load_item(name, Some(store_path));
         let wall_now = SystemTime::now();
@@ -430,7 +440,28 @@ impl QueueLayout {
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
-        let _ = self.save_item(&item);
+        self.save_item(&item)?;
+
+        match fs::symlink_metadata(&claimed) {
+            Ok(_) => match fs::symlink_metadata(&pending) {
+                Ok(_) => fs::remove_file(&claimed)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::rename(&claimed, &pending)?;
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(&pending) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        atomic_symlink(store_path, &pending)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
     fn reconcile(
@@ -608,6 +639,87 @@ impl QueueLayout {
     fn save_status(&self, status: &QueueStatus) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(status).map_err(io::Error::other)?;
         atomic_write_private(&self.status_file(), &bytes)
+    }
+
+    fn destination_retry_after_at(
+        &self,
+        destination_url: &str,
+        now: u64,
+    ) -> io::Result<Option<u64>> {
+        let cooldowns = self.load_destination_cooldowns()?;
+        Ok(cooldowns
+            .deadlines
+            .get(destination_url)
+            .copied()
+            .filter(|deadline| *deadline > now))
+    }
+
+    fn save_destination_retry_after_at(
+        &self,
+        destination_url: &str,
+        deadline_at: u64,
+    ) -> io::Result<()> {
+        let now = unix_now();
+        if deadline_at <= now {
+            return Ok(());
+        }
+        let mut cooldowns = self.load_destination_cooldowns()?;
+        cooldowns.deadlines.retain(|_, deadline| *deadline > now);
+        cooldowns
+            .deadlines
+            .entry(destination_url.to_owned())
+            .and_modify(|saved| *saved = (*saved).max(deadline_at))
+            .or_insert(deadline_at);
+        let bytes = serde_json::to_vec_pretty(&cooldowns).map_err(io::Error::other)?;
+        atomic_write_private(&self.destination_cooldowns_file(), &bytes)
+    }
+
+    fn load_destination_cooldowns(&self) -> io::Result<DestinationCooldowns> {
+        let bytes = match fs::read(self.destination_cooldowns_file()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(DestinationCooldowns::empty());
+            }
+            Err(error) => return Err(error),
+        };
+        let cooldowns: DestinationCooldowns =
+            serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if cooldowns.schema != SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported destination cooldown schema {}",
+                    cooldowns.schema
+                ),
+            ));
+        }
+        Ok(cooldowns)
+    }
+
+    fn eligible_items(
+        &self,
+        destination_url: &str,
+        now: u64,
+        attempted: &BTreeSet<String>,
+    ) -> io::Result<Vec<(u64, String)>> {
+        if self
+            .destination_retry_after_at(destination_url, now)?
+            .is_some()
+        {
+            return Ok(Vec::new());
+        }
+        let mut eligible = Vec::new();
+        for name in read_dir_names(&self.pending_dir())? {
+            if attempted.contains(&name) {
+                continue;
+            }
+            let item = self.load_item(&name, None);
+            if item.conflict || item.permanent || item.next_retry_at > now {
+                continue;
+            }
+            eligible.push((item.enqueued_at, name));
+        }
+        Ok(eligible)
     }
 
     fn status(
@@ -804,19 +916,9 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
     let mut attempted = BTreeSet::new();
     loop {
         let now = unix_now();
-        let mut eligible = Vec::new();
-        for name in read_dir_names(&layout.pending_dir())
-            .map_err(|error| Error::runtime(format!("listing pending queue: {error}")))?
-        {
-            if attempted.contains(&name) {
-                continue;
-            }
-            let item = layout.load_item(&name, None);
-            if item.conflict || item.permanent || item.next_retry_at > now {
-                continue;
-            }
-            eligible.push((item.enqueued_at, name));
-        }
+        let mut eligible = layout
+            .eligible_items(destination_url.as_str(), now, &attempted)
+            .map_err(|error| Error::runtime(format!("checking queued retry deadlines: {error}")))?;
         if eligible.is_empty() {
             break;
         }
@@ -849,7 +951,7 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
                 run_dependency_waves(&prepared.waves, &copy_options, jobs).map(|_| ())
             },
             &mut |base| check_cache_reachable(&verify_url, &layout.store_dir, base),
-        );
+        )?;
 
         if retry_after_deferral.is_some() {
             break;
@@ -888,7 +990,7 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
 fn drain_batch(
     layout: &QueueLayout,
     batch: &[(String, String)],
-    _copy_options: &NativeCopyOptions,
+    copy_options: &NativeCopyOptions,
     verify_client: &DestinationClient,
     _signing_key: Option<&Path>,
     _jobs: std::num::NonZeroUsize,
@@ -896,9 +998,9 @@ fn drain_batch(
     max_backoff_secs: u64,
     run_push: &mut dyn FnMut(&[String]) -> Result<(), PushBatchFailure>,
     is_reachable: &mut dyn FnMut(&DestinationClient) -> bool,
-) -> Option<RetryAfterDeferral> {
+) -> Result<Option<RetryAfterDeferral>, Error> {
     if batch.is_empty() {
-        return None;
+        return Ok(None);
     }
     let paths = batch.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>();
     match run_push(&paths) {
@@ -906,7 +1008,7 @@ fn drain_batch(
             for (name, _) in batch {
                 layout.release_covered(name);
             }
-            None
+            Ok(None)
         }
         Err(failure) => {
             let now = SystemTime::now()
@@ -920,6 +1022,14 @@ fn drain_batch(
                     deadline_at,
                     reason: failure.short_reason.clone(),
                 };
+                layout
+                    .save_destination_retry_after_at(copy_options.target.as_str(), deadline_at)
+                    .map_err(|error| {
+                        Error::runtime(format!(
+                            "persisting destination retry deadline for {}: {error}",
+                            copy_options.target
+                        ))
+                    })?;
                 defer_batch_for_retry_after(
                     layout,
                     batch,
@@ -927,32 +1037,38 @@ fn drain_batch(
                     deferral.deadline_at,
                     base_backoff_secs,
                     max_backoff_secs,
-                );
-                return Some(deferral);
+                )?;
+                return Ok(Some(deferral));
             }
             if !is_reachable(verify_client) {
                 for (name, path) in batch {
-                    layout.return_to_pending(PendingTransition {
-                        name,
-                        store_path: path,
-                        status: "retry_wait",
-                        reason: "destination_unreachable",
-                        conflict: false,
-                        permanent: false,
-                        backoff: true,
-                        retry_after_at: failure.retry_after_at,
-                        base_backoff_secs,
-                        max_backoff_secs,
-                    });
+                    layout
+                        .return_to_pending(PendingTransition {
+                            name,
+                            store_path: path,
+                            status: "retry_wait",
+                            reason: "destination_unreachable",
+                            conflict: false,
+                            permanent: false,
+                            backoff: true,
+                            retry_after_at: failure.retry_after_at,
+                            base_backoff_secs,
+                            max_backoff_secs,
+                        })
+                        .map_err(|error| {
+                            Error::runtime(format!(
+                                "persisting retry state for queued path {name}: {error}"
+                            ))
+                        })?;
                 }
-                return None;
+                return Ok(None);
             }
             if batch.len() > 1 {
                 let mid = batch.len() / 2;
                 if let Some(deferral) = drain_batch(
                     layout,
                     &batch[..mid],
-                    _copy_options,
+                    copy_options,
                     verify_client,
                     _signing_key,
                     _jobs,
@@ -960,7 +1076,7 @@ fn drain_batch(
                     max_backoff_secs,
                     run_push,
                     is_reachable,
-                ) {
+                )? {
                     defer_batch_for_retry_after(
                         layout,
                         &batch[mid..],
@@ -968,13 +1084,13 @@ fn drain_batch(
                         deferral.deadline_at,
                         base_backoff_secs,
                         max_backoff_secs,
-                    );
-                    return Some(deferral);
+                    )?;
+                    return Ok(Some(deferral));
                 }
                 return drain_batch(
                     layout,
                     &batch[mid..],
-                    _copy_options,
+                    copy_options,
                     verify_client,
                     _signing_key,
                     _jobs,
@@ -997,19 +1113,25 @@ fn drain_batch(
             } else {
                 "retry_wait"
             };
-            layout.return_to_pending(PendingTransition {
-                name,
-                store_path: path,
-                status,
-                reason: &failure.short_reason,
-                conflict,
-                permanent,
-                backoff: !(conflict || permanent),
-                retry_after_at: failure.retry_after_at,
-                base_backoff_secs,
-                max_backoff_secs,
-            });
-            None
+            layout
+                .return_to_pending(PendingTransition {
+                    name,
+                    store_path: path,
+                    status,
+                    reason: &failure.short_reason,
+                    conflict,
+                    permanent,
+                    backoff: !(conflict || permanent),
+                    retry_after_at: failure.retry_after_at,
+                    base_backoff_secs,
+                    max_backoff_secs,
+                })
+                .map_err(|error| {
+                    Error::runtime(format!(
+                        "persisting retry state for queued path {name}: {error}"
+                    ))
+                })?;
+            Ok(None)
         }
     }
 }
@@ -1021,21 +1143,28 @@ fn defer_batch_for_retry_after(
     deadline_at: u64,
     base_backoff_secs: u64,
     max_backoff_secs: u64,
-) {
+) -> Result<(), Error> {
     for (name, store_path) in batch {
-        layout.return_to_pending(PendingTransition {
-            name,
-            store_path,
-            status: "retry_wait",
-            reason,
-            conflict: false,
-            permanent: false,
-            backoff: true,
-            retry_after_at: Some(deadline_at),
-            base_backoff_secs,
-            max_backoff_secs,
-        });
+        layout
+            .return_to_pending(PendingTransition {
+                name,
+                store_path,
+                status: "retry_wait",
+                reason,
+                conflict: false,
+                permanent: false,
+                backoff: true,
+                retry_after_at: Some(deadline_at),
+                base_backoff_secs,
+                max_backoff_secs,
+            })
+            .map_err(|error| {
+                Error::runtime(format!(
+                    "persisting retry state for queued path {name}: {error}"
+                ))
+            })?;
     }
+    Ok(())
 }
 
 fn check_cache_reachable(base_url: &HttpUrl, store_dir: &Path, client: &DestinationClient) -> bool {
@@ -1515,14 +1644,19 @@ mod tests {
     }
 
     #[test]
-    fn server_retry_after_deadline_is_persisted_without_retrying_the_batch() {
+    fn server_retry_after_deadline_is_persisted_for_batch_and_blocks_unclaimed_roots() {
         let tmp = tempdir().unwrap();
         let l = layout(tmp.path());
         l.ensure_dirs().unwrap();
         let store_path = make_output(&l.store_dir, 900, "retry-after-overflow");
         let second_path = make_output(&l.store_dir, 901, "also-deferred");
+        let unclaimed_path = make_output(&l.store_dir, 902, "shared-dependency-root");
         l.enqueue_paths(
-            &[store_path.clone(), second_path.clone()],
+            &[
+                store_path.clone(),
+                second_path.clone(),
+                unclaimed_path.clone(),
+            ],
             "system",
             None,
             None,
@@ -1532,22 +1666,9 @@ mod tests {
             basename(&store_path).to_owned(),
             basename(&second_path).to_owned(),
         ];
+        let unclaimed_name = basename(&unclaimed_path).to_owned();
         let claimed = l.claim_items(&names);
-        let opts = NativeCopyOptions {
-            target: "http://127.0.0.1:1".parse().unwrap(),
-            netrc_file: None,
-            insecure_http: true,
-            destination_narinfo: super::super::DestinationNarinfoPolicy::ReuseExisting,
-            destination_keys: None,
-            verify_nar: false,
-            verify_claims: false,
-            ignore_conflicts: false,
-            compression: narjar::object::WireEncoding::Raw,
-            timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
-            response_timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
-            trusted_upstreams: super::super::TrustedUpstreams::from_configuration(&[], &[])
-                .unwrap(),
-        };
+        let opts = test_copy_options();
         let dummy_client = DestinationClient::new(&opts).unwrap();
         let mut push_attempts = 0;
         let mut reachability_checks = 0;
@@ -1575,6 +1696,7 @@ mod tests {
                 true
             },
         )
+        .expect("retry metadata should be persisted")
         .expect("a future server deadline should defer the batch");
 
         assert_eq!(deferral.deadline_at, u64::MAX);
@@ -1593,6 +1715,85 @@ mod tests {
             let restored: QueueItem = serde_json::from_str(&stored).unwrap();
             assert_eq!(restored.next_retry_at, u64::MAX);
         }
+
+        let next_drain = layout(tmp.path());
+        next_drain
+            .save_destination_retry_after_at(opts.target.as_str(), unix_now().saturating_add(1))
+            .unwrap();
+        assert_eq!(
+            next_drain
+                .destination_retry_after_at(opts.target.as_str(), unix_now())
+                .unwrap(),
+            Some(u64::MAX),
+            "a later failure must not shorten a saved destination deadline"
+        );
+        assert!(
+            next_drain
+                .eligible_items(opts.target.as_str(), unix_now(), &BTreeSet::new())
+                .unwrap()
+                .is_empty(),
+            "a later drain must honor the persisted destination deadline for unclaimed roots"
+        );
+        assert_eq!(
+            next_drain
+                .eligible_items("http://another-cache:1", unix_now(), &BTreeSet::new())
+                .unwrap()
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>(),
+            vec![unclaimed_name],
+            "the cooldown is scoped to the destination that returned Retry-After"
+        );
+    }
+
+    #[test]
+    fn retry_metadata_write_failure_keeps_the_root_claimed_and_propagates() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let store_path = make_output(&l.store_dir, 903, "retry-write-failure");
+        let name = basename(&store_path).to_owned();
+        l.enqueue_paths(std::slice::from_ref(&store_path), "system", None, None)
+            .unwrap();
+        let claimed = l.claim_items(std::slice::from_ref(&name));
+        assert_eq!(claimed.len(), 1);
+
+        fs::remove_file(l.item_file(&name)).unwrap();
+        fs::create_dir(l.item_file(&name)).unwrap();
+        let opts = test_copy_options();
+        let client = DestinationClient::new(&opts).unwrap();
+        let result = drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &client,
+            None,
+            std::num::NonZeroUsize::new(1).unwrap(),
+            1,
+            60,
+            &mut |_| {
+                Err(PushBatchFailure {
+                    kind: PushFailureKind::Transient,
+                    short_reason: "http_503_service_unavailable".to_owned(),
+                    message: "HTTP 503 Service Unavailable".to_owned(),
+                    retry_after_at: Some(u64::MAX),
+                })
+            },
+            &mut |_| true,
+        );
+
+        assert!(
+            result.is_err(),
+            "metadata write errors must reach the drain"
+        );
+        assert!(l.claimed_dir().join(&name).exists());
+        assert!(!l.pending_dir().join(&name).exists());
+        assert_eq!(
+            l.destination_retry_after_at(opts.target.as_str(), unix_now())
+                .unwrap(),
+            Some(u64::MAX),
+            "the destination cooldown is persisted before any claimed root becomes eligible"
+        );
     }
 
     #[test]
@@ -1639,6 +1840,24 @@ mod tests {
             roots_dir: dir.join("roots"),
             state_dir: dir.join("state"),
             store_dir: store,
+        }
+    }
+
+    fn test_copy_options() -> NativeCopyOptions {
+        NativeCopyOptions {
+            target: "http://127.0.0.1:1".parse().unwrap(),
+            netrc_file: None,
+            insecure_http: true,
+            destination_narinfo: super::super::DestinationNarinfoPolicy::ReuseExisting,
+            destination_keys: None,
+            verify_nar: false,
+            verify_claims: false,
+            ignore_conflicts: false,
+            compression: narjar::object::WireEncoding::Raw,
+            timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            response_timeout_seconds: std::num::NonZeroU64::new(2).unwrap(),
+            trusted_upstreams: super::super::TrustedUpstreams::from_configuration(&[], &[])
+                .unwrap(),
         }
     }
 

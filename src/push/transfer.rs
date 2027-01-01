@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(
             retry_after_delay_at("Wed, 21 Oct 2015 07:29:01 GMT", now),
             RetryAfter::BeyondClientWait {
-                deadline_at: 1_445_412_531,
+                deadline_at: 1_445_412_541,
             }
         );
 
