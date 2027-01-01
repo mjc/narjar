@@ -1879,7 +1879,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.1, "tracker is full");
 
-        // After p1 expires, its packages are reclaimed and p2 can grow.
+        // Both p1 and the unannounced p2 expire, so a new p2 delta can fit.
         let later = now + PEER_TTL + Duration::from_secs(1);
         tracker
             .delta_with_limits(&json!({"peer_id":"p2","added":[h1, h2]}), later, 10, 3)
@@ -1887,6 +1887,7 @@ mod tests {
         let state = tracker.lock();
         assert!(!state.local_peers.contains_key("p1"));
         assert!(!state.local_packages.contains_key("p1"));
-        assert_eq!(state.total_packages, 3);
+        assert_eq!(state.total_packages, 2);
+        assert!(!state.local_packages["p2"].contains(&super::StoreHash::parse(h3).unwrap()));
     }
 }

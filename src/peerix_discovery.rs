@@ -451,42 +451,65 @@ fn tracker_peers(
     timeout: Duration,
 ) -> Result<Vec<EndpointAddr>, String> {
     let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
+    let mut last_error = None;
+    let mut succeeded = false;
     for tracker in trackers {
-        let find = tracker.endpoint(&["find", hash]);
-        let peers = get_json(find.as_str(), timeout)?;
-        let Some(providers) = peers.get("providers").and_then(Value::as_array) else {
-            continue;
-        };
-        if providers.len() > MAX_TRACKER_PEERS {
-            return Err("peerix tracker returned too many providers".to_owned());
-        }
-        let wanted: BTreeSet<&str> = providers
-            .iter()
-            .filter_map(|peer| peer.get("peer_id").and_then(Value::as_str))
-            .collect();
-        if wanted.is_empty() {
-            continue;
-        }
-        let iroh = tracker.endpoint(&["iroh", "peers"]);
-        let list = get_json(iroh.as_str(), timeout)?;
-        let Some(rows) = list.get("peers").and_then(Value::as_array) else {
-            continue;
-        };
-        if rows.len() > MAX_TRACKER_PEERS {
-            return Err("peerix tracker returned too many peers".to_owned());
-        }
-        for row in rows {
-            let Some(peer_id) = row.get("peer_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if !wanted.contains(peer_id) {
-                continue;
+        match tracker_peers_one(tracker, hash, timeout) {
+            Ok(peers) => {
+                succeeded = true;
+                for addr in peers {
+                    by_id.insert(addr.id.to_string(), addr);
+                }
             }
-            let Some(addr) = parse_endpoint_addr(row) else {
-                continue;
-            };
-            by_id.insert(addr.id.to_string(), addr);
+            Err(error) => last_error = Some(error),
         }
+    }
+    if !succeeded && let Some(error) = last_error {
+        return Err(error);
+    }
+    Ok(by_id.into_values().collect())
+}
+
+fn tracker_peers_one(
+    tracker: &HttpUrl,
+    hash: &str,
+    timeout: Duration,
+) -> Result<Vec<EndpointAddr>, String> {
+    let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
+    let find = tracker.endpoint(&["find", hash]);
+    let peers = get_json(find.as_str(), timeout)?;
+    let Some(providers) = peers.get("providers").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if providers.len() > MAX_TRACKER_PEERS {
+        return Err("peerix tracker returned too many providers".to_owned());
+    }
+    let wanted: BTreeSet<&str> = providers
+        .iter()
+        .filter_map(|peer| peer.get("peer_id").and_then(Value::as_str))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let iroh = tracker.endpoint(&["iroh", "peers"]);
+    let list = get_json(iroh.as_str(), timeout)?;
+    let Some(rows) = list.get("peers").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    if rows.len() > MAX_TRACKER_PEERS {
+        return Err("peerix tracker returned too many peers".to_owned());
+    }
+    for row in rows {
+        let Some(peer_id) = row.get("peer_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !wanted.contains(peer_id) {
+            continue;
+        }
+        let Some(addr) = parse_endpoint_addr(row) else {
+            continue;
+        };
+        by_id.insert(addr.id.to_string(), addr);
     }
     Ok(by_id.into_values().collect())
 }
@@ -568,6 +591,37 @@ fn register_endpoint(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unavailable_tracker_does_not_hide_later_tracker() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = b"{\"providers\":[]}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let bad = "http://127.0.0.1:9".parse().unwrap();
+        let good = format!("http://{address}").parse().unwrap();
+        assert!(
+            tracker_peers(
+                &[bad, good],
+                "00000000000000000000000000000000",
+                Duration::from_secs(2)
+            )
+            .is_ok()
+        );
+        worker.join().unwrap();
+    }
 
     #[test]
     fn registration_announces_endpoint_and_offered_hashes() {
