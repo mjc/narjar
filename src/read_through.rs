@@ -464,6 +464,18 @@ impl ReadThroughSource {
                 upstream.keys = Arc::clone(&keys);
             }
         }
+        let recovery_keys: std::collections::BTreeSet<_> = keys.encoded_keys().collect();
+        if settings
+            .upstreams
+            .iter()
+            .flat_map(|upstream| upstream.keys.encoded_keys())
+            .any(|key| !recovery_keys.contains(&key))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "every upstream key must also be present in the cache recovery trust file",
+            ));
+        }
         if settings.timeout.is_zero()
             || settings.fill_timeout.is_zero()
             || Instant::now().checked_add(settings.timeout).is_none()

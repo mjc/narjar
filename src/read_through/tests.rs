@@ -505,6 +505,26 @@ fn empty_trust_is_rejected_before_any_fill() {
 }
 
 #[test]
+fn upstream_key_missing_from_recovery_trust_is_rejected() {
+    let mut config = settings("https://example.test".parse().unwrap());
+    config.upstreams[0].keys = Arc::new(
+        TrustedPublicKeys::parse(&format!(
+            "other:{}",
+            BASE64.encode(other_signing_key().verifying_key().as_bytes())
+        ))
+        .unwrap(),
+    );
+    let result = ReadThroughSource::new(config, trusted_keys(), NarUploadPolicy::new(4096, 0));
+    assert!(
+        result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("recovery trust file")
+    );
+}
+
+#[test]
 fn each_upstream_uses_only_its_own_signature_keys_and_falls_through_in_order() {
     let fixture = Fixture::new();
     let wrong_metadata = String::from_utf8(fixture.metadata(
