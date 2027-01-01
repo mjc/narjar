@@ -973,7 +973,15 @@ impl MdnsCatalog {
                 host.socket()
                     .is_some_and(|addr| !matches_listener_address(addr, &listeners))
             })
-            .cloned()
+            .map(|host| {
+                let mut host = host.clone();
+                host.name = format!(
+                    "{}@{}",
+                    host.name,
+                    host.socket().expect("socket filtered above")
+                );
+                host
+            })
             .collect()
     }
 
@@ -4823,6 +4831,24 @@ mod tests {
         assert_eq!(peer.hosts[0].socket().unwrap().port(), 9722);
         assert!(AdvertisedMeshPeer::try_from(&advertisement("peer", "203.0.113.9")).is_err());
         assert!(AdvertisedMeshPeer::try_from(&advertisement("peer", "127.0.0.1")).is_err());
+    }
+
+    #[test]
+    fn discovered_addresses_have_independent_connection_and_backoff_keys() {
+        let catalog = MdnsCatalog::new(
+            Arc::new(Mutex::new(BTreeSet::new())),
+            None,
+            "127.0.0.1:9740".parse().unwrap(),
+            true,
+        );
+        locked(&catalog.mesh_peers).insert(
+            "peer".into(),
+            vec![host("peer=192.168.1.9:9722"), host("peer=100.64.0.9:9722")],
+        );
+        let candidates = catalog.mesh_candidates(b"self");
+        assert_eq!(candidates.len(), 2);
+        assert_ne!(candidates[0].name(), candidates[1].name());
+        assert!(catalog.mesh_candidates(b"peer").is_empty());
     }
 
     #[test]
