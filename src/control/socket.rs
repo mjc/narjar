@@ -13,6 +13,8 @@ use crate::cache::filesystem::{open_directory, open_directory_at};
 
 pub(super) use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 
+const FULL_BACKLOG_RETRY_DELAY: Duration = Duration::from_millis(10);
+
 pub(super) fn accept(listener: &Listener) -> io::Result<Stream> {
     listener.accept().map(|(connection, _)| connection)
 }
@@ -171,7 +173,7 @@ fn attempt_socket_connection(
         }
         Err(rustix::io::Errno::AGAIN) => {
             // A full Unix backlog can require retrying connect rather than polling this socket.
-            let retry_pause = crate::retry::randomized_delay(Duration::from_millis(10));
+            let retry_pause = crate::retry::randomized_delay(FULL_BACKLOG_RETRY_DELAY);
             std::thread::sleep(remaining.min(retry_pause));
             Ok(ConnectionAttempt::Retry)
         }

@@ -2,7 +2,7 @@ use std::{
     io::{self, Read},
     ops::Range,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use ureq::{Agent, AsSendBody, RequestBuilder, http::StatusCode};
@@ -11,7 +11,13 @@ use super::PushError;
 use crate::http_url::HttpUrl;
 
 const MAX_REDIRECTS: usize = 10;
-const MAX_RETRY_AFTER_SECONDS: u64 = 60;
+const MAX_RETRY_AFTER_WAIT: Duration = Duration::from_secs(60);
+const RETRY_AFTER_JITTER: Duration = Duration::from_millis(250);
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_EXPONENTIAL_RETRY_DELAY: Duration = Duration::from_millis(6400);
+const STATUS_RETRIES: usize = 2;
+const GATEWAY_RETRIES: usize = 7;
+const TRANSPORT_RETRIES: usize = 2;
 const MAX_IGNORED_RESPONSE_BODY_BYTES: u64 = 64 * 1024;
 
 type Response = ureq::http::Response<ureq::Body>;
@@ -38,9 +44,11 @@ struct RetryState {
 impl RetryState {
     fn new(kind: RequestKind) -> Self {
         let (status, gateway, transport) = match kind {
-            RequestKind::Get(LookupPurpose::Destination) | RequestKind::Head => (2, 7, 2),
+            RequestKind::Get(LookupPurpose::Destination) | RequestKind::Head => {
+                (STATUS_RETRIES, GATEWAY_RETRIES, TRANSPORT_RETRIES)
+            }
             RequestKind::Get(LookupPurpose::UpstreamProbe) => (0, 0, 0),
-            RequestKind::Put => (2, 2, 0),
+            RequestKind::Put => (STATUS_RETRIES, STATUS_RETRIES, 0),
         };
         Self {
             status: 0..status,
@@ -62,10 +70,14 @@ impl RetryState {
                     | StatusCode::GATEWAY_TIMEOUT => self.status.next()?,
                     _ => return None,
                 };
-                (
-                    attempt,
-                    response_header(response, "Retry-After").and_then(retry_after_delay),
-                )
+                let retry_after = match response_header(response, "Retry-After")
+                    .map(|value| retry_after_delay_at(value, SystemTime::now()))
+                {
+                    Some(RetryAfter::Delay(delay)) => Some(delay),
+                    Some(RetryAfter::BeyondClientWait) => return None,
+                    Some(RetryAfter::Invalid) | None => None,
+                };
+                (attempt, retry_after)
             }
             Err(_) => (self.transport.next()?, None),
         };
@@ -121,25 +133,230 @@ impl RequestKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RetryAfter {
+    Delay(Duration),
+    BeyondClientWait,
+    Invalid,
+}
+
 pub(super) fn retry_after_delay(value: &str) -> Option<Duration> {
-    let seconds = value.trim().parse::<u64>().ok()?;
-    // Keep the existing one-minute client wait bound even if a server asks
-    // for a longer delay; callers can retry on a later invocation.
-    Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)))
+    match retry_after_delay_at(value, SystemTime::now()) {
+        RetryAfter::Delay(delay) => Some(delay),
+        RetryAfter::BeyondClientWait => Some(MAX_RETRY_AFTER_WAIT),
+        RetryAfter::Invalid => None,
+    }
+}
+
+fn retry_after_delay_at(value: &str, now: SystemTime) -> RetryAfter {
+    let value = value.trim();
+    let delay = if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        match value.parse::<u64>() {
+            Ok(seconds) => Duration::from_secs(seconds),
+            Err(_) => return RetryAfter::BeyondClientWait,
+        }
+    } else if let Some(retry_at) = parse_http_date(value, now) {
+        retry_at.duration_since(now).unwrap_or_default()
+    } else {
+        return RetryAfter::Invalid;
+    };
+
+    if delay > MAX_RETRY_AFTER_WAIT {
+        RetryAfter::BeyondClientWait
+    } else {
+        RetryAfter::Delay(delay)
+    }
 }
 
 fn retry_delay(retry: usize, retry_after: Option<Duration>) -> Duration {
-    let multiplier = 1u64 << retry.min(6);
-    let exponential = Duration::from_millis(100 * multiplier);
+    let retry_index = u32::try_from(retry).unwrap_or(u32::MAX);
+    let exponential = crate::retry::exponential_delay(
+        retry_index,
+        INITIAL_RETRY_DELAY,
+        MAX_EXPONENTIAL_RETRY_DELAY,
+    );
     match retry_after {
         Some(minimum) => crate::retry::randomized_delay_after(
             minimum,
             minimum
-                .saturating_add(Duration::from_millis(250))
-                .min(Duration::from_secs(MAX_RETRY_AFTER_SECONDS)),
+                .saturating_add(RETRY_AFTER_JITTER)
+                .min(MAX_RETRY_AFTER_WAIT),
         ),
         None => crate::retry::randomized_delay(exponential),
     }
+}
+
+fn parse_http_date(value: &str, now: SystemTime) -> Option<SystemTime> {
+    if let Some((weekday, rest)) = value.split_once(", ") {
+        parse_weekday(weekday)?;
+        let fields = rest.split_whitespace().collect::<Vec<_>>();
+        if weekday.len() == 3 {
+            let [day, month, year, time, zone] = fields.as_slice() else {
+                return None;
+            };
+            if *zone != "GMT" {
+                return None;
+            }
+            let (hour, minute, second) = parse_http_time(time)?;
+            return http_timestamp(
+                parse_fixed_year(year)?,
+                parse_month(month)?,
+                parse_digits(day, 2, 2)?,
+                hour,
+                minute,
+                second,
+            );
+        }
+
+        let [date, time, zone] = fields.as_slice() else {
+            return None;
+        };
+        if *zone != "GMT" {
+            return None;
+        }
+        let mut date_fields = date.split('-');
+        let day = parse_digits(date_fields.next()?, 2, 2)?;
+        let month = parse_month(date_fields.next()?)?;
+        let short_year = parse_digits(date_fields.next()?, 2, 2)?;
+        if date_fields.next().is_some() {
+            return None;
+        }
+        let current_year = year_at(now)?;
+        let mut year = current_year / 100 * 100 + short_year;
+        if year > current_year.saturating_add(50) {
+            year = year.saturating_sub(100);
+        }
+        let (hour, minute, second) = parse_http_time(time)?;
+        return http_timestamp(year, month, day, hour, minute, second);
+    }
+
+    let fields = value.split_whitespace().collect::<Vec<_>>();
+    let [weekday, month, day, time, year] = fields.as_slice() else {
+        return None;
+    };
+    parse_weekday(weekday)?;
+    let (hour, minute, second) = parse_http_time(time)?;
+    http_timestamp(
+        parse_fixed_year(year)?,
+        parse_month(month)?,
+        parse_digits(day, 1, 2)?,
+        hour,
+        minute,
+        second,
+    )
+}
+
+fn parse_weekday(value: &str) -> Option<()> {
+    match value {
+        "Sun" | "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" => Some(()),
+        "Sunday" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" => {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn parse_month(value: &str) -> Option<u32> {
+    match value {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_digits(value: &str, minimum_width: usize, maximum_width: usize) -> Option<u32> {
+    if !(minimum_width..=maximum_width).contains(&value.len())
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+fn parse_fixed_year(value: &str) -> Option<u32> {
+    let year = parse_digits(value, 4, 4)?;
+    (1601..=9999).contains(&year).then_some(year)
+}
+
+fn parse_http_time(value: &str) -> Option<(u32, u32, u32)> {
+    let mut fields = value.split(':');
+    let hour = parse_digits(fields.next()?, 2, 2)?;
+    let minute = parse_digits(fields.next()?, 2, 2)?;
+    let second = parse_digits(fields.next()?, 2, 2)?;
+    if fields.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn http_timestamp(
+    year: u32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> Option<SystemTime> {
+    if !(1601..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        2 if leap_year => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(i64::from(year), month, day);
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour * 3600 + minute * 60 + second))?;
+    let duration = Duration::from_secs(seconds.unsigned_abs());
+    if seconds >= 0 {
+        UNIX_EPOCH.checked_add(duration)
+    } else {
+        UNIX_EPOCH.checked_sub(duration)
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - (if month <= 2 { 1 } else { 0 });
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn year_at(time: SystemTime) -> Option<u32> {
+    let days = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs() / 86_400).ok()?,
+        Err(error) => -i64::try_from(error.duration().as_secs() / 86_400).ok()?,
+    };
+    let shifted_days = days.checked_add(719_468)?;
+    let era = shifted_days.div_euclid(146_097);
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_part = (5 * day_of_year + 2) / 153;
+    let month = month_part + if month_part < 10 { 3 } else { -9 };
+    u32::try_from(year + (if month <= 2 { 1 } else { 0 })).ok()
 }
 
 fn response_header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {
@@ -342,6 +559,65 @@ mod tests {
     use super::*;
 
     const DESTINATION_GET: RequestKind = RequestKind::Get(LookupPurpose::Destination);
+
+    #[test]
+    fn retry_after_accepts_delta_seconds_and_all_http_date_forms() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470);
+        for value in [
+            "10",
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wednesday, 21-Oct-15 07:28:00 GMT",
+            "Wed Oct 21 07:28:00 2015",
+        ] {
+            assert_eq!(
+                retry_after_delay_at(value, now),
+                RetryAfter::Delay(Duration::from_secs(10)),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            retry_after_delay_at("Wed, 21 Oct 2015 07:27:49 GMT", now),
+            RetryAfter::Delay(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_after_delay_at("60", now),
+            RetryAfter::Delay(MAX_RETRY_AFTER_WAIT)
+        );
+        assert_eq!(retry_after_delay_at("not a date", now), RetryAfter::Invalid);
+    }
+
+    #[test]
+    fn retry_after_rfc850_year_uses_the_fifty_year_interpretation_rule() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_798_761_600);
+        assert_eq!(
+            retry_after_delay_at("Sunday, 06-Nov-94 08:49:37 GMT", now),
+            RetryAfter::Delay(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn retry_after_beyond_the_client_wait_budget_stops_the_current_retry_loop() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_445_412_470);
+        assert_eq!(
+            retry_after_delay_at("61", now),
+            RetryAfter::BeyondClientWait
+        );
+        assert_eq!(
+            retry_after_delay_at("Wed, 21 Oct 2015 07:29:01 GMT", now),
+            RetryAfter::BeyondClientWait
+        );
+
+        let mut retries = RetryState::new(DESTINATION_GET);
+        let mut response = response(503, "");
+        response
+            .headers_mut()
+            .insert("Retry-After", ureq::http::HeaderValue::from_static("61"));
+        assert_eq!(retries.delay_for(&Ok(response)), None);
+        assert_eq!(
+            retry_delay(0, Some(MAX_RETRY_AFTER_WAIT)),
+            MAX_RETRY_AFTER_WAIT
+        );
+    }
 
     #[test]
     fn optional_upstream_probes_never_retry_service_or_transport_failures() {

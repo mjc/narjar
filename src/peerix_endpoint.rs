@@ -7,7 +7,9 @@
 //! a fallback, and tests bind loopback with that fallback removed.
 
 use std::{
+    fmt::Display,
     fs::{self, OpenOptions},
+    future::Future,
     io::{self, Seek, SeekFrom, Write},
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -44,6 +46,46 @@ const LAN_HTTP_REQUEST_LIMIT: usize = 8 * 1024;
 const LAN_HTTP_MAX_CONNECTIONS: usize = 32;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+enum PeerFetchError {
+    Peer(String),
+    Consumer(String),
+}
+
+impl PeerFetchError {
+    fn peer(error: impl Display) -> Self {
+        Self::Peer(error.to_string())
+    }
+
+    fn consumer(error: impl Display) -> Self {
+        Self::Consumer(error.to_string())
+    }
+}
+
+async fn with_peer_backoff<K, T>(
+    backoff: &PeerBackoff<K>,
+    peer: K,
+    attempt: impl Future<Output = Result<T, PeerFetchError>>,
+) -> Result<T, String>
+where
+    K: Clone + Display + Ord,
+{
+    if backoff.is_backed_off(&peer) {
+        return Err(format!("peer {peer} is backed off"));
+    }
+    match attempt.await {
+        Ok(value) => {
+            backoff.clear(&peer);
+            Ok(value)
+        }
+        Err(PeerFetchError::Peer(error)) => {
+            backoff.record_failure(peer);
+            Err(error)
+        }
+        Err(PeerFetchError::Consumer(error)) => Err(error),
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointSettings {
@@ -95,19 +137,12 @@ impl PeerEndpoint {
         addr: &EndpointAddr,
         hash: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        if self.is_backed_off(addr.id) {
-            return Err(format!("peer {} is backed off", addr.id));
-        }
-        match fetch_narinfo(&self.endpoint, addr, hash, self.stall_timeout).await {
-            Ok(body) => {
-                self.clear_backoff(addr.id);
-                Ok(body)
-            }
-            Err(error) => {
-                self.record_failure(addr.id);
-                Err(error)
-            }
-        }
+        let attempt = async {
+            fetch_narinfo(&self.endpoint, addr, hash, self.stall_timeout)
+                .await
+                .map_err(PeerFetchError::Peer)
+        };
+        with_peer_backoff(&self.backoff, addr.id, attempt).await
     }
 
     /// Ask peers until one returns a narinfo. A backed-off peer is skipped.
@@ -163,28 +198,15 @@ impl PeerEndpoint {
         expected: NarIdentity,
         output: &mut W,
     ) -> Result<(), String> {
-        if self.is_backed_off(addr.id) {
-            return Err(format!("peer {} is backed off", addr.id));
-        }
-        match fetch_nar(
+        let attempt = fetch_nar(
             &self.endpoint,
             addr,
             query,
             expected,
             output,
             self.stall_timeout,
-        )
-        .await
-        {
-            Ok(()) => {
-                self.clear_backoff(addr.id);
-                Ok(())
-            }
-            Err(error) => {
-                self.record_failure(addr.id);
-                Err(error)
-            }
-        }
+        );
+        with_peer_backoff(&self.backoff, addr.id, attempt).await
     }
 
     fn bind(
@@ -262,14 +284,6 @@ impl PeerEndpoint {
 
     fn is_backed_off(&self, id: EndpointId) -> bool {
         self.backoff.is_backed_off(&id)
-    }
-
-    fn clear_backoff(&self, id: EndpointId) {
-        self.backoff.clear(&id);
-    }
-
-    fn record_failure(&self, id: EndpointId) {
-        self.backoff.record_failure(id);
     }
 }
 
@@ -795,32 +809,36 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
     expected: NarIdentity,
     output: &mut W,
     stall_timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), PeerFetchError> {
     let connection = tokio::time::timeout(stall_timeout, endpoint.connect(addr.clone(), NAR_ALPN))
         .await
-        .map_err(|_| format!("peerix NAR connection to {} stalled", addr.id))?
-        .map_err(|error| format!("cannot connect to {} for a NAR: {error}", addr.id))?;
+        .map_err(|_| PeerFetchError::peer(format!("peerix NAR connection to {} stalled", addr.id)))?
+        .map_err(|error| {
+            PeerFetchError::peer(format!("cannot connect to {} for a NAR: {error}", addr.id))
+        })?;
     let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
-        .map_err(|_| format!("opening a NAR stream to {} stalled", addr.id))?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| PeerFetchError::peer(format!("opening a NAR stream to {} stalled", addr.id)))?
+        .map_err(PeerFetchError::peer)?;
     tokio::time::timeout(stall_timeout, send.write_all(query.trim().as_bytes()))
         .await
-        .map_err(|_| format!("writing a NAR request to {} stalled", addr.id))?
-        .map_err(|error| error.to_string())?;
-    send.finish().map_err(|error| error.to_string())?;
+        .map_err(|_| PeerFetchError::peer(format!("writing a NAR request to {} stalled", addr.id)))?
+        .map_err(PeerFetchError::peer)?;
+    send.finish().map_err(PeerFetchError::peer)?;
     let mut length = [0_u8; 8];
     tokio::time::timeout(stall_timeout, recv.read_exact(&mut length))
         .await
-        .map_err(|_| format!("peerix NAR length from {} stalled", addr.id))?
-        .map_err(|error| format!("peer {} closed the NAR stream: {error}", addr.id))?;
+        .map_err(|_| PeerFetchError::peer(format!("peerix NAR length from {} stalled", addr.id)))?
+        .map_err(|error| {
+            PeerFetchError::peer(format!("peer {} closed the NAR stream: {error}", addr.id))
+        })?;
     let mut remaining = u64::from_be_bytes(length);
     if remaining != expected.size().get() {
-        return Err(format!(
+        return Err(PeerFetchError::peer(format!(
             "peer {} declared NAR size {remaining}, expected {}",
             addr.id,
             expected.size().get()
-        ));
+        )));
     }
     let mut buffer = vec![0_u8; NAR_CHUNK];
     let mut hasher = Sha256::new();
@@ -830,25 +848,44 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
             .min(buffer.len());
         tokio::time::timeout(stall_timeout, recv.read_exact(&mut buffer[..size]))
             .await
-            .map_err(|_| format!("peerix NAR body from {} stalled", addr.id))?
-            .map_err(|error| format!("peer {} ended the NAR early: {error}", addr.id))?;
+            .map_err(|_| PeerFetchError::peer(format!("peerix NAR body from {} stalled", addr.id)))?
+            .map_err(|error| {
+                PeerFetchError::peer(format!("peer {} ended the NAR early: {error}", addr.id))
+            })?;
         hasher.update(&buffer[..size]);
         tokio::time::timeout(stall_timeout, output.write_all(&buffer[..size]))
             .await
-            .map_err(|_| format!("writing peerix NAR from {} stalled", addr.id))?
-            .map_err(|error| format!("cannot write peerix NAR: {error}"))?;
+            .map_err(|_| {
+                PeerFetchError::consumer(format!("writing peerix NAR from {} stalled", addr.id))
+            })?
+            .map_err(|error| {
+                PeerFetchError::consumer(format!("cannot write peerix NAR: {error}"))
+            })?;
         remaining -= size as u64;
     }
     let mut trailing = [0_u8; 1];
     let trailing_count = tokio::time::timeout(stall_timeout, recv.read(&mut trailing))
         .await
-        .map_err(|_| format!("peerix NAR completion from {} stalled", addr.id))?
-        .map_err(|error| format!("cannot finish peerix NAR from {}: {error}", addr.id))?;
+        .map_err(|_| {
+            PeerFetchError::peer(format!("peerix NAR completion from {} stalled", addr.id))
+        })?
+        .map_err(|error| {
+            PeerFetchError::peer(format!(
+                "cannot finish peerix NAR from {}: {error}",
+                addr.id
+            ))
+        })?;
     if trailing_count.is_some_and(|count| count > 0) {
-        return Err(format!("peer {} sent bytes after its NAR", addr.id));
+        return Err(PeerFetchError::peer(format!(
+            "peer {} sent bytes after its NAR",
+            addr.id
+        )));
     }
     if NarHash::from_digest(hasher.finalize().into()) != expected.hash() {
-        return Err(format!("peer {} sent a NAR with the wrong hash", addr.id));
+        return Err(PeerFetchError::peer(format!(
+            "peer {} sent a NAR with the wrong hash",
+            addr.id
+        )));
     }
     Ok(())
 }
@@ -890,6 +927,40 @@ mod tests {
             .enable_all()
             .build()
             .expect("test runtime")
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_local_sink_errors_do_not_poison_peer_backoff() {
+        let backoff = Arc::new(PeerBackoff::<u8>::with_capacity(4));
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let task_backoff = Arc::clone(&backoff);
+        let task = tokio::spawn(async move {
+            with_peer_backoff(task_backoff.as_ref(), 7, async move {
+                started.send(()).expect("test receiver remains open");
+                std::future::pending::<Result<(), PeerFetchError>>().await
+            })
+            .await
+        });
+        wait_started.await.expect("cancelled fetch was polled");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!backoff.is_backed_off(&7));
+
+        let sink_error = with_peer_backoff(backoff.as_ref(), 7, async {
+            Err::<(), _>(PeerFetchError::Consumer("local sink closed".to_owned()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(sink_error, "local sink closed");
+        assert!(!backoff.is_backed_off(&7));
+
+        let peer_error = with_peer_backoff(backoff.as_ref(), 7, async {
+            Err::<(), _>(PeerFetchError::Peer("peer reset the stream".to_owned()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(peer_error, "peer reset the stream");
+        assert!(backoff.is_backed_off(&7));
     }
 
     fn offered_share(bytes: &[u8]) -> (tempfile::TempDir, Arc<ShareIndex>, Vec<u8>) {

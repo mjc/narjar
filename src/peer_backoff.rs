@@ -9,13 +9,46 @@ use std::{
 const DEFAULT_MAX_PEERS: usize = 1024;
 const INITIAL_DELAY: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
-const MAX_EXPONENTIAL_SHIFT: u32 = 6;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
     failures: u32,
     until: Instant,
     touched: u64,
+}
+
+#[derive(Debug)]
+struct BackoffState<K> {
+    entries: BTreeMap<K, Entry>,
+    touch_clock: u64,
+}
+
+impl<K: Ord + Clone> BackoffState<K> {
+    fn touch(&mut self) -> u64 {
+        if self.touch_clock == u64::MAX {
+            self.compact_touch_order();
+        }
+        let touched = self.touch_clock;
+        self.touch_clock += 1;
+        touched
+    }
+
+    fn compact_touch_order(&mut self) {
+        let mut peers = self
+            .entries
+            .iter()
+            .map(|(peer, entry)| (entry.touched, peer.clone()))
+            .collect::<Vec<_>>();
+        peers.sort();
+        for (rank, (_, peer)) in peers.into_iter().enumerate() {
+            self.entries
+                .get_mut(&peer)
+                .expect("the peer remains in the locked backoff state")
+                .touched = u64::try_from(rank).expect("a bounded peer table fits in u64");
+        }
+        self.touch_clock =
+            u64::try_from(self.entries.len()).expect("a bounded peer table fits in u64");
+    }
 }
 
 /// Tracks transient failures without allowing discovered peers to grow memory
@@ -27,9 +60,8 @@ struct Entry {
 /// again. Admission is best-effort because checking does not reserve a slot.
 #[derive(Debug)]
 pub(crate) struct PeerBackoff<K> {
-    entries: Mutex<BTreeMap<K, Entry>>,
+    state: Mutex<BackoffState<K>>,
     max_peers: usize,
-    clock: std::sync::atomic::AtomicU64,
 }
 
 impl<K: Ord + Clone> Default for PeerBackoff<K> {
@@ -41,9 +73,11 @@ impl<K: Ord + Clone> Default for PeerBackoff<K> {
 impl<K: Ord + Clone> PeerBackoff<K> {
     pub(crate) fn with_capacity(max_peers: usize) -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(BackoffState {
+                entries: BTreeMap::new(),
+                touch_clock: 0,
+            }),
             max_peers,
-            clock: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -52,8 +86,8 @@ impl<K: Ord + Clone> PeerBackoff<K> {
     }
 
     fn is_backed_off_at(&self, peer: &K, now: Instant) -> bool {
-        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        match entries.get(peer) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.entries.get(peer) {
             Some(entry) => now < entry.until,
             // Unknown peers are never rejected by a full history cache. The
             // cache bounds retained history; evicting the least recently
@@ -64,40 +98,42 @@ impl<K: Ord + Clone> PeerBackoff<K> {
     }
 
     pub(crate) fn clear(&self, peer: &K) {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .entries
             .remove(peer);
     }
 
     pub(crate) fn record_failure(&self, peer: K) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        self.record_failure_locked(&mut entries, peer, Instant::now(), None);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut state, peer, Instant::now(), None);
     }
 
     #[cfg(test)]
     fn record_failure_at(&self, peer: K, now: Instant) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        self.record_failure_locked(&mut entries, peer, now, None);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut state, peer, now, None);
     }
 
     #[cfg(test)]
     fn record_failure_at_with_delay(&self, peer: K, now: Instant, delay: Duration) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        self.record_failure_locked(&mut entries, peer, now, Some(delay));
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut state, peer, now, Some(delay));
     }
 
     fn record_failure_locked(
         &self,
-        entries: &mut BTreeMap<K, Entry>,
+        state: &mut BackoffState<K>,
         peer: K,
         now: Instant,
         delay: Option<Duration>,
     ) {
-        let touched = self
-            .clock
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(entry) = entries.get_mut(&peer) {
+        if self.max_peers == 0 {
+            return;
+        }
+        let touched = state.touch();
+        if let Some(entry) = state.entries.get_mut(&peer) {
             entry.failures = entry.failures.saturating_add(1);
             let next_until = now
                 + delay.unwrap_or_else(|| {
@@ -108,30 +144,30 @@ impl<K: Ord + Clone> PeerBackoff<K> {
             return;
         }
 
-        if self.max_peers == 0 {
-            return;
-        }
-        if entries.len() >= self.max_peers {
-            let expired = entries
+        if state.entries.len() >= self.max_peers {
+            let expired = state
+                .entries
                 .iter()
                 .filter(|(_, entry)| entry.until <= now)
                 .min_by_key(|(_, entry)| entry.until)
                 .map(|(peer, _)| peer.clone());
             let victim = expired.or_else(|| {
-                entries
+                state
+                    .entries
                     .iter()
                     .min_by_key(|(_, entry)| entry.touched)
                     .map(|(peer, _)| peer.clone())
             });
             if let Some(victim) = victim {
-                entries.remove(&victim);
+                state.entries.remove(&victim);
             }
         }
-        entries.insert(
+        state.entries.insert(
             peer,
             Entry {
                 failures: 1,
-                until: now + delay.unwrap_or_else(|| crate::retry::randomized_delay(INITIAL_DELAY)),
+                until: now
+                    + delay.unwrap_or_else(|| crate::retry::randomized_delay(backoff_delay(1))),
                 touched,
             },
         );
@@ -139,8 +175,7 @@ impl<K: Ord + Clone> PeerBackoff<K> {
 }
 
 fn backoff_delay(failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(MAX_EXPONENTIAL_SHIFT);
-    INITIAL_DELAY.saturating_mul(1_u32 << shift).min(MAX_DELAY)
+    crate::retry::exponential_delay(failures.saturating_sub(1), INITIAL_DELAY, MAX_DELAY)
 }
 
 #[cfg(test)]
@@ -168,8 +203,8 @@ mod tests {
             now + Duration::from_secs(1),
             Duration::from_secs(2),
         );
-        let entries = backoff.entries.lock().unwrap();
-        let entry = entries.get("peer-a").expect("failure entry");
+        let state = backoff.state.lock().unwrap();
+        let entry = state.entries.get("peer-a").expect("failure entry");
         assert_eq!(entry.failures, 2);
         assert!(entry.until >= now + Duration::from_secs(2));
         assert!(entry.until <= now + Duration::from_secs(3));
@@ -185,9 +220,38 @@ mod tests {
             now + Duration::from_secs(1),
             Duration::from_secs(1),
         );
-        let entry = backoff.entries.lock().unwrap();
-        assert_eq!(entry.get("a").unwrap().until, now + Duration::from_secs(20));
-        assert_eq!(entry.get("a").unwrap().failures, 2);
+        let state = backoff.state.lock().unwrap();
+        assert_eq!(
+            state.entries.get("a").unwrap().until,
+            now + Duration::from_secs(20)
+        );
+        assert_eq!(state.entries.get("a").unwrap().failures, 2);
+    }
+
+    #[test]
+    fn saturated_failure_count_does_not_wrap_or_shorten_its_deadline() {
+        let backoff = PeerBackoff::with_capacity(1);
+        let now = Instant::now();
+        backoff.record_failure_at_with_delay("a", now, Duration::from_secs(20));
+        backoff
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .get_mut("a")
+            .unwrap()
+            .failures = u32::MAX;
+
+        backoff.record_failure_at_with_delay(
+            "a",
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+
+        let state = backoff.state.lock().unwrap();
+        let entry = state.entries.get("a").unwrap();
+        assert_eq!(entry.failures, u32::MAX);
+        assert_eq!(entry.until, now + Duration::from_secs(20));
     }
 
     #[test]
@@ -197,7 +261,7 @@ mod tests {
         backoff.record_failure_at_with_delay("peer-a", now, INITIAL_DELAY);
         backoff.record_failure_at_with_delay("peer-b", now, INITIAL_DELAY);
         assert!(backoff.is_backed_off_at(&"peer-b", now));
-        assert_eq!(backoff.entries.lock().unwrap().len(), 1);
+        assert_eq!(backoff.state.lock().unwrap().entries.len(), 1);
 
         backoff.clear(&"peer-b");
         assert!(!backoff.is_backed_off_at(&"peer-b", now));
@@ -222,12 +286,12 @@ mod tests {
         assert!(!backoff.is_backed_off_at(&"a", later));
         assert!(!backoff.is_backed_off_at(&"new", later));
         backoff.record_failure_at("new", later);
-        let entries = backoff.entries.lock().unwrap();
-        assert_eq!(entries.len(), 3);
-        assert!(!entries.contains_key("a"));
-        assert!(entries.contains_key("b"));
-        assert!(entries.contains_key("c"));
-        assert!(entries.contains_key("new"));
+        let state = backoff.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 3);
+        assert!(!state.entries.contains_key("a"));
+        assert!(state.entries.contains_key("b"));
+        assert!(state.entries.contains_key("c"));
+        assert!(state.entries.contains_key("new"));
     }
 
     #[test]
@@ -237,9 +301,10 @@ mod tests {
         backoff.record_failure_at_with_delay("a", now, INITIAL_DELAY);
         assert!(!backoff.is_backed_off_at(&"b", now));
         backoff.record_failure_at_with_delay("b", now, INITIAL_DELAY);
-        assert_eq!(backoff.entries.lock().unwrap().len(), 1);
-        assert!(!backoff.entries.lock().unwrap().contains_key("a"));
-        assert!(backoff.entries.lock().unwrap().contains_key("b"));
+        let state = backoff.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 1);
+        assert!(!state.entries.contains_key("a"));
+        assert!(state.entries.contains_key("b"));
     }
 
     #[test]
@@ -253,10 +318,10 @@ mod tests {
             now + Duration::from_secs(2),
             Duration::from_secs(1),
         );
-        let entries = backoff.entries.lock().unwrap();
-        assert!(!entries.contains_key("expired"));
-        assert!(entries.contains_key("active"));
-        assert!(entries.contains_key("new"));
+        let state = backoff.state.lock().unwrap();
+        assert!(!state.entries.contains_key("expired"));
+        assert!(state.entries.contains_key("active"));
+        assert!(state.entries.contains_key("new"));
     }
 
     #[test]
@@ -269,8 +334,34 @@ mod tests {
                 scope.spawn(move || backoff.record_failure_at_with_delay(peer, now, INITIAL_DELAY));
             }
         });
-        let entries = backoff.entries.lock().unwrap();
-        assert_eq!(entries.len(), 8);
-        assert!(entries.values().all(|entry| entry.failures == 1));
+        let state = backoff.state.lock().unwrap();
+        assert_eq!(state.entries.len(), 8);
+        assert!(state.entries.values().all(|entry| entry.failures == 1));
+    }
+
+    #[test]
+    fn saturated_touch_clock_compacts_recency_without_changing_eviction_order() {
+        let backoff = PeerBackoff::with_capacity(2);
+        let now = Instant::now();
+        backoff.record_failure_at_with_delay("older", now, INITIAL_DELAY);
+        backoff.record_failure_at_with_delay("newer", now, INITIAL_DELAY);
+        backoff.state.lock().unwrap().touch_clock = u64::MAX;
+
+        backoff.record_failure_at_with_delay("newer", now, INITIAL_DELAY);
+        backoff.record_failure_at_with_delay("admitted", now, INITIAL_DELAY);
+
+        let state = backoff.state.lock().unwrap();
+        assert!(!state.entries.contains_key("older"));
+        assert!(state.entries.contains_key("newer"));
+        assert!(state.entries.contains_key("admitted"));
+        assert!(state.touch_clock < u64::MAX);
+    }
+
+    #[test]
+    fn zero_capacity_never_retains_a_peer() {
+        let backoff = PeerBackoff::with_capacity(0);
+        backoff.record_failure_at_with_delay("peer", Instant::now(), INITIAL_DELAY);
+        assert!(!backoff.is_backed_off(&"peer"));
+        assert!(backoff.state.lock().unwrap().entries.is_empty());
     }
 }

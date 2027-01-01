@@ -3,6 +3,9 @@ use std::{io, num::NonZeroU32, time::Duration};
 use super::{ControlFailure, Reply};
 use crate::cache::storage::gc::GcReport;
 
+const MAX_ATTEMPTS: u32 = 16;
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy)]
 pub(crate) struct RetryPolicy {
     attempts: NonZeroU32,
@@ -20,11 +23,14 @@ impl Default for RetryPolicy {
 
 impl RetryPolicy {
     pub(crate) fn new(attempts: NonZeroU32, delay: Duration) -> io::Result<Self> {
-        match attempts.get() <= 16 && delay <= Duration::from_secs(30) {
+        match attempts.get() <= MAX_ATTEMPTS && delay <= MAX_RETRY_DELAY {
             true => Ok(Self { attempts, delay }),
             false => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "GC retries are limited to 16 attempts with at most 30 seconds between attempts",
+                format!(
+                    "GC retries are limited to {MAX_ATTEMPTS} attempts with at most {} seconds between attempts",
+                    MAX_RETRY_DELAY.as_secs()
+                ),
             )),
         }
     }

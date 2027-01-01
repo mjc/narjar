@@ -407,12 +407,14 @@ impl QueueLayout {
         item.permanent = permanent;
         if backoff && !conflict && !permanent {
             item.retry_count = item.retry_count.saturating_add(1);
-            let exp = item.retry_count.saturating_sub(1).min(20);
-            let delay = base_backoff_secs
-                .saturating_mul(1u64 << exp)
-                .min(max_backoff_secs);
-            let jittered = crate::retry::randomized_delay(Duration::from_secs(delay));
-            item.next_retry_at = retry_deadline_at(wall_now, jittered);
+            let delay = crate::retry::exponential_delay(
+                item.retry_count.saturating_sub(1),
+                Duration::from_secs(base_backoff_secs),
+                Duration::from_secs(max_backoff_secs),
+            );
+            let jittered = crate::retry::randomized_delay(delay);
+            item.next_retry_at =
+                retry_deadline_at_after_failure(item.next_retry_at, wall_now, jittered);
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
@@ -695,6 +697,14 @@ fn retry_deadline_at(now: SystemTime, delay: Duration) -> u64 {
     }
 }
 
+fn retry_deadline_at_after_failure(previous: u64, now: SystemTime, delay: Duration) -> u64 {
+    previous.max(retry_deadline_at(now, delay))
+}
+
+fn order_eligible(eligible: &mut [(u64, String)]) {
+    eligible.sort();
+}
+
 fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
     layout
         .ensure_dirs()
@@ -786,16 +796,16 @@ fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
             if item.conflict || item.permanent || item.next_retry_at > now {
                 continue;
             }
-            eligible.push((item.retry_count, item.enqueued_at, name));
+            eligible.push((item.enqueued_at, name));
         }
         if eligible.is_empty() {
             break;
         }
-        eligible.sort();
+        order_eligible(&mut eligible);
         let names = eligible
             .into_iter()
             .take(batch_size)
-            .map(|(_, _, name)| name)
+            .map(|(_, name)| name)
             .collect::<Vec<_>>();
         for n in &names {
             attempted.insert(n.clone());
@@ -1398,6 +1408,38 @@ mod tests {
         assert_eq!(retry_deadline_at(now, Duration::from_millis(1)), 1);
         assert_eq!(retry_deadline_at(now, Duration::ZERO), 0);
     }
+
+    #[test]
+    fn a_new_failure_never_shortens_a_persisted_retry_deadline() {
+        let now = UNIX_EPOCH + Duration::from_millis(999);
+        assert_eq!(
+            retry_deadline_at_after_failure(60, now, Duration::from_secs(1)),
+            60
+        );
+        assert_eq!(
+            retry_deadline_at_after_failure(1, now, Duration::from_secs(1)),
+            2
+        );
+    }
+
+    #[test]
+    fn due_queue_items_are_ordered_by_enqueue_time_before_retry_history() {
+        let mut eligible = vec![
+            (2, "newer-low-retry-count".to_owned()),
+            (1, "older-high-retry-count".to_owned()),
+            (1, "older-stable-tie".to_owned()),
+        ];
+        order_eligible(&mut eligible);
+        assert_eq!(
+            eligible,
+            [
+                (1, "older-high-retry-count".to_owned()),
+                (1, "older-stable-tie".to_owned()),
+                (2, "newer-low-retry-count".to_owned()),
+            ]
+        );
+    }
+
     use tempfile::tempdir;
 
     fn fake_name(idx: u32, suffix: &str) -> String {
