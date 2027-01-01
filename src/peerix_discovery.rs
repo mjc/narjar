@@ -690,9 +690,12 @@ fn lan_hits_stream(
     lan_hits_stream_with(
         hash,
         timeout,
-        || {
-            let discovery_timeout = timeout / 2;
-            discover_lan_peers(hash, discovery_timeout)
+        {
+            let discover_cancelled = Arc::clone(&cancelled);
+            move || {
+                let discovery_timeout = timeout / 2;
+                discover_lan_peers(hash, discovery_timeout, &discover_cancelled)
+            }
         },
         cancelled,
         &mut on_hit,
@@ -777,11 +780,16 @@ fn lan_hits_stream_with(
     }
 }
 
-fn discover_lan_peers(hash: &StoreHash, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
+fn discover_lan_peers(
+    hash: &StoreHash,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+) -> Result<Vec<SocketAddr>, String> {
     discover_lan_peers_on(
         hash,
         timeout,
         SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+        cancelled,
     )
 }
 
@@ -789,6 +797,7 @@ fn discover_lan_peers_on(
     hash: &StoreHash,
     timeout: Duration,
     target: SocketAddr,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<SocketAddr>, String> {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
         .map_err(|error| format!("cannot open peerix LAN discovery socket: {error}"))?;
@@ -809,11 +818,12 @@ fn discover_lan_peers_on(
     let mut response = [0; LAN_PACKET_HEADER + 2];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || peers.len() >= LAN_MAX_PEERS {
+        if cancelled.load(Ordering::Acquire) || remaining.is_zero() || peers.len() >= LAN_MAX_PEERS
+        {
             break;
         }
         socket
-            .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(25))))
             .map_err(|error| format!("cannot set peerix LAN timeout: {error}"))?;
         match socket.recv_from(&mut response) {
             Ok((length, source))
@@ -1577,6 +1587,7 @@ mod tests {
             &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
             Duration::from_millis(200),
             target,
+            &AtomicBool::new(false),
         )
         .unwrap();
         responder.join().unwrap();
@@ -1584,6 +1595,29 @@ mod tests {
             peers,
             [SocketAddr::from(([127, 0, 0, 1], LAN_DISCOVERY_PORT))]
         );
+    }
+
+    #[test]
+    fn cancelled_lan_broadcast_releases_its_receive_window_promptly() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = udp.local_addr().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            signal.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let peers = discover_lan_peers_on(
+            &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
+            Duration::from_secs(2),
+            target,
+            &cancelled,
+        )
+        .unwrap();
+        assert!(peers.is_empty());
+        assert!(started.elapsed() < Duration::from_millis(250));
+        canceller.join().unwrap();
     }
 
     #[test]
@@ -1635,7 +1669,13 @@ mod tests {
             udp.send_to(&response, source).unwrap();
         });
 
-        let peers = discover_lan_peers_on(&hash, Duration::from_millis(500), target).unwrap();
+        let peers = discover_lan_peers_on(
+            &hash,
+            Duration::from_millis(500),
+            target,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(peers.len(), 1);
         let hit = lan_peer_hit(peers[0], &hash, Duration::from_secs(1))
             .unwrap()
@@ -1709,7 +1749,14 @@ mod tests {
             lan_hits_stream_with(
                 &hash,
                 Duration::from_millis(700),
-                || discover_lan_peers_on(&hash, Duration::from_millis(350), target),
+                || {
+                    discover_lan_peers_on(
+                        &hash,
+                        Duration::from_millis(350),
+                        target,
+                        &AtomicBool::new(false),
+                    )
+                },
                 Arc::new(AtomicBool::new(false)),
                 |hit| sender.send(hit).is_ok(),
             )
@@ -1833,5 +1880,51 @@ mod tests {
                 .unwrap();
         });
         tracker_worker.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_lan_discovery_future_returns_worker_capacity() {
+        let state = tempfile::tempdir().unwrap();
+        let endpoint = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(1),
+                    lan_discovery: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let provider = Arc::new(Provider {
+            endpoint,
+            trackers: Vec::new(),
+            endpoint_ids: Vec::new(),
+            timeout: Duration::from_secs(2),
+            lan: true,
+            _registration: None,
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let query = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+            let discovery = tokio::spawn(async move { provider.discover(&query, sender).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            discovery.abort();
+            let _ = discovery.await;
+            let mut permits = Vec::new();
+            for _ in 0..MAX_BLOCKING_DISCOVERY / 2 {
+                permits.push(
+                    blocking_discovery_permit(true, Duration::from_millis(250))
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert_eq!(permits.len(), MAX_BLOCKING_DISCOVERY / 2);
+        });
     }
 }
