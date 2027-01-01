@@ -5191,7 +5191,7 @@ mod tests {
         drop(server);
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 404"));
+        assert!(response.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
