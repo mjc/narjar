@@ -76,14 +76,17 @@ const MAX_UPSTREAM_MISSES: usize = 4_096;
 const SQLITE_CACHE_SIZE_KIB: i64 = -512;
 /// SQLite busy timeout in milliseconds for concurrent Nix daemon writes.
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Wake bounded refresh workers so cancellation stays responsive if a commit stalls.
+const REFRESH_COMMIT_WAIT_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum time a filesystem watcher can remain asleep after shutdown.
 const STORE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const STORE_WATCH_READ_BUFFER_BYTES: usize = 16 * 1024;
 
 /// Owns the shared index and the background work that keeps it current.
 ///
-/// The HTTP endpoint, discovery provider, and store mesh all read the same
-/// index. Keeping its refresh and watcher handles beside it makes their
-/// shutdown lifetime explicit without merging their independent runtimes.
+/// Peer services read the same index. The server supervisor owns this service
+/// alongside the existing protocol runtimes, while framing and trust rules
+/// stay with each protocol adapter.
 #[cfg(unix)]
 pub(crate) struct PeerShareService {
     index: Arc<ShareIndex>,
@@ -1494,7 +1497,8 @@ impl ShareIndex {
     ///
     /// Bytes start leaving before the store file has been read in full, and
     /// this call keeps none of them. `Ok` means the streamed NarHash and
-    /// NarSize match the offered narinfo.
+    /// NarSize match the offered narinfo. Peer protocols share this identity
+    /// check while keeping their own framing and response-commit behavior.
     pub(crate) fn write_nar<W: Write>(
         &self,
         hash: &StoreHash,
@@ -1728,7 +1732,7 @@ impl ShareIndex {
                                     >= MAX_REFRESH_PENDING_COMMITS
                             {
                                 state = committed
-                                    .wait_timeout(state, Duration::from_millis(50))
+                                    .wait_timeout(state, REFRESH_COMMIT_WAIT_INTERVAL)
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .0;
                             }
@@ -2549,7 +2553,7 @@ fn spawn_store_watcher(
         .spawn(move || {
             let _active = WatcherActiveGuard(&watcher_index.watcher_active);
             let _ = wait_for_scan.recv();
-            let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
+            let mut buf = [MaybeUninit::<u8>::uninit(); STORE_WATCH_READ_BUFFER_BYTES];
             let timeout = Timespec {
                 tv_sec: STORE_WATCH_POLL_INTERVAL.as_secs() as i64,
                 tv_nsec: STORE_WATCH_POLL_INTERVAL.subsec_nanos() as i64,

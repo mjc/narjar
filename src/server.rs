@@ -34,6 +34,10 @@ mod idle;
 use crate::host::{self, notify_service_ready};
 
 const MAX_REQUESTS_PER_CONNECTION: usize = 100;
+const RECOVERY_PROGRESS_ENTRY_INTERVAL: u64 = 1_000;
+const RECOVERY_PROGRESS_TIME_INTERVAL: Duration = Duration::from_secs(10);
+const METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const POPULATION_SAMPLE_INITIAL_DELAY: Duration = Duration::from_secs(60);
 const ACCEPT_LISTENER_TOKEN: mio::Token = mio::Token(0);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -643,7 +647,9 @@ fn recover_server_storage(
     }
     let status = storage
         .recover_if_required(trusted_keys, |checked| {
-            if checked.get() % 1000 == 0 || last_progress.elapsed() >= Duration::from_secs(10) {
+            if checked.get() % RECOVERY_PROGRESS_ENTRY_INTERVAL == 0
+                || last_progress.elapsed() >= RECOVERY_PROGRESS_TIME_INTERVAL
+            {
                 eprintln!(
                     "narjar: recovery checked {checked} narinfo entries in {:.1}s",
                     started.elapsed().as_secs_f64()
@@ -686,7 +692,7 @@ fn spawn_metrics_sampler(
                 if let Some((path, root)) = &filesystem_sample {
                     metrics.sample_filesystem_sidecar(path, root);
                 }
-                thread::park_timeout(Duration::from_secs(5));
+                thread::park_timeout(METRICS_SAMPLE_INTERVAL);
             }
         })
 }
@@ -856,28 +862,25 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         .transpose()
         .map_err(|error| Error::runtime(format!("cannot start population sampler: {error}")))?;
     #[cfg(unix)]
-    let peer_share = start_peer_share(&config, Arc::clone(&stopping))?;
+    let mut peer_services = PeerServiceSupervisor::new(Arc::clone(&stopping));
     #[cfg(unix)]
-    let peerix_endpoint = start_peerix_endpoint(
-        &config,
-        peer_share
-            .as_ref()
-            .map(crate::peer_share::PeerShareService::index),
-    )?;
+    peer_services.start_share(&config)?;
+    #[cfg(unix)]
+    let share_index = peer_services.share_index();
+    #[cfg(unix)]
+    peer_services.start_endpoint(&config)?;
     #[cfg(unix)]
     let peerix_provider = config
         .peerix_discovery
         .clone()
         .map(|settings| {
-            let endpoint = peerix_endpoint
-                .as_ref()
+            let endpoint = peer_services
+                .peerix_endpoint()
                 .ok_or_else(|| Error::runtime("peerix discovery endpoint was not started"))?;
             crate::peerix_discovery::Provider::new(
-                Arc::clone(endpoint),
+                endpoint,
                 settings,
-                peer_share
-                    .as_ref()
-                    .map(crate::peer_share::PeerShareService::index),
+                share_index.clone(),
                 listener_address.port(),
             )
             .map(|provider| Arc::new(provider) as Arc<dyn crate::store_mesh::PeerProvider>)
@@ -912,17 +915,17 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         (crate::cache::auth::ReadVisibility::Private, _) => None,
     };
     #[cfg(unix)]
-    let store_mesh = start_store_mesh(
+    peer_services.start_store_mesh(
         &config,
-        peer_share
-            .as_ref()
-            .map(crate::peer_share::PeerShareService::index),
         listener_address,
         self_mdns_names.clone(),
         local_peer_storage,
         Arc::clone(&metrics),
         peerix_provider.into_iter().collect(),
     )?;
+    #[cfg(unix)]
+    peer_services.start_tracker(&config)?;
+    #[cfg(not(unix))]
     let peerix_refresh = start_peerix_refresh(&config, Arc::clone(&stopping))?;
     let control = match crate::control::ControlService::start(
         &config.data_dir,
@@ -1013,9 +1016,18 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         io_timeout: Duration::from_secs(config.io_timeout_seconds.get()),
         request_timeout: Duration::from_secs(config.request_timeout_seconds.get()),
         idle,
-        tracker: peerix_refresh
-            .as_ref()
-            .map(|refresh| Arc::clone(&refresh.tracker)),
+        tracker: {
+            #[cfg(unix)]
+            {
+                peer_services.tracker()
+            }
+            #[cfg(not(unix))]
+            {
+                peerix_refresh
+                    .as_ref()
+                    .map(|refresh| Arc::clone(&refresh.tracker))
+            }
+        },
     };
     let handles = spawn_request_workers(config.workers.get(), receiver.clone(), request_context);
     drop(receiver);
@@ -1053,9 +1065,8 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         sampler.thread().unpark();
     }
     #[cfg(unix)]
-    if let Some(refresh) = &peer_share {
-        refresh.unpark();
-    }
+    peer_services.unpark();
+    #[cfg(not(unix))]
     if let Some(refresh) = &peerix_refresh {
         refresh.handle.thread().unpark();
     }
@@ -1112,23 +1123,11 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .map_err(|_| Error::runtime("population sampler panicked"))?;
     }
     #[cfg(unix)]
-    if let Some(refresh) = &peer_share {
-        while !refresh.is_finished() {
-            if Instant::now() >= deadline {
-                active_connections.cancel_all();
-                return Err(Error::runtime("shutdown grace period expired"));
-            }
-            thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
-        }
+    if let Err(error) = peer_services.finish(deadline) {
+        active_connections.cancel_all();
+        return Err(error);
     }
-    #[cfg(unix)]
-    if let Some(refresh) = peer_share {
-        refresh.join().map_err(Error::runtime)?;
-    }
-    #[cfg(unix)]
-    drop(peerix_endpoint);
-    #[cfg(unix)]
-    drop(store_mesh);
+    #[cfg(not(unix))]
     if let Some(refresh) = &peerix_refresh {
         while !refresh.handle.is_finished() {
             if Instant::now() >= deadline {
@@ -1138,6 +1137,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
         }
     }
+    #[cfg(not(unix))]
     if let Some(refresh) = peerix_refresh {
         refresh
             .handle
@@ -1228,6 +1228,162 @@ struct PeerixRefresh {
     handle: thread::JoinHandle<()>,
 }
 
+#[cfg(unix)]
+struct PeerServiceSupervisor {
+    stopping: Arc<AtomicBool>,
+    share: Option<crate::peer_share::PeerShareService>,
+    share_index: Option<Arc<crate::peer_share::ShareIndex>>,
+    endpoint: Option<Arc<crate::peerix_endpoint::PeerEndpoint>>,
+    mesh: Option<crate::store_mesh::StoreMesh>,
+    tracker: Option<PeerixRefresh>,
+}
+
+#[cfg(unix)]
+impl PeerServiceSupervisor {
+    fn new(stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            stopping,
+            share: None,
+            share_index: None,
+            endpoint: None,
+            mesh: None,
+            tracker: None,
+        }
+    }
+
+    fn start_share(&mut self, config: &ServeConfig) -> Result<(), Error> {
+        let Some(service) = start_peer_share(config, Arc::clone(&self.stopping))? else {
+            return Ok(());
+        };
+        self.share_index = Some(service.index());
+        register_peer_service(&mut self.share, "share", service)
+    }
+
+    fn share_index(&self) -> Option<Arc<crate::peer_share::ShareIndex>> {
+        self.share_index.as_ref().map(Arc::clone)
+    }
+
+    fn start_endpoint(&mut self, config: &ServeConfig) -> Result<(), Error> {
+        let Some(endpoint) = start_peerix_endpoint(config, self.share_index())? else {
+            return Ok(());
+        };
+        register_peer_service(&mut self.endpoint, "peerix endpoint", endpoint)
+    }
+
+    fn peerix_endpoint(&self) -> Option<Arc<crate::peerix_endpoint::PeerEndpoint>> {
+        self.endpoint.as_ref().map(Arc::clone)
+    }
+
+    fn start_store_mesh(
+        &mut self,
+        config: &ServeConfig,
+        listener: SocketAddr,
+        self_names: crate::discovery::hosting::SelfMdnsNames,
+        local_storage: Option<crate::store_mesh::LocalCache>,
+        metrics: Arc<crate::cache::metrics::Metrics>,
+        peer_providers: Vec<Arc<dyn crate::store_mesh::PeerProvider>>,
+    ) -> Result<(), Error> {
+        let Some(mesh) = start_store_mesh(
+            config,
+            self.share_index(),
+            listener,
+            self_names,
+            local_storage,
+            metrics,
+            peer_providers,
+        )?
+        else {
+            return Ok(());
+        };
+        register_peer_service(&mut self.mesh, "store mesh", mesh)
+    }
+
+    fn start_tracker(&mut self, config: &ServeConfig) -> Result<(), Error> {
+        let Some(tracker) = start_peerix_refresh(config, Arc::clone(&self.stopping))? else {
+            return Ok(());
+        };
+        register_peer_service(&mut self.tracker, "peerix tracker", tracker)
+    }
+
+    fn tracker(&self) -> Option<Arc<crate::peerix_tracker::Tracker>> {
+        self.tracker
+            .as_ref()
+            .map(|refresh| Arc::clone(&refresh.tracker))
+    }
+
+    fn unpark(&self) {
+        if let Some(share) = &self.share {
+            share.unpark();
+        }
+        if let Some(tracker) = &self.tracker {
+            tracker.handle.thread().unpark();
+        }
+    }
+
+    fn finish(mut self, deadline: Instant) -> Result<(), Error> {
+        self.stopping.store(true, Ordering::Release);
+        self.unpark();
+
+        if let Some(share) = &self.share {
+            wait_for_peer_service(deadline, || share.is_finished())?;
+        }
+        if let Some(share) = self.share.take() {
+            share.join().map_err(Error::runtime)?;
+        }
+
+        drop(self.endpoint.take());
+        drop(self.mesh.take());
+
+        if let Some(tracker) = &self.tracker {
+            wait_for_peer_service(deadline, || tracker.handle.is_finished())?;
+        }
+        if let Some(tracker) = self.tracker.take() {
+            tracker
+                .handle
+                .join()
+                .map_err(|_| Error::runtime("peerix tracker refresh panicked"))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PeerServiceSupervisor {
+    fn drop(&mut self) {
+        // Errors during startup or shutdown still cancel the services already
+        // registered here; normal completion joins them in `finish`.
+        self.stopping.store(true, Ordering::Release);
+        self.unpark();
+        drop(self.endpoint.take());
+        drop(self.mesh.take());
+    }
+}
+
+#[cfg(unix)]
+fn register_peer_service<T>(slot: &mut Option<T>, name: &str, service: T) -> Result<(), Error> {
+    if slot.is_some() {
+        return Err(Error::runtime(format!(
+            "peer {name} service was registered more than once"
+        )));
+    }
+    *slot = Some(service);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_peer_service(
+    deadline: Instant,
+    mut is_finished: impl FnMut() -> bool,
+) -> Result<(), Error> {
+    while !is_finished() {
+        if Instant::now() >= deadline {
+            return Err(Error::runtime("shutdown grace period expired"));
+        }
+        thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
+    }
+    Ok(())
+}
+
 fn start_peerix_refresh(
     config: &ServeConfig,
     stopping: Arc<AtomicBool>,
@@ -1263,7 +1419,7 @@ fn spawn_population_sampler(
     thread::Builder::new()
         .name("narjar-population-sampler".to_owned())
         .spawn(move || {
-            thread::park_timeout(Duration::from_secs(60));
+            thread::park_timeout(POPULATION_SAMPLE_INITIAL_DELAY);
             while !stopping.load(Ordering::Acquire) {
                 let started = Instant::now();
                 let started_at_unix_seconds = SystemTime::now()
@@ -1324,6 +1480,100 @@ mod tests {
         let started = super::start_peer_share(&config, Arc::new(AtomicBool::new(true)))
             .expect("absent peer share starts nothing");
         assert!(started.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_service_supervisor_drop_cancels_partial_startup() {
+        use clap::{Args as _, Command, FromArgMatches};
+
+        use crate::config::{ServeArgs, ServeConfig};
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let data_dir = root.path().join("cache");
+        let store_dir = root.path().join("store");
+        let invalid_endpoint_state = root.path().join("not-a-directory");
+        std::fs::create_dir_all(&store_dir).expect("store directory");
+        std::fs::write(&invalid_endpoint_state, b"file").expect("endpoint path blocker");
+
+        let matches = ServeArgs::augment_args(Command::new("serve"))
+            .try_get_matches_from([
+                "serve",
+                "--data-dir",
+                data_dir.to_str().expect("utf-8 data directory"),
+                "--peer-share-store",
+                store_dir.to_str().expect("utf-8 store directory"),
+                "--peerix-endpoint",
+                "--peerix-endpoint-state-dir",
+                invalid_endpoint_state
+                    .to_str()
+                    .expect("utf-8 endpoint state path"),
+            ])
+            .expect("serve arguments should parse");
+        let config = ServeConfig::try_from(
+            ServeArgs::from_arg_matches(&matches).expect("serve arguments should deserialize"),
+        )
+        .expect("peer service config should validate");
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut supervisor = super::PeerServiceSupervisor::new(Arc::clone(&stopping));
+        supervisor.start_share(&config).expect("share should start");
+        let first_index = supervisor.share_index().expect("shared index");
+        let second_index = supervisor.share_index().expect("same shared index");
+        assert!(Arc::ptr_eq(&first_index, &second_index));
+
+        let endpoint_error = supervisor
+            .start_endpoint(&config)
+            .expect_err("endpoint state path is not a directory");
+        assert!(endpoint_error.to_string().contains("state directory"));
+        drop(supervisor);
+        assert!(
+            stopping.load(std::sync::atomic::Ordering::Acquire),
+            "dropping a partially initialized supervisor must request cancellation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_service_supervisor_finish_joins_share_workers() {
+        use clap::{Args as _, Command, FromArgMatches};
+
+        use crate::config::{ServeArgs, ServeConfig};
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let data_dir = root.path().join("cache");
+        let store_dir = root.path().join("store");
+        std::fs::create_dir_all(&store_dir).expect("store directory");
+        let matches = ServeArgs::augment_args(Command::new("serve"))
+            .try_get_matches_from([
+                "serve",
+                "--data-dir",
+                data_dir.to_str().expect("utf-8 data directory"),
+                "--peer-share-store",
+                store_dir.to_str().expect("utf-8 store directory"),
+            ])
+            .expect("serve arguments should parse");
+        let config = ServeConfig::try_from(
+            ServeArgs::from_arg_matches(&matches).expect("serve arguments should deserialize"),
+        )
+        .expect("peer service config should validate");
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let mut supervisor = super::PeerServiceSupervisor::new(Arc::clone(&stopping));
+        supervisor.start_share(&config).expect("share should start");
+        supervisor
+            .finish(Instant::now() + Duration::from_secs(3))
+            .expect("peer share workers should stop and join");
+        assert!(stopping.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_service_registration_rejects_duplicate_owners() {
+        let mut slot = None;
+        super::register_peer_service(&mut slot, "test", 1).unwrap();
+        assert!(super::register_peer_service(&mut slot, "test", 2).is_err());
+        assert_eq!(slot, Some(1));
     }
 
     #[cfg(unix)]
