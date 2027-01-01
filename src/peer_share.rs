@@ -101,8 +101,6 @@ impl PeerShareService {
             settings,
             Arc::clone(&stopping),
         ));
-        index.populate_basenames();
-
         // Start the required refresh owner first. If thread creation fails,
         // there is no watcher left detached from a service owner.
         let refresh_index = Arc::clone(&index);
@@ -128,7 +126,8 @@ impl PeerShareService {
             })
             .map_err(|error| format!("cannot start peer share refresh: {error}"))?;
 
-        let watcher = match ShareIndex::watch_store(Arc::clone(&index), stopping) {
+        let (scan_done, wait_for_scan) = std::sync::mpsc::channel();
+        let watcher = match ShareIndex::watch_store(Arc::clone(&index), stopping, wait_for_scan) {
             Ok(handle) => Some(handle),
             Err(error) => {
                 eprintln!(
@@ -137,6 +136,9 @@ impl PeerShareService {
                 None
             }
         };
+        // Events are queued after registration and applied only after this snapshot.
+        index.populate_basenames();
+        drop(scan_done);
         // A failed watcher falls back to periodic reconciliation.
         let _ = watcher_ready.send(());
         Ok(Self {
@@ -1107,8 +1109,9 @@ impl ShareIndex {
     pub(crate) fn watch_store(
         index: Arc<Self>,
         stopping: Arc<AtomicBool>,
+        wait_for_scan: std::sync::mpsc::Receiver<()>,
     ) -> Result<thread::JoinHandle<()>, String> {
-        spawn_store_watcher(index, stopping)
+        spawn_store_watcher(index, stopping, wait_for_scan)
     }
 
     pub(crate) fn refresh_interval(&self) -> Duration {
@@ -2494,6 +2497,7 @@ impl Drop for WatcherActiveGuard<'_> {
 fn spawn_store_watcher(
     index: Arc<ShareIndex>,
     stopping: Arc<AtomicBool>,
+    wait_for_scan: std::sync::mpsc::Receiver<()>,
 ) -> Result<thread::JoinHandle<()>, String> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
@@ -2528,6 +2532,7 @@ fn spawn_store_watcher(
         .name("narjar-store-watch".to_owned())
         .spawn(move || {
             let _active = WatcherActiveGuard(&watcher_index.watcher_active);
+            let _ = wait_for_scan.recv();
             let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
             let timeout = Timespec {
                 tv_sec: STORE_WATCH_POLL_INTERVAL.as_secs() as i64,
@@ -2609,6 +2614,7 @@ fn spawn_store_watcher(
 fn spawn_store_watcher(
     index: Arc<ShareIndex>,
     stopping: Arc<AtomicBool>,
+    wait_for_scan: std::sync::mpsc::Receiver<()>,
 ) -> Result<thread::JoinHandle<()>, String> {
     use rustix::event::kqueue::{self, Event, EventFilter, EventFlags, VnodeEvents};
     use std::mem::MaybeUninit;
@@ -2657,6 +2663,7 @@ fn spawn_store_watcher(
         .name("narjar-store-watch".to_owned())
         .spawn(move || {
             let _active = WatcherActiveGuard(&watcher_index.watcher_active);
+            let _ = wait_for_scan.recv();
             // Keep watched directory fds alive until `kq` is dropped first.
             let _watched_dirs = (store_dir, db_dir);
             let kq = kq;
@@ -2699,6 +2706,7 @@ fn spawn_store_watcher(
 fn spawn_store_watcher(
     _index: Arc<ShareIndex>,
     _stopping: Arc<AtomicBool>,
+    _wait_for_scan: std::sync::mpsc::Receiver<()>,
 ) -> Result<thread::JoinHandle<()>, String> {
     Err("store watcher is not supported on this platform".to_owned())
 }
@@ -3774,6 +3782,38 @@ mod tests {
         assert!(unsigned_text.contains(&format!("References: {signed_basename}\n")));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_applies_events_after_initial_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut configured = settings(false, None);
+        configured.store_root = root.path().to_owned();
+        let index = Arc::new(ShareIndex::new(configured));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let (scan_done, wait_for_scan) = std::sync::mpsc::channel();
+        let watcher =
+            ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping), wait_for_scan)
+                .unwrap();
+        index.populate_basenames();
+        let hash = StoreHash::parse(HASH).unwrap();
+        std::fs::write(root.path().join(format!("{HASH}-queued")), b"data").unwrap();
+        assert!(!index.known_basenames.read().unwrap().contains_key(&hash));
+        drop(scan_done);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !index.known_basenames.read().unwrap().contains_key(&hash)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let found = index.known_basenames.read().unwrap().contains_key(&hash);
+        stopping.store(true, Ordering::Release);
+        watcher.join().unwrap();
+        assert!(
+            found,
+            "event queued during initial scan must update the snapshot"
+        );
+    }
+
     #[test]
     fn store_watcher_tracks_added_and_removed_paths_and_clears_negative_misses() {
         let root = tempfile::tempdir().unwrap();
@@ -3787,8 +3827,11 @@ mod tests {
         assert!(index.is_recent_miss(&hash));
 
         let stopping = Arc::new(AtomicBool::new(false));
-        let watcher = ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping))
-            .expect("store watcher starts on Unix");
+        let (scan_done, wait_for_scan) = std::sync::mpsc::channel();
+        drop(scan_done);
+        let watcher =
+            ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping), wait_for_scan)
+                .expect("store watcher starts on Unix");
 
         let basename = format!("{HASH}-watched");
         let file_path = root.path().join(&basename);
