@@ -36,6 +36,7 @@ use crate::host::{self, notify_service_ready};
 const MAX_REQUESTS_PER_CONNECTION: usize = 100;
 const ACCEPT_LISTENER_TOKEN: mio::Token = mio::Token(0);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AcceptWait {
@@ -857,13 +858,13 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     #[cfg(unix)]
     let peer_share = start_peer_share(&config, Arc::clone(&stopping))?;
     #[cfg(not(unix))]
-    let peer_share = None::<PeerShareRefresh>;
+    let peer_share = None::<()>;
     #[cfg(unix)]
     let peerix_endpoint = start_peerix_endpoint(
         &config,
         peer_share
             .as_ref()
-            .map(|refresh| Arc::clone(&refresh.index)),
+            .map(crate::peer_share::PeerShareService::index),
     )?;
     #[cfg(unix)]
     let peerix_provider = config
@@ -878,7 +879,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
                 settings,
                 peer_share
                     .as_ref()
-                    .map(|refresh| Arc::clone(&refresh.index)),
+                    .map(crate::peer_share::PeerShareService::index),
                 listener_address.port(),
             )
             .map(|provider| Arc::new(provider) as Arc<dyn crate::store_mesh::PeerProvider>)
@@ -917,7 +918,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         &config,
         peer_share
             .as_ref()
-            .map(|refresh| Arc::clone(&refresh.index)),
+            .map(crate::peer_share::PeerShareService::index),
         listener_address,
         self_mdns_names.clone(),
         local_peer_storage,
@@ -1054,7 +1055,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         sampler.thread().unpark();
     }
     if let Some(refresh) = &peer_share {
-        refresh.handle.thread().unpark();
+        refresh.unpark();
     }
     if let Some(refresh) = &peerix_refresh {
         refresh.handle.thread().unpark();
@@ -1081,7 +1082,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             active_connections.cancel_all();
             return Err(Error::runtime("shutdown grace period expired"));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
     }
     for handle in handles {
         handle
@@ -1096,7 +1097,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             active_connections.cancel_all();
             return Err(Error::runtime("shutdown grace period expired"));
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
     }
     for handle in publication_handles {
         handle
@@ -1112,35 +1113,16 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .map_err(|_| Error::runtime("population sampler panicked"))?;
     }
     if let Some(refresh) = &peer_share {
-        while !refresh.handle.is_finished() {
+        while !refresh.is_finished() {
             if Instant::now() >= deadline {
                 active_connections.cancel_all();
                 return Err(Error::runtime("shutdown grace period expired"));
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        #[cfg(unix)]
-        if let Some(watcher) = &refresh.watcher {
-            while !watcher.is_finished() {
-                if Instant::now() >= deadline {
-                    active_connections.cancel_all();
-                    return Err(Error::runtime("shutdown grace period expired"));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+            thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
         }
     }
     if let Some(refresh) = peer_share {
-        refresh
-            .handle
-            .join()
-            .map_err(|_| Error::runtime("peer share refresh panicked"))?;
-        #[cfg(unix)]
-        if let Some(watcher) = refresh.watcher {
-            watcher
-                .join()
-                .map_err(|_| Error::runtime("peer share watcher panicked"))?;
-        }
+        refresh.join().map_err(Error::runtime)?;
     }
     #[cfg(unix)]
     drop(peerix_endpoint);
@@ -1152,7 +1134,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
                 active_connections.cancel_all();
                 return Err(Error::runtime("shutdown grace period expired"));
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
         }
     }
     if let Some(refresh) = peerix_refresh {
@@ -1168,59 +1150,17 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     Ok(())
 }
 
-struct PeerShareRefresh {
-    #[cfg(unix)]
-    index: Arc<crate::peer_share::ShareIndex>,
-    handle: thread::JoinHandle<()>,
-    #[cfg(unix)]
-    watcher: Option<thread::JoinHandle<()>>,
-}
-
 #[cfg(unix)]
 fn start_peer_share(
     config: &ServeConfig,
     stopping: Arc<AtomicBool>,
-) -> Result<Option<PeerShareRefresh>, Error> {
+) -> Result<Option<crate::peer_share::PeerShareService>, Error> {
     let Some(settings) = config.peer_share.clone() else {
         return Ok(None);
     };
-    let index = Arc::new(crate::peer_share::ShareIndex::new_with_stopping(
-        settings,
-        Arc::clone(&stopping),
-    ));
-    index.populate_basenames();
-    let watcher =
-        match crate::peer_share::ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping))
-        {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                eprintln!(
-                    "narjar: peer share store watcher unavailable, using periodic refresh: {error}"
-                );
-                None
-            }
-        };
-    let refresh = Arc::clone(&index);
-    let handle = thread::Builder::new()
-        .name("narjar-peer-share".to_owned())
-        .spawn(move || {
-            let interval = refresh.refresh_interval();
-            while !stopping.load(Ordering::Acquire) {
-                if let Err(error) = refresh.refresh(&stopping) {
-                    eprintln!("narjar: peer share refresh failed: {error}");
-                }
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                thread::park_timeout(interval);
-            }
-        })
-        .map_err(|error| Error::runtime(format!("cannot start peer share refresh: {error}")))?;
-    Ok(Some(PeerShareRefresh {
-        index,
-        handle,
-        watcher,
-    }))
+    crate::peer_share::PeerShareService::start(settings, stopping)
+        .map(Some)
+        .map_err(Error::runtime)
 }
 
 #[cfg(unix)]

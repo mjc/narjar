@@ -76,6 +76,100 @@ const MAX_UPSTREAM_MISSES: usize = 4_096;
 const SQLITE_CACHE_SIZE_KIB: i64 = -512;
 /// SQLite busy timeout in milliseconds for concurrent Nix daemon writes.
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+/// Maximum time a filesystem watcher can remain asleep after shutdown.
+const STORE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Owns the shared index and the background work that keeps it current.
+///
+/// The HTTP endpoint, discovery provider, and store mesh all read the same
+/// index. Keeping its refresh and watcher handles beside it makes their
+/// shutdown lifetime explicit without merging their independent runtimes.
+#[cfg(unix)]
+pub(crate) struct PeerShareService {
+    index: Arc<ShareIndex>,
+    refresh: thread::JoinHandle<()>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl PeerShareService {
+    pub(crate) fn start(
+        settings: PeerShareSettings,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let index = Arc::new(ShareIndex::new_with_stopping(
+            settings,
+            Arc::clone(&stopping),
+        ));
+        index.populate_basenames();
+
+        // Start the required refresh owner first. If thread creation fails,
+        // there is no watcher left detached from a service owner.
+        let refresh_index = Arc::clone(&index);
+        let refresh_stopping = Arc::clone(&stopping);
+        let refresh = thread::Builder::new()
+            .name("narjar-peer-share".to_owned())
+            .spawn(move || {
+                let interval = refresh_index.refresh_interval();
+                while !refresh_stopping.load(Ordering::Acquire) {
+                    if let Err(error) = refresh_index.refresh(&refresh_stopping) {
+                        eprintln!("narjar: peer share refresh failed: {error}");
+                    }
+                    if refresh_stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    thread::park_timeout(interval);
+                }
+            })
+            .map_err(|error| format!("cannot start peer share refresh: {error}"))?;
+
+        let watcher = match ShareIndex::watch_store(Arc::clone(&index), stopping) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!(
+                    "narjar: peer share store watcher unavailable, using periodic refresh: {error}"
+                );
+                None
+            }
+        };
+        Ok(Self {
+            index,
+            refresh,
+            watcher,
+        })
+    }
+
+    pub(crate) fn index(&self) -> Arc<ShareIndex> {
+        Arc::clone(&self.index)
+    }
+
+    pub(crate) fn unpark(&self) {
+        self.refresh.thread().unpark();
+        if let Some(watcher) = &self.watcher {
+            watcher.thread().unpark();
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.refresh.is_finished()
+            && self
+                .watcher
+                .as_ref()
+                .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    pub(crate) fn join(self) -> Result<(), &'static str> {
+        let refresh_result = self
+            .refresh
+            .join()
+            .map_err(|_| "peer share refresh panicked");
+        let watcher_result = self
+            .watcher
+            .map(|watcher| watcher.join().map_err(|_| "peer share watcher panicked"))
+            .unwrap_or(Ok(()));
+        refresh_result.and(watcher_result)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct PeerShareSettings {
@@ -2429,8 +2523,8 @@ fn spawn_store_watcher(
             let _active = WatcherActiveGuard(&watcher_index.watcher_active);
             let mut buf = [MaybeUninit::<u8>::uninit(); 16 * 1024];
             let timeout = Timespec {
-                tv_sec: 0,
-                tv_nsec: 250_000_000,
+                tv_sec: STORE_WATCH_POLL_INTERVAL.as_secs() as i64,
+                tv_nsec: STORE_WATCH_POLL_INTERVAL.subsec_nanos() as i64,
             };
             while !stopping.load(Ordering::Acquire) {
                 let mut fds = [PollFd::new(&fd, PollFlags::IN)];
@@ -2560,7 +2654,7 @@ fn spawn_store_watcher(
             let _watched_dirs = (store_dir, db_dir);
             let kq = kq;
             let mut events = [MaybeUninit::<Event>::uninit(); 8];
-            let timeout = Duration::from_millis(250);
+            let timeout = STORE_WATCH_POLL_INTERVAL;
             while !stopping.load(Ordering::Acquire) {
                 // SAFETY: `_watched_dirs` outlives `kq` in this scope.
                 let ready = unsafe { kqueue::kevent(&kq, &[], &mut events, Some(timeout)) };
@@ -2709,6 +2803,31 @@ mod tests {
             refresh_interval: DEFAULT_REFRESH_INTERVAL,
             request_timeout: Duration::from_secs(1),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_share_service_owns_and_joins_its_refresh_and_watcher() {
+        let store = tempfile::tempdir().unwrap();
+        let stopping = Arc::new(AtomicBool::new(true));
+        let mut configured = settings(false, None);
+        configured.store_root = store.path().to_owned();
+
+        let service = PeerShareService::start(configured, stopping)
+            .expect("service should start even when the optional watcher is unavailable");
+        let index = service.index();
+        assert!(Arc::ptr_eq(&index, &service.index()));
+        service.unpark();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !service.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            service.is_finished(),
+            "service workers should observe shutdown"
+        );
+        service.join().expect("service workers should join cleanly");
     }
 
     fn local(
