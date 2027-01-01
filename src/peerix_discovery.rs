@@ -5,7 +5,11 @@ use std::{
     io::Read,
     net::{SocketAddr, UdpSocket},
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -16,6 +20,7 @@ use tokio::io::AsyncWriteExt;
 use crate::{
     cache::{narinfo::NarInfoClaims, object::NarRepresentation, storage::StoreHash},
     http_url::HttpUrl,
+    peer_share::ShareIndex,
     peerix_endpoint::PeerEndpoint,
     store_mesh::{PeerNarFetcher, PeerProvider, PeerProviderFuture, PeerProviderHit},
 };
@@ -41,10 +46,16 @@ pub(crate) struct Provider {
     endpoint_ids: Vec<String>,
     timeout: Duration,
     lan: bool,
+    _registration: Option<Registration>,
 }
 
 impl Provider {
-    pub(crate) fn new(endpoint: Arc<PeerEndpoint>, settings: Settings) -> Result<Self, String> {
+    pub(crate) fn new(
+        endpoint: Arc<PeerEndpoint>,
+        settings: Settings,
+        share: Option<Arc<ShareIndex>>,
+        http_port: u16,
+    ) -> Result<Self, String> {
         let mut seen = BTreeSet::new();
         for id in &settings.endpoint_ids {
             EndpointId::from_str(id)
@@ -56,12 +67,20 @@ impl Provider {
         if settings.timeout.is_zero() {
             return Err("peerix discovery timeout must be non-zero".to_owned());
         }
+        let registration = Registration::start(
+            &settings.trackers,
+            Arc::clone(&endpoint),
+            share,
+            http_port,
+            settings.timeout,
+        )?;
         Ok(Self {
             endpoint,
             trackers: settings.trackers,
             endpoint_ids: settings.endpoint_ids,
             timeout: settings.timeout,
             lan: settings.lan,
+            _registration: registration,
         })
     }
 
@@ -69,14 +88,10 @@ impl Provider {
         let trackers = self.trackers.clone();
         let hash = hash.as_str().to_owned();
         let timeout = self.timeout;
-        let local_addr = self.endpoint.addr();
-        let local_id = self.endpoint.id().to_string();
-        let discovered = tokio::task::spawn_blocking(move || {
-            register_endpoint(&trackers, &local_id, &local_addr, timeout);
-            tracker_peers(&trackers, &hash, timeout)
-        })
-        .await
-        .map_err(|error| format!("peerix tracker task failed: {error}"))?;
+        let discovered =
+            tokio::task::spawn_blocking(move || tracker_peers(&trackers, &hash, timeout))
+                .await
+                .map_err(|error| format!("peerix tracker task failed: {error}"))?;
         let mut peers = BTreeSet::new();
         for id in &self.endpoint_ids {
             let endpoint_id = EndpointId::from_str(id)
@@ -131,7 +146,7 @@ impl PeerProvider for Provider {
                 }
             }
             if self.lan {
-                let hash = hash.clone();
+                let hash = *hash;
                 let timeout = self.timeout;
                 return tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout))
                     .await
@@ -139,6 +154,63 @@ impl PeerProvider for Provider {
             }
             Ok(None)
         })
+    }
+}
+
+struct Registration {
+    stopping: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Registration {
+    fn start(
+        trackers: &[HttpUrl],
+        endpoint: Arc<PeerEndpoint>,
+        share: Option<Arc<ShareIndex>>,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<Option<Self>, String> {
+        if trackers.is_empty() {
+            return Ok(None);
+        }
+        let trackers = trackers.to_vec();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        let handle = thread::Builder::new()
+            .name("narjar-peerix-announce".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let hashes = share
+                        .as_ref()
+                        .map_or_else(Vec::new, |index| index.offered_hashes());
+                    register_endpoint(
+                        &trackers,
+                        &endpoint.id().to_string(),
+                        &endpoint.addr(),
+                        port,
+                        &hashes,
+                        timeout,
+                    );
+                    if !stop.load(Ordering::Acquire) {
+                        thread::park_timeout(Duration::from_secs(60));
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start peerix registration: {e}"))?;
+        Ok(Some(Self {
+            stopping,
+            handle: Some(handle),
+        }))
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
     }
 }
 
@@ -442,13 +514,20 @@ fn get_json(url: &str, timeout: Duration) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
-fn register_endpoint(trackers: &[HttpUrl], node_id: &str, addr: &EndpointAddr, timeout: Duration) {
+fn register_endpoint(
+    trackers: &[HttpUrl],
+    node_id: &str,
+    addr: &EndpointAddr,
+    port: u16,
+    hashes: &[String],
+    timeout: Duration,
+) {
     let relay_url = addr.relay_urls().next().map(ToString::to_string);
     let direct_addrs: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
     for tracker in trackers {
         let url = tracker.endpoint(&["iroh", "announce"]);
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
+            .http_status_as_error(true)
             .timeout_global(Some(timeout))
             .build()
             .into();
@@ -459,10 +538,27 @@ fn register_endpoint(trackers: &[HttpUrl], node_id: &str, addr: &EndpointAddr, t
             "direct_addrs": direct_addrs,
         }))
         .expect("peerix announce body serializes");
-        let _ = agent
-            .post(url.as_str())
-            .header("Content-Type", "application/json")
-            .send(body);
+        let announce = tracker.endpoint(&["announce"]);
+        let batch = tracker.endpoint(&["packages", "batch"]);
+        for (url, body) in [
+            (announce.as_str(), json!({"peer_id": node_id, "port": port})),
+            (
+                url.as_str(),
+                serde_json::from_slice(&body).expect("valid endpoint body"),
+            ),
+            (
+                batch.as_str(),
+                json!({"peer_id": node_id, "hashes": hashes}),
+            ),
+        ] {
+            if let Err(_error) = agent
+                .post(url)
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_vec(&body).expect("peerix registration body serializes"))
+            {
+                eprintln!("narjar: peerix tracker registration failed");
+            }
+        }
     }
 }
 
@@ -470,6 +566,68 @@ fn register_endpoint(trackers: &[HttpUrl], node_id: &str, addr: &EndpointAddr, t
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn registration_announces_endpoint_and_offered_hashes() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buf = [0; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&bytes[..end]);
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':')
+                                    .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap();
+                        if bytes.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                requests.push(String::from_utf8(bytes).unwrap());
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .unwrap();
+            }
+            requests
+        });
+        let tracker: HttpUrl = format!("http://{address}/peerix").parse().unwrap();
+        let id = EndpointId::from_str(
+            "0c7c7b9f1f98f89e7cce1095efbb4d3868f3ff01145c4bfb52a90f5c7d0b3410",
+        )
+        .unwrap();
+        register_endpoint(
+            &[tracker],
+            &id.to_string(),
+            &EndpointAddr::new(id),
+            5102,
+            &["0123456789abcdfghijklmnpqrsvwxyz".into()],
+            Duration::from_secs(3),
+        );
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /peerix/announce "));
+        assert!(requests[1].starts_with("POST /peerix/iroh/announce "));
+        assert!(requests[2].starts_with("POST /peerix/packages/batch "));
+        assert!(requests[2].contains("0123456789abcdfghijklmnpqrsvwxyz"));
+    }
 
     #[test]
     fn tracker_endpoint_rows_preserve_relay_and_direct_addresses() {

@@ -602,6 +602,10 @@ or modify Nix substituters. The NixOS options are
 `services.narjar.peerSubstituter.peerix.enable`, `trackers`, `noTracker`, and
 `endpointIds`.
 
+With tracker discovery enabled, Narjar announces its endpoint and periodically
+publishes the hashes currently in its peer-share index. Tracker registration
+continues even when no lookup is in progress.
+
 `--peerix-lan` enables peerix UDP discovery on port 12304 without enabling the
 tracker. Requests contain a type byte, a four-byte request ID, and the
 32-character store hash. Responses use type 1, echo the request ID, and include

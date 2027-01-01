@@ -1014,6 +1014,21 @@ impl ShareIndex {
         self.settings.refresh_interval
     }
 
+    /// Snapshot currently offered paths for tracker registration.
+    pub(crate) fn offered_hashes(&self) -> Vec<String> {
+        let offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hashes: Vec<_> = offered
+            .entries
+            .keys()
+            .map(|hash| hash.as_str().to_owned())
+            .collect();
+        hashes.sort_unstable();
+        hashes
+    }
+
     pub(crate) fn narinfo(&self, hash: &StoreHash) -> Option<Vec<u8>> {
         self.offered
             .lock()

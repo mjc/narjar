@@ -186,8 +186,7 @@ pub(crate) fn settings_from_cli_with_allow_and_resource_limits(
         hosts,
         allow,
         listen,
-        mdns_enabled,
-        autodiscover_enabled,
+        (mdns_enabled, autodiscover_enabled),
         stall_timeout,
         limits,
         false,
@@ -198,12 +197,12 @@ pub(crate) fn settings_from_cli_with_providers(
     hosts: &[String],
     allow: &[String],
     listen: Option<&str>,
-    mdns_enabled: bool,
-    autodiscover_enabled: bool,
+    discovery: (bool, bool),
     stall_timeout: Duration,
     limits: MeshResourceLimits,
     provider_enabled: bool,
 ) -> Result<Option<MeshSettings>, String> {
+    let (mdns_enabled, autodiscover_enabled) = discovery;
     if hosts.is_empty()
         && allow.is_empty()
         && listen.is_none()
@@ -989,8 +988,8 @@ impl MdnsCatalog {
     fn mesh_candidates(&self, own: &[u8]) -> Vec<MeshHost> {
         let listeners = listener_addresses(self.listener);
         locked(&self.mesh_peers)
-            .iter()
-            .flat_map(|(_, hosts)| hosts.iter())
+            .values()
+            .flat_map(|hosts| hosts.iter())
             .filter(|host| host.name().as_bytes() != own)
             .filter(|host| {
                 host.socket()

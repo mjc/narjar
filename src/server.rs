@@ -869,9 +869,16 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             let endpoint = peerix_endpoint
                 .as_ref()
                 .ok_or_else(|| Error::runtime("peerix discovery endpoint was not started"))?;
-            crate::peerix_discovery::Provider::new(Arc::clone(endpoint), settings)
-                .map(|provider| Arc::new(provider) as Arc<dyn crate::store_mesh::PeerProvider>)
-                .map_err(Error::runtime)
+            crate::peerix_discovery::Provider::new(
+                Arc::clone(endpoint),
+                settings,
+                peer_share
+                    .as_ref()
+                    .map(|refresh| Arc::clone(&refresh.index)),
+                listener_address.port(),
+            )
+            .map(|provider| Arc::new(provider) as Arc<dyn crate::store_mesh::PeerProvider>)
+            .map_err(Error::runtime)
         })
         .transpose()?;
     let upload_policy = NarUploadPolicy::with_limits(
