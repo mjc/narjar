@@ -4387,9 +4387,9 @@ struct MdnsNarTransfer<'a> {
 }
 
 impl MdnsNarTransfer<'_> {
-    async fn stream(
+    async fn stream<W: AsyncWrite + Unpin>(
         self,
-        stream: &mut TcpStream,
+        stream: &mut W,
         keep_alive: bool,
     ) -> Result<bool, PeerTransferFailure> {
         let Self {
@@ -4645,6 +4645,9 @@ impl MdnsNarTransfer<'_> {
             );
             return Ok(false);
         }
+        worker
+            .await
+            .map_err(|error| format!("mDNS NAR task failed: {error}"))?;
         if let Err(error) = verifier.finish().await {
             if !error.is_peer_failure() {
                 return Err(error);
@@ -4659,9 +4662,6 @@ impl MdnsNarTransfer<'_> {
             );
             return Ok(false);
         }
-        worker
-            .await
-            .map_err(|error| format!("mDNS NAR task failed: {error}"))?;
         Ok(keep_alive)
     }
 }
@@ -5123,8 +5123,8 @@ async fn write_fixed_with_body(
     .await
 }
 
-async fn write_fixed_with_body_conn(
-    stream: &mut TcpStream,
+async fn write_fixed_with_body_conn<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     status: u16,
     reason: &str,
     content_type: &str,
@@ -5170,7 +5170,10 @@ async fn write_nar_headers_conn<W: AsyncWrite + Unpin>(
     .map_err(|error| error.to_string())
 }
 
-async fn write_substituter_bytes(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+async fn write_substituter_bytes<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    bytes: &[u8],
+) -> Result<(), String> {
     tokio::time::timeout(SUBSTITUTER_WRITE_TIMEOUT, stream.write_all(bytes))
         .await
         .map_err(|_| "loopback response write stalled".to_owned())?
@@ -7287,6 +7290,8 @@ mod tests {
         ));
     }
 
+    // The transfer writes headers first and holds this small NAR until
+    // verifier.finish; fail that second downstream write like a client close.
     #[derive(Default)]
     struct FailOnTailWrite {
         writes: usize,
@@ -7325,67 +7330,140 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn mdns_downstream_failure_at_verified_finish_preserves_route_and_backoff() {
-        use crate::discovery::advertisement::{AdvertisedCache, SetupPage};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mdns_tail_disconnect_preserves_route_and_releases_transfer_permits() {
+        use crate::{
+            cache::nar_compression::encode_and_measure_nar,
+            discovery::advertisement::{AdvertisedCache, SetupPage},
+        };
+        use narjar::object::CompressionCodec;
 
-        let bytes = b"small NAR held until verifier.finish";
+        let raw = b"small NAR held until verified-tail commit";
         let identity = NarIdentity::new(
-            NarHash::from_digest(Sha256::digest(bytes).into()),
-            (bytes.len() as u64).into(),
+            NarHash::from_digest(Sha256::digest(raw).into()),
+            (raw.len() as u64).into(),
         );
+        let mut encoded = Vec::new();
+        let encoded_identity =
+            encode_and_measure_nar(CompressionCodec::Zstd, &mut encoded, |out| {
+                out.write_all(raw)
+            })
+            .expect("compress provider NAR");
+        let representation = NarRepresentation::compressed(encoded_identity, identity);
+
+        let provider = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mDNS provider");
+        let provider_addr = provider.local_addr().expect("provider address");
+        let provider_body = encoded;
+        let provider_task = tokio::spawn(async move {
+            let (mut stream, _) = provider.accept().await.expect("accept mDNS request");
+            let mut request = Vec::new();
+            let mut buffer = [0; 1024];
+            while !request
+                .array_windows::<4>()
+                .any(|window| window == b"\r\n\r\n")
+            {
+                let count = stream.read(&mut buffer).await.expect("read request");
+                assert_ne!(count, 0, "request headers should complete");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let request = String::from_utf8(request)
+                .expect("request headers")
+                .to_ascii_lowercase();
+            assert!(request.contains("accept-encoding: identity"));
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                provider_body.len()
+            );
+            stream
+                .write_all(header.as_bytes())
+                .await
+                .expect("write provider headers");
+            stream
+                .write_all(&provider_body)
+                .await
+                .expect("write provider NAR");
+        });
+
         let fullname = "cache._http._tcp.local.".to_owned();
-        let route_path = "/nar/mdns-tail-failure".to_owned();
+        let origin = format!("http://cache.local:{}", provider_addr.port());
         let cache = MdnsCache {
             fullname: fullname.clone(),
             cache: AdvertisedCache {
-                origin: "http://cache.local".parse().unwrap(),
+                origin: origin.parse().expect("cache origin"),
                 setup: SetupPage::NotAdvertised,
-                addresses: Vec::new(),
+                addresses: vec![provider_addr],
             },
-            allow_loopback_for_test: false,
+            allow_loopback_for_test: true,
         };
-        let routes = Mutex::new(MeshRoutes::default());
-        let now = Instant::now();
-        locked(&routes).insert(
-            route_path.clone(),
-            MeshNarRoute {
-                provider: NarProvider::Mdns(cache.clone()),
-                upstream_url: "http://cache.local/nar/object".to_owned(),
-                identity,
-                representation: NarRepresentation::Raw(identity),
-                external_fallbacks: Vec::new(),
-            },
-            now,
-        );
-        let catalog = MdnsCatalog::new(
+        let catalog = Arc::new(MdnsCatalog::new(
             Arc::new(Mutex::new(BTreeSet::new())),
             None,
             "127.0.0.1:9740".parse().unwrap(),
             false,
+        ));
+        let route_path = "/nar/mdns-tail-disconnect".to_owned();
+        let url = format!("{origin}/nar/tail-disconnect");
+        let routes = Mutex::new(MeshRoutes::default());
+        locked(&routes).insert(
+            route_path.clone(),
+            MeshNarRoute {
+                provider: NarProvider::Mdns(cache.clone()),
+                upstream_url: url.clone(),
+                identity,
+                representation,
+                external_fallbacks: Vec::new(),
+            },
+            Instant::now(),
         );
 
-        let mut downstream = FailOnTailWrite::default();
-        let mut verifier =
-            VerifiedNarWriter::new(&mut downstream, identity, Duration::from_secs(1), false);
-        verifier.commit_headers().await.unwrap();
-        verifier.push(bytes).await.unwrap();
-        let error = verifier
-            .finish()
+        let blocking_fetches = Arc::new(Semaphore::new(1));
+        let decoders = Arc::new(Semaphore::new(1));
+        let peer_fetches = Arc::new(Semaphore::new(1));
+        let fetch_permit = Arc::clone(&peer_fetches)
+            .acquire_owned()
             .await
-            .expect_err("downstream tail write should fail");
-        assert!(matches!(&error, PeerTransferFailure::Downstream(_)));
+            .expect("initial fetch permit");
+        let transfer = MdnsNarTransfer {
+            cache,
+            url,
+            representation,
+            identity,
+            catalog: Arc::clone(&catalog),
+            routes: &routes,
+            route_path: route_path.clone(),
+            max_nar_bytes: 1024,
+            max_encoded_nar_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 1024 * 1024,
+            blocking_fetches: Arc::clone(&blocking_fetches),
+            decoders: Arc::clone(&decoders),
+            peer_fetches: Arc::clone(&peer_fetches),
+            fetch_permit,
+            timeout: Duration::from_secs(2),
+        };
 
-        assert!(!invalidate_mdns_transfer_error(
-            &catalog,
-            &routes,
-            &fullname,
-            &route_path,
-            &error,
-            Instant::now(),
-        ));
+        let mut downstream = FailOnTailWrite::default();
+        let result = transfer.stream(&mut downstream, false).await;
+        assert!(matches!(&result, Err(PeerTransferFailure::Downstream(_))));
+        if let Err(error) = &result {
+            assert!(!invalidate_mdns_transfer_error(
+                &catalog,
+                &routes,
+                &fullname,
+                &route_path,
+                error,
+                Instant::now(),
+            ));
+        }
         assert!(locked(&routes).get(&route_path, Instant::now()).is_some());
         assert!(!locked(&catalog.backoff).contains_key(&fullname));
+        assert_eq!(blocking_fetches.available_permits(), 1);
+        assert_eq!(decoders.available_permits(), 1);
+        assert_eq!(peer_fetches.available_permits(), 1);
+        provider_task
+            .await
+            .expect("mDNS provider task should complete");
     }
 
     #[test]
