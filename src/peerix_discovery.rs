@@ -137,10 +137,20 @@ async fn blocking_discovery_permit(
     } else {
         &TRACKER_DISCOVERY
     };
-    let pool = Arc::clone(
-        pool.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY / 2))),
+    blocking_discovery_permit_from(
+        Arc::clone(
+            pool.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY / 2))),
+        ),
+        timeout,
     )
-    .acquire_owned();
+    .await
+}
+
+async fn blocking_discovery_permit_from(
+    semaphore: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    let pool = semaphore.acquire_owned();
     tokio::time::timeout(timeout, pool)
         .await
         .map_err(|_| "peerix discovery worker admission deadline expired".to_owned())?
@@ -164,6 +174,14 @@ pub(crate) struct Provider {
     timeout: Duration,
     lan: bool,
     _registration: Option<Registration>,
+    #[cfg(test)]
+    discovery_test_hooks: Option<Arc<DiscoveryTestHooks>>,
+}
+
+#[cfg(test)]
+struct DiscoveryTestHooks {
+    lan_pool: Arc<tokio::sync::Semaphore>,
+    lan_entered: mpsc::Sender<()>,
 }
 
 impl Provider {
@@ -198,6 +216,8 @@ impl Provider {
             timeout: settings.timeout,
             lan: settings.lan,
             _registration: registration,
+            #[cfg(test)]
+            discovery_test_hooks: None,
         })
     }
 }
@@ -443,14 +463,38 @@ impl PeerProvider for Provider {
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
                 let cancelled = Arc::clone(&cancelled);
+                #[cfg(test)]
+                let test_hooks = self.discovery_test_hooks.clone();
                 sources.spawn(async move {
                     let deadline = tokio::time::Instant::now() + timeout;
-                    let permit = match blocking_discovery_permit(
+                    #[cfg(test)]
+                    let permit = {
+                        let semaphore =
+                            test_hooks.as_ref().map(|hooks| Arc::clone(&hooks.lan_pool));
+                        match semaphore {
+                            Some(semaphore) => {
+                                blocking_discovery_permit_from(
+                                    semaphore,
+                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                )
+                                .await
+                            }
+                            None => {
+                                blocking_discovery_permit(
+                                    true,
+                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                                )
+                                .await
+                            }
+                        }
+                    };
+                    #[cfg(not(test))]
+                    let permit = blocking_discovery_permit(
                         true,
                         deadline.saturating_duration_since(tokio::time::Instant::now()),
                     )
-                    .await
-                    {
+                    .await;
+                    let permit = match permit {
                         Ok(permit) => permit,
                         Err(_) => {
                             let _ = sender.send(PeerProviderCandidate::Failure).await;
@@ -466,13 +510,27 @@ impl PeerProvider for Provider {
                     let discovery_cancelled = Arc::clone(&cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        lan_hits_stream(&hash, remaining, Arc::clone(&discovery_cancelled), |hit| {
-                            let sent = hit_sender.blocking_send(hit).is_ok();
-                            if !sent {
-                                discovery_cancelled.store(true, Ordering::Release);
-                            }
-                            sent
-                        })
+                        #[cfg(test)]
+                        let entered = test_hooks.as_ref().map(|hooks| hooks.lan_entered.clone());
+                        #[cfg(not(test))]
+                        let entered: Option<mpsc::Sender<()>> = None;
+                        lan_hits_stream_observed(
+                            &hash,
+                            remaining,
+                            Arc::clone(&discovery_cancelled),
+                            move || {
+                                if let Some(entered) = entered {
+                                    let _ = entered.send(());
+                                }
+                            },
+                            |hit| {
+                                let sent = hit_sender.blocking_send(hit).is_ok();
+                                if !sent {
+                                    discovery_cancelled.store(true, Ordering::Release);
+                                }
+                                sent
+                            },
+                        )
                     });
                     loop {
                         let hit = tokio::select! {
@@ -685,17 +743,30 @@ fn lan_hits_stream(
     hash: &StoreHash,
     timeout: Duration,
     cancelled: Arc<AtomicBool>,
+    on_hit: impl FnMut(PeerProviderHit) -> bool,
+) -> Result<(), String> {
+    lan_hits_stream_observed(hash, timeout, cancelled, || {}, on_hit)
+}
+
+fn lan_hits_stream_observed(
+    hash: &StoreHash,
+    timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+    on_receive_loop: impl FnOnce() + Send + 'static,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
+    let discover_cancelled = Arc::clone(&cancelled);
     lan_hits_stream_with(
         hash,
         timeout,
-        {
-            let discover_cancelled = Arc::clone(&cancelled);
-            move || {
-                let discovery_timeout = timeout / 2;
-                discover_lan_peers(hash, discovery_timeout, &discover_cancelled)
-            }
+        move || {
+            let discovery_timeout = timeout / 2;
+            discover_lan_peers_observed(
+                hash,
+                discovery_timeout,
+                &discover_cancelled,
+                on_receive_loop,
+            )
         },
         cancelled,
         &mut on_hit,
@@ -780,16 +851,18 @@ fn lan_hits_stream_with(
     }
 }
 
-fn discover_lan_peers(
+fn discover_lan_peers_observed(
     hash: &StoreHash,
     timeout: Duration,
     cancelled: &AtomicBool,
+    on_receive_loop: impl FnOnce(),
 ) -> Result<Vec<SocketAddr>, String> {
-    discover_lan_peers_on(
+    discover_lan_peers_on_observed(
         hash,
         timeout,
         SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
         cancelled,
+        on_receive_loop,
     )
 }
 
@@ -1450,6 +1523,59 @@ mod tests {
     }
 
     #[test]
+    fn dropping_provider_discovery_releases_lan_worker_permit() {
+        let state = tempfile::tempdir().unwrap();
+        let endpoint = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(2),
+                    lan_discovery: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let (entered, wait_entered) = mpsc::channel();
+        let provider = Arc::new(Provider {
+            endpoint,
+            trackers: Vec::new(),
+            endpoint_ids: Vec::new(),
+            timeout: Duration::from_secs(4),
+            lan: true,
+            _registration: None,
+            discovery_test_hooks: Some(Arc::new(DiscoveryTestHooks {
+                lan_pool: Arc::clone(&pool),
+                lan_entered: entered,
+            })),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+            let discovery = tokio::spawn(async move { provider.discover(&hash, sender).await });
+            tokio::task::spawn_blocking(move || wait_entered.recv_timeout(Duration::from_secs(2)))
+                .await
+                .unwrap()
+                .expect("LAN receive loop starts");
+            assert_eq!(pool.available_permits(), 0);
+            discovery.abort();
+            let _ = discovery.await;
+            let permit =
+                tokio::time::timeout(Duration::from_secs(1), Arc::clone(&pool).acquire_owned())
+                    .await
+                    .expect("cancelled worker releases permit")
+                    .unwrap();
+            assert_eq!(pool.available_permits(), 0);
+            drop(permit);
+        });
+    }
+
+    #[test]
     fn dropping_discovery_cancellation_guard_signals_waiters() {
         let cancelled = Arc::new(AtomicBool::new(false));
         {
@@ -1869,6 +1995,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             lan: false,
             _registration: None,
+            discovery_test_hooks: None,
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
