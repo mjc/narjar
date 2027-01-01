@@ -2294,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn stalled_lan_candidate_does_not_hide_healthy_candidate() {
+    fn stalled_lan_candidate_does_not_hide_healthy_candidate_before_deadline() {
         use std::io::{Read, Write};
         let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
         let nar = b"lan peer nar";
@@ -2356,7 +2356,7 @@ mod tests {
         let probe = thread::spawn(move || {
             lan_hits_stream_with(
                 &hash,
-                Duration::from_millis(700),
+                Duration::from_secs(1),
                 || {
                     discover_lan_peers_on(
                         &hash,
@@ -2375,6 +2375,35 @@ mod tests {
         responder.join().unwrap();
         stalled_worker.join().unwrap();
         healthy_worker.join().unwrap();
+    }
+
+    #[test]
+    fn early_hit_with_probe_error_before_deadline_is_successful() {
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let fast_peer = SocketAddr::from(([127, 0, 0, 1], 9_701));
+        let failed_peer = SocketAddr::from(([127, 0, 0, 1], 9_702));
+        let (hit_sender, hit_receiver) = mpsc::channel();
+        let result = lan_hits_stream_until_with_probe(
+            &hash,
+            Instant::now() + Duration::from_secs(1),
+            move || Ok(vec![fast_peer, failed_peer]),
+            Arc::new(AtomicBool::new(false)),
+            move |peer, _, _| {
+                if peer == fast_peer {
+                    Ok(Some(test_hit()))
+                } else {
+                    Err("scripted LAN peer failure".to_owned())
+                }
+            },
+            move |hit| hit_sender.send(hit).is_ok(),
+        );
+
+        assert!(
+            hit_receiver
+                .recv_timeout(Duration::from_millis(100))
+                .is_ok()
+        );
+        assert_eq!(result, Ok(()));
     }
 
     #[test]
@@ -2404,7 +2433,7 @@ mod tests {
                 .recv_timeout(Duration::from_millis(100))
                 .is_ok()
         );
-        assert!(result.is_err());
+        assert_eq!(result, Err("peerix LAN probe deadline expired".to_owned()));
     }
 
     #[test]
