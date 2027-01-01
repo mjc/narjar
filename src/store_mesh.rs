@@ -3022,19 +3022,16 @@ async fn lookup_external_provider(
     let mut candidate_budget = PeerCandidateBudget::default();
     loop {
         let candidate = tokio::select! {
-            biased;
-            // A provider can enqueue its final hit and finish at the same
-            // instant as the deadline. Drain that ready hit before timeout.
-            candidate = receiver.recv() => candidate,
+            _ = tokio::time::sleep_until(attempt_deadline) => {
+                failed |= !attempt_is_share;
+                break;
+            }
             result = &mut discovery, if !discovery_finished => {
                 discovery_finished = true;
                 if result.is_err() { failed |= !attempt_is_share; }
                 continue;
             }
-            _ = tokio::time::sleep_until(attempt_deadline) => {
-                failed |= !attempt_is_share;
-                break;
-            }
+            candidate = receiver.recv() => candidate,
         };
         let Some(candidate) = candidate else {
             break;
@@ -3043,6 +3040,9 @@ async fn lookup_external_provider(
             PeerProviderCandidate::Hit(hit) => hit,
             PeerProviderCandidate::Failure => {
                 failed |= !attempt_is_share;
+                if tokio::time::Instant::now() >= attempt_deadline {
+                    break;
+                }
                 continue;
             }
         };
@@ -3125,7 +3125,9 @@ async fn lookup_external_provider(
                             Arc::clone(&state.routes),
                             route_path,
                             identity,
-                            attempt_deadline + PEER_DISCOVERY_DRAIN_GRACE,
+                            attempt_deadline
+                                .checked_add(PEER_DISCOVERY_DRAIN_GRACE)
+                                .unwrap_or(attempt_deadline),
                             tracker,
                             Arc::clone(&state.external_discoveries),
                         ));
@@ -3185,6 +3187,9 @@ async fn retain_external_alternates(
             break;
         };
         let PeerProviderCandidate::Hit(hit) = candidate else {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             continue;
         };
         if !budget.admit_hit() {
@@ -5159,6 +5164,8 @@ mod tests {
 
     struct FailureThenHitProvider(PeerProviderHit);
 
+    struct FailureFloodProvider(Arc<std::sync::atomic::AtomicBool>);
+
     impl PeerProvider for FailureThenHitProvider {
         fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
             crate::cache::metrics::PeerSubstituterSource::Peerix
@@ -5196,6 +5203,50 @@ mod tests {
                     }))
                     .await;
                 Ok(())
+            })
+        }
+    }
+
+    impl PeerProvider for FailureFloodProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn lookup_candidates<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn discover<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+            sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        ) -> PeerProviderFuture<'a, ()> {
+            struct CancellationObserved(Arc<std::sync::atomic::AtomicBool>);
+
+            impl Drop for CancellationObserved {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+
+            let cancelled = Arc::clone(&self.0);
+            Box::pin(async move {
+                let _observed = CancellationObserved(cancelled);
+                loop {
+                    if sender.send(PeerProviderCandidate::Failure).await.is_err() {
+                        return Ok(());
+                    }
+                }
             })
         }
     }
@@ -5765,6 +5816,46 @@ mod tests {
         )
         .await;
         assert!(matches!(result, PeerLookupResult::Hit { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continuous_provider_failures_cannot_starve_deadline_or_cancellation() {
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider: Arc<dyn PeerProvider> =
+            Arc::new(FailureFloodProvider(Arc::clone(&cancelled)));
+        let state = scripted_state(
+            Vec::new(),
+            FetchMode::Http,
+            Arc::new(Semaphore::new(1)),
+            DEFAULT_MAX_NAR_BYTES,
+        );
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            lookup_external_provider(
+                &state,
+                &provider,
+                &store,
+                None,
+                started + Duration::from_millis(25),
+                false,
+            ),
+        )
+        .await
+        .expect("ready failure notifications cannot starve the lookup deadline");
+        assert!(matches!(
+            result,
+            PeerLookupResult::ExternalMiss {
+                outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
+                ..
+            }
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(
+            cancelled.load(Ordering::Acquire),
+            "deadline must drop the live discovery future"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
