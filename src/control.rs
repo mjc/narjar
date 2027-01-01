@@ -266,7 +266,9 @@ fn dispatch_requests(
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if socket::retryable_accept_error(&error) => {
                     eprintln!("narjar: online GC accept failed; retrying: {error}");
-                    thread::park_timeout(Duration::from_millis(100));
+                    thread::park_timeout(crate::retry::randomized_delay(Duration::from_millis(
+                        100,
+                    )));
                 }
                 Err(error) => return Err(error),
             }

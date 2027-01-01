@@ -32,6 +32,7 @@ mod push;
 #[path = "push/windows.rs"]
 mod push;
 mod read_through;
+mod retry;
 mod server;
 mod setup;
 #[cfg(unix)]

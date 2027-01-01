@@ -128,7 +128,16 @@ pub(super) fn retry_after_delay(value: &str) -> Option<Duration> {
 
 fn retry_delay(retry: usize, retry_after: Option<Duration>) -> Duration {
     let multiplier = 1u64 << retry.min(6);
-    retry_after.unwrap_or_else(|| Duration::from_millis(100 * multiplier))
+    let exponential = Duration::from_millis(100 * multiplier);
+    match retry_after {
+        Some(minimum) => crate::retry::randomized_delay_after(
+            minimum,
+            minimum
+                .saturating_add(Duration::from_millis(250))
+                .min(Duration::from_secs(MAX_RETRY_AFTER_SECONDS)),
+        ),
+        None => crate::retry::randomized_delay(exponential),
+    }
 }
 
 fn response_header<'a>(response: &'a Response, name: &str) -> Option<&'a str> {

@@ -15,30 +15,32 @@ const MAX_EXPONENTIAL_SHIFT: u32 = 6;
 struct Entry {
     failures: u32,
     until: Instant,
+    touched: u64,
 }
 
 /// Tracks transient failures without allowing discovered peers to grow memory
-/// use without bound. Retry history is retained until capacity requires eviction
-/// of the earliest expired entry. Unknown peers are temporarily backed off when
-/// all slots are active. Admission is best-effort: checking does not reserve a
-/// slot, so concurrent attempts can pass before their failures are recorded.
+/// use without bound. At capacity the least recently failed peer is evicted,
+/// allowing new peers to be tried. Admission is best-effort: checking does not
+/// reserve a slot, so concurrent attempts can pass before failures are recorded.
 #[derive(Debug)]
 pub(crate) struct PeerBackoff<K> {
     entries: Mutex<BTreeMap<K, Entry>>,
     max_peers: usize,
+    clock: std::sync::atomic::AtomicU64,
 }
 
-impl<K: Ord> Default for PeerBackoff<K> {
+impl<K: Ord + Clone> Default for PeerBackoff<K> {
     fn default() -> Self {
         Self::with_capacity(DEFAULT_MAX_PEERS)
     }
 }
 
-impl<K: Ord> PeerBackoff<K> {
+impl<K: Ord + Clone> PeerBackoff<K> {
     pub(crate) fn with_capacity(max_peers: usize) -> Self {
         Self {
             entries: Mutex::new(BTreeMap::new()),
             max_peers,
+            clock: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -50,9 +52,11 @@ impl<K: Ord> PeerBackoff<K> {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         match entries.get(peer) {
             Some(entry) => now < entry.until,
-            None => {
-                entries.len() >= self.max_peers && entries.values().all(|entry| entry.until > now)
-            }
+            // Unknown peers are never rejected by a full history cache. The
+            // cache bounds retained history; evicting the least recently
+            // touched entry admits new peers fairly without a racy check-then-
+            // reserve protocol. Jitter bounds synchronized retries after loss.
+            None => false,
         }
     }
 
@@ -69,32 +73,34 @@ impl<K: Ord> PeerBackoff<K> {
 
     fn record_failure_at(&self, peer: K, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let touched = self
+            .clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(entry) = entries.get_mut(&peer) {
             entry.failures = entry.failures.saturating_add(1);
-            entry.until = now + backoff_delay(entry.failures);
+            entry.until = now + crate::retry::randomized_delay(backoff_delay(entry.failures));
+            entry.touched = touched;
             return;
         }
 
+        if self.max_peers == 0 {
+            return;
+        }
         if entries.len() >= self.max_peers {
-            let earliest = entries.values().map(|entry| entry.until).min();
-            let Some(expired) = earliest.filter(|until| *until <= now) else {
-                return;
-            };
-            let mut removed = false;
-            entries.retain(|_, entry| {
-                if !removed && entry.until == expired {
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
-            });
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched)
+                .map(|(peer, _)| peer.clone())
+            {
+                entries.remove(&oldest);
+            }
         }
         entries.insert(
             peer,
             Entry {
                 failures: 1,
-                until: now + INITIAL_DELAY,
+                until: now + crate::retry::randomized_delay(INITIAL_DELAY),
+                touched,
             },
         );
     }
@@ -129,22 +135,20 @@ mod tests {
         let entries = backoff.entries.lock().unwrap();
         let entry = entries.get("peer-a").expect("failure entry");
         assert_eq!(entry.failures, 2);
-        assert_eq!(entry.until, now + Duration::from_secs(3));
+        assert!(entry.until >= now + Duration::from_secs(2));
+        assert!(entry.until <= now + Duration::from_secs(3));
     }
 
     #[test]
-    fn success_clears_a_peer_and_active_entries_are_never_evicted_for_capacity() {
+    fn successful_clear_and_capacity_eviction_allow_new_peers() {
         let backoff = PeerBackoff::with_capacity(1);
         backoff.record_failure("peer-a");
         backoff.record_failure("peer-b");
-        assert!(backoff.is_backed_off(&"peer-a"));
         assert!(backoff.is_backed_off(&"peer-b"));
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
 
-        backoff.clear(&"peer-a");
-        assert!(!backoff.is_backed_off(&"peer-a"));
-        backoff.record_failure("peer-b");
-        assert!(backoff.is_backed_off(&"peer-b"));
+        backoff.clear(&"peer-b");
+        assert!(!backoff.is_backed_off(&"peer-b"));
     }
 
     #[test]
@@ -167,15 +171,28 @@ mod tests {
     }
 
     #[test]
-    fn full_active_capacity_blocks_unknown_until_expiry() {
+    fn full_active_capacity_evicts_history_to_admit_unknown_peer() {
         let backoff = PeerBackoff::with_capacity(1);
         let now = Instant::now();
         backoff.record_failure_at("a", now);
-        assert!(backoff.is_backed_off_at(&"b", now));
+        assert!(!backoff.is_backed_off_at(&"b", now));
         backoff.record_failure_at("b", now);
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
-        assert!(!backoff.is_backed_off_at(&"b", now + INITIAL_DELAY));
-        backoff.clear(&"a");
-        assert!(!backoff.is_backed_off_at(&"b", now));
+        assert!(!backoff.entries.lock().unwrap().contains_key("a"));
+        assert!(backoff.entries.lock().unwrap().contains_key("b"));
+    }
+
+    #[test]
+    fn concurrent_new_failures_are_serialized_and_capacity_remains_bounded() {
+        let backoff = std::sync::Arc::new(PeerBackoff::with_capacity(8));
+        std::thread::scope(|scope| {
+            for peer in 0..64 {
+                let backoff = backoff.clone();
+                scope.spawn(move || backoff.record_failure(peer));
+            }
+        });
+        let entries = backoff.entries.lock().unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(entries.values().all(|entry| entry.failures == 1));
     }
 }

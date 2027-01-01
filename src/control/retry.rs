@@ -46,7 +46,7 @@ pub(super) fn request_with_retry(
                             attempt + 2,
                             policy.attempts
                         );
-                        pause(policy.delay);
+                        pause(crate::retry::randomized_delay(policy.delay));
                         None
                     }
                     false => Some(Err(io::Error::other(error))),
@@ -111,7 +111,13 @@ mod tests {
         .unwrap();
         assert!(error.to_string().contains("busy"));
         assert_eq!(calls, 3);
-        assert_eq!(pauses, [Duration::from_secs(1), Duration::from_secs(1)]);
+        assert_eq!(pauses.len(), 2);
+        assert!(
+            pauses
+                .iter()
+                .all(|delay| *delay >= Duration::from_millis(500))
+        );
+        assert!(pauses.iter().all(|delay| *delay <= Duration::from_secs(1)));
     }
 
     #[test]

@@ -407,7 +407,8 @@ impl QueueLayout {
             let delay = base_backoff_secs
                 .saturating_mul(1u64 << exp)
                 .min(max_backoff_secs);
-            item.next_retry_at = now.saturating_add(delay);
+            let jittered = crate::retry::randomized_delay(Duration::from_secs(delay)).as_secs();
+            item.next_retry_at = now.saturating_add(jittered);
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
