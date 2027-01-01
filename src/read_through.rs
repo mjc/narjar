@@ -792,25 +792,27 @@ impl ReadThroughSource {
         deadline: Deadline,
     ) -> Result<(), EdgeMiss> {
         let mut next = 0;
-        let mut failure = EdgeFailure::Authoritative404;
+        let mut failure = EdgeMiss::Failed(EdgeFailure::Authoritative404);
         while next < self.upstreams.len() {
             let (index, metadata) = match self.metadata_from(store, deadline, next) {
                 Ok(found) => found,
-                Err(EdgeFailure::Authoritative404) => return Err(failure.into()),
+                Err(EdgeFailure::Authoritative404) => return Err(failure),
                 Err(error) => return Err(error.into()),
             };
             next = index + 1;
             match self.fill_from_metadata(storage, metadata, deadline) {
                 Ok(()) => return Ok(()),
                 Err(miss) if miss.reason().allows_upstream_source_refresh() => {
-                    if miss.reason() != EdgeFailure::Authoritative404 {
-                        failure = miss.reason();
+                    if miss.reason() != EdgeFailure::Authoritative404
+                        || failure.reason() == EdgeFailure::Authoritative404
+                    {
+                        failure = miss;
                     }
                 }
                 Err(miss) => return Err(miss),
             }
         }
-        Err(failure.into())
+        Err(failure)
     }
 
     fn fill_from_metadata(
