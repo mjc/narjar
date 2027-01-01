@@ -148,6 +148,27 @@ async fn blocking_discovery_permit(
 }
 
 static NEXT_LAN_REQUEST_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+#[cfg(test)]
+static ACTIVE_LAN_BROADCASTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+struct LanBroadcastActivity;
+
+#[cfg(test)]
+impl LanBroadcastActivity {
+    fn enter() -> Self {
+        ACTIVE_LAN_BROADCASTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LanBroadcastActivity {
+    fn drop(&mut self) {
+        ACTIVE_LAN_BROADCASTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
@@ -813,6 +834,8 @@ fn discover_lan_peers_on(
         .send_to(&request, target)
         .map_err(|error| format!("cannot send peerix LAN discovery request: {error}"))?;
 
+    #[cfg(test)]
+    let _activity = LanBroadcastActivity::enter();
     let deadline = Instant::now() + timeout;
     let mut peers = BTreeSet::new();
     let mut response = [0; LAN_PACKET_HEADER + 2];
@@ -1912,10 +1935,24 @@ mod tests {
         runtime.block_on(async move {
             let (sender, _receiver) = tokio::sync::mpsc::channel(1);
             let query = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+            let baseline = ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire);
             let discovery = tokio::spawn(async move { provider.discover(&query, sender).await });
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire) <= baseline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("LAN worker entered its receive loop");
             discovery.abort();
             let _ = discovery.await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire) > baseline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("cancelled LAN worker exited its receive loop");
             let mut permits = Vec::new();
             for _ in 0..MAX_BLOCKING_DISCOVERY / 2 {
                 permits.push(
