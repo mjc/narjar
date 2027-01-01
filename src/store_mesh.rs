@@ -4668,6 +4668,9 @@ impl MdnsNarTransfer<'_> {
             return Ok(false);
         }
         if let Err(error) = verifier.finish().await {
+            if !error.is_peer_failure() {
+                return Err(error);
+            }
             eprintln!("narjar: mDNS NAR verification failed: {error}");
             invalidate_mdns_route(
                 &catalog,
