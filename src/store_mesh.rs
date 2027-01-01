@@ -7435,7 +7435,7 @@ mod tests {
             route_path: route_path.clone(),
             max_nar_bytes: 1024,
             max_encoded_nar_bytes: 1024 * 1024,
-            max_decoder_memory_bytes: 1024 * 1024,
+            max_decoder_memory_bytes: 64 * 1024 * 1024,
             blocking_fetches: Arc::clone(&blocking_fetches),
             decoders: Arc::clone(&decoders),
             peer_fetches: Arc::clone(&peer_fetches),
