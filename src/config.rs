@@ -419,6 +419,12 @@ pub(crate) struct ServeArgs {
     /// Allow this nix-store-mesh peer to connect without querying it for substitutions.
     #[arg(long = "store-mesh-allow", value_name = "NAME=TARGET")]
     store_mesh_allow: Vec<String>,
+    /// Discover store-mesh peers with mDNS and allow private-LAN/Tailscale inbound peers.
+    #[arg(
+        long = "store-mesh-autodiscover",
+        env = "NARJAR_STORE_MESH_AUTODISCOVER"
+    )]
+    store_mesh_autodiscover: bool,
     /// Publish shareable paths to nix-store-mesh peers on this address.
     #[arg(
         long = "store-mesh-listen",
@@ -546,6 +552,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
         #[cfg(not(unix))]
         if !args.store_mesh_host.is_empty()
             || !args.store_mesh_allow.is_empty()
+            || args.store_mesh_autodiscover
             || args.store_mesh_listen.is_some()
             || args.peer_substituter_mdns
             || args.peer_substituter_read_through
@@ -564,8 +571,11 @@ impl TryFrom<ServeArgs> for ServeConfig {
             if !matches!(source, ServeSource::FlatCache { .. }) {
                 return Err("peer read-through requires a separate flat-cache source".to_owned());
             }
-            if args.store_mesh_host.is_empty() && !args.peer_substituter_mdns {
-                return Err("peer read-through requires a mesh host or mDNS browsing".to_owned());
+            if args.store_mesh_host.is_empty()
+                && !args.peer_substituter_mdns
+                && !args.store_mesh_autodiscover
+            {
+                return Err("peer read-through requires a mesh host or mDNS discovery".to_owned());
             }
         }
         Ok(Self {
@@ -607,6 +617,7 @@ fn store_mesh_settings(
         &args.store_mesh_allow,
         args.store_mesh_listen.as_deref(),
         args.peer_substituter_mdns,
+        args.store_mesh_autodiscover,
         std::time::Duration::from_secs(args.io_timeout_seconds.get()),
         crate::store_mesh::MeshResourceLimits {
             max_nar_bytes: args.max_nar_bytes.get(),

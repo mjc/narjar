@@ -232,3 +232,23 @@ fn store_mesh_allow_enables_inbound_without_read_through_target() {
         .is_err()
     );
 }
+
+#[test]
+fn store_mesh_autodiscovery_is_explicit_and_enables_mesh_without_static_hosts() {
+    let config = parse_serve_config(&["--store-mesh-autodiscover"])
+        .expect("autodiscovery config should parse");
+    let mesh = config
+        .store_mesh
+        .expect("autodiscovery enables mesh runtime");
+    assert!(mesh.autodiscover_enabled);
+    assert!(mesh.hosts.is_empty());
+    assert!(mesh.listen.is_none());
+    assert!(
+        parse_serve_config(&[
+            "--store-mesh-autodiscover",
+            "--peer-substituter-read-through"
+        ])
+        .expect("autodiscovery can provide read-through peers")
+        .peer_read_through
+    );
+}

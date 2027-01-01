@@ -413,6 +413,7 @@
       "--store-mesh-listen"
       cfg.storeMesh.listen
     ]
+    ++ lib.optional cfg.storeMesh.autodiscover "--store-mesh-autodiscover"
   );
   zfsProperties = [
     "mountpoint"
@@ -719,6 +720,7 @@ in {
         default = null;
         description = "HTTP/2 address for shareable paths. Unset publishes nothing.";
       };
+      autodiscover = lib.mkEnableOption "mDNS store-mesh peer discovery and private-LAN/Tailscale inbound authorization";
     };
 
     listen = lib.mkOption {
@@ -964,12 +966,12 @@ in {
             !cfg.nativeStore.enable
             && !cfg.edge.enable
             && cfg.auth.readTokens == null
-            && (cfg.storeMesh.hosts != {} || cfg.peerSubstituter.mdns)
+            && (cfg.storeMesh.hosts != {} || cfg.peerSubstituter.mdns || cfg.storeMesh.autodiscover)
             && isCanonicalAbsoluteDirectory cfg.dataDir
             && !pathsOverlap cfg.dataDir "/nix/store"
             && (!cfg.p2p.enable || !pathsOverlap cfg.dataDir cfg.p2p.storeDir)
           );
-        message = "Peer read-through requires a dedicated public Narjar cache outside the Nix store and a mesh host or mDNS browsing.";
+        message = "Peer read-through requires a dedicated public Narjar cache outside the Nix store and a mesh host or mDNS discovery.";
       }
       {
         assertion = cfg.storeMesh.listen == null || cfg.storeMesh.listen != "";
@@ -1136,7 +1138,7 @@ in {
               "AF_INET"
               "AF_INET6"
             ]
-            ++ lib.optional (cfg.discovery.enable || cfg.peerSubstituter.mdns) "AF_NETLINK";
+            ++ lib.optional (cfg.discovery.enable || cfg.peerSubstituter.mdns || cfg.storeMesh.autodiscover) "AF_NETLINK";
           RestrictNamespaces = true;
           RestrictRealtime = true;
           SystemCallArchitectures = "native";

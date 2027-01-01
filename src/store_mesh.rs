@@ -5,8 +5,8 @@
 //! narinfo, and the NAR request goes back to the host that answered. Outbound
 //! requests are HTTP/2 and are dialed only when the address is inside the
 //! Tailscale ranges. A listen address publishes shareable paths over HTTP/2.
-//! A client is accepted only when its source address is a Tailscale address of
-//! a host in the map. mDNS advertisement and browse are left alone.
+//! Inbound access stays source-IP allowlisted unless autodiscovery is explicitly
+//! enabled, which authorizes private LAN and Tailscale source ranges.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,7 +21,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use mdns_sd::{DaemonEvent, DaemonStatus, ServiceDaemon};
+use mdns_sd::{DaemonEvent, DaemonStatus, ServiceDaemon, ServiceEvent};
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -77,6 +77,8 @@ pub(crate) const NAR_ROUTE_TTL: Duration = Duration::from_secs(60 * 86400 + 3600
 #[cfg_attr(not(test), allow(dead_code))]
 const DEFAULT_MAX_NAR_BYTES: u64 = 17_179_869_184;
 const MAX_MDNS_CACHES: usize = 64;
+const MAX_MDNS_MESH_ADDRESSES: usize = 4;
+const STORE_MESH_SERVICE_TYPE: &str = "_narjar-store-mesh._tcp.local.";
 const OUTSIDE_MESH_RANGES: &str = "mesh address is outside the private LAN and tailscale ranges";
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
@@ -103,6 +105,7 @@ pub(crate) struct MeshSettings {
     pub(crate) hosts: Vec<MeshHost>,
     pub(crate) listen: Option<SocketAddr>,
     pub(crate) mdns_enabled: bool,
+    pub(crate) autodiscover_enabled: bool,
     pub(crate) stall_timeout: Duration,
     pub(crate) substituter: SocketAddr,
     pub(crate) max_nar_bytes: u64,
@@ -164,6 +167,7 @@ pub(crate) fn settings_from_cli(
         &[],
         listen,
         mdns_enabled,
+        false,
         stall_timeout,
         MeshResourceLimits::default(),
     )
@@ -174,10 +178,16 @@ pub(crate) fn settings_from_cli_with_allow_and_resource_limits(
     allow: &[String],
     listen: Option<&str>,
     mdns_enabled: bool,
+    autodiscover_enabled: bool,
     stall_timeout: Duration,
     limits: MeshResourceLimits,
 ) -> Result<Option<MeshSettings>, String> {
-    if hosts.is_empty() && allow.is_empty() && listen.is_none() && !mdns_enabled {
+    if hosts.is_empty()
+        && allow.is_empty()
+        && listen.is_none()
+        && !mdns_enabled
+        && !autodiscover_enabled
+    {
         return Ok(None);
     }
     if stall_timeout.is_zero() {
@@ -204,6 +214,7 @@ pub(crate) fn settings_from_cli_with_allow_and_resource_limits(
         hosts: parsed,
         listen,
         mdns_enabled,
+        autodiscover_enabled,
         stall_timeout,
         substituter: substituter_socket(),
         max_nar_bytes: limits.max_nar_bytes,
@@ -367,6 +378,14 @@ pub(crate) fn source_allowed(ip: IpAddr, hosts: &[MeshHost]) -> bool {
             .any(|host| host.literal_ip().map(|addr| addr.to_canonical()) == Some(canonical))
 }
 
+fn client_allowed(ip: IpAddr, hosts: &[MeshHost], resolved: &[IpAddr], autodiscover: bool) -> bool {
+    let canonical = ip.to_canonical();
+    is_mesh_addr(canonical)
+        && (source_allowed(canonical, hosts)
+            || resolved.iter().any(|addr| addr.to_canonical() == canonical)
+            || autodiscover)
+}
+
 pub(crate) fn fetch_targets<'a>(hosts: &'a [MeshHost], own: &[u8]) -> Vec<&'a MeshHost> {
     hosts
         .iter()
@@ -446,6 +465,7 @@ impl Http2Pool {
 
 struct MeshState {
     hosts: Vec<MeshHost>,
+    autodiscover: bool,
     own: Vec<u8>,
     allow: Mutex<NameAllow>,
     usable: Mutex<BTreeSet<String>>,
@@ -641,6 +661,80 @@ struct MdnsCatalog {
     self_names: SelfMdnsNames,
     public_origin: Option<String>,
     listener: SocketAddr,
+    mesh_peers: Mutex<BTreeMap<String, Vec<MeshHost>>>,
+    autodiscover_enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AdvertisedMeshPeer {
+    hosts: Vec<MeshHost>,
+}
+
+#[derive(Default)]
+struct MeshPeerCatalog {
+    peers: BTreeMap<String, AdvertisedMeshPeer>,
+}
+
+impl MeshPeerCatalog {
+    fn record(&mut self, event: ServiceEvent) {
+        match event {
+            ServiceEvent::ServiceResolved(service) => {
+                self.peers.remove(service.get_fullname());
+                if let Ok(peer) = AdvertisedMeshPeer::try_from(service.as_ref()) {
+                    self.peers.insert(service.get_fullname().to_owned(), peer);
+                    while self.peers.len() > MAX_MDNS_CACHES {
+                        let Some(first) = self.peers.keys().next().cloned() else {
+                            break;
+                        };
+                        self.peers.remove(&first);
+                    }
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, fullname) => {
+                self.peers.remove(&fullname);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TryFrom<&mdns_sd::ResolvedService> for AdvertisedMeshPeer {
+    type Error = &'static str;
+
+    fn try_from(service: &mdns_sd::ResolvedService) -> Result<Self, Self::Error> {
+        if service.ty_domain != STORE_MESH_SERVICE_TYPE
+            || service.get_property_val_str("narjar") != Some("1")
+            || service.get_property_val_str("store-mesh") != Some("1")
+            || !service.is_valid()
+            || service.get_fullname().len() > 255
+        {
+            return Err("unsupported store-mesh advertisement");
+        }
+        let name = service
+            .get_hostname()
+            .trim_end_matches('.')
+            .strip_suffix(".local")
+            .ok_or("store-mesh hostname is not local")?;
+        if !valid_token(name) {
+            return Err("invalid store-mesh hostname");
+        }
+        let hosts = service
+            .get_addresses()
+            .iter()
+            .filter_map(|address| scoped_socket_address(address, service.get_port()))
+            .filter(|address| is_mesh_addr(address.ip()))
+            .take(MAX_MDNS_MESH_ADDRESSES)
+            .map(|address| MeshHost {
+                name: name.to_owned(),
+                target: HostTarget::Socket(address),
+                fetch: true,
+            })
+            .collect::<Vec<_>>();
+        if hosts.is_empty() {
+            return Err("store-mesh advertisement has no private address");
+        }
+        Ok(Self { hosts })
+    }
 }
 
 #[derive(Debug)]
@@ -825,13 +919,20 @@ async fn fetch_mdns_bytes(
 }
 
 impl MdnsCatalog {
-    fn new(self_names: SelfMdnsNames, public_origin: Option<String>, listener: SocketAddr) -> Self {
+    fn new(
+        self_names: SelfMdnsNames,
+        public_origin: Option<String>,
+        listener: SocketAddr,
+        autodiscover_enabled: bool,
+    ) -> Self {
         Self {
             caches: Mutex::new(BTreeMap::new()),
             backoff: Mutex::new(BTreeMap::new()),
             self_names,
             public_origin: public_origin.map(|origin| origin.to_ascii_lowercase()),
             listener,
+            mesh_peers: Mutex::new(BTreeMap::new()),
+            autodiscover_enabled,
         }
     }
 
@@ -850,6 +951,30 @@ impl MdnsCatalog {
             );
         }
         *caches = next;
+    }
+
+    fn replace_mesh(&self, catalog: &MeshPeerCatalog) {
+        let mut peers = locked(&self.mesh_peers);
+        *peers = catalog
+            .peers
+            .iter()
+            .take(MAX_MDNS_CACHES)
+            .map(|(fullname, peer)| (fullname.to_ascii_lowercase(), peer.hosts.clone()))
+            .collect();
+    }
+
+    fn mesh_candidates(&self, own: &[u8]) -> Vec<MeshHost> {
+        let listeners = listener_addresses(self.listener);
+        locked(&self.mesh_peers)
+            .iter()
+            .flat_map(|(_, hosts)| hosts.iter())
+            .filter(|host| host.name().as_bytes() != own)
+            .filter(|host| {
+                host.socket()
+                    .is_some_and(|addr| !matches_listener_address(addr, &listeners))
+            })
+            .cloned()
+            .collect()
     }
 
     fn candidates(&self, now: Instant) -> Vec<MdnsCache> {
@@ -930,13 +1055,27 @@ struct MdnsBrowser {
 }
 
 impl MdnsBrowser {
-    fn start(catalog: Arc<MdnsCatalog>) -> Result<Self, String> {
+    fn start(
+        catalog: Arc<MdnsCatalog>,
+        browse_caches: bool,
+        autodiscover: bool,
+        listen: Option<SocketAddr>,
+    ) -> Result<Self, String> {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = Arc::clone(&stopping);
         let (started, ready) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("narjar-peer-mdns".to_owned())
-            .spawn(move || run_mdns_browser(catalog, worker_stop, started))
+            .spawn(move || {
+                run_mdns_browser(
+                    catalog,
+                    browse_caches,
+                    autodiscover,
+                    listen,
+                    worker_stop,
+                    started,
+                )
+            })
             .map_err(|error| format!("cannot start peer mDNS browser: {error}"))?;
         match ready.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(Self {
@@ -969,6 +1108,9 @@ impl Drop for MdnsBrowser {
 
 fn run_mdns_browser(
     shared: Arc<MdnsCatalog>,
+    browse_caches: bool,
+    autodiscover: bool,
+    listen: Option<SocketAddr>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     started: mpsc::SyncSender<Result<(), String>>,
 ) {
@@ -987,9 +1129,16 @@ fn run_mdns_browser(
             return;
         }
     };
-    let receivers = match SERVICE_TYPES
+    let mut service_types = Vec::new();
+    if browse_caches {
+        service_types.extend(SERVICE_TYPES);
+    }
+    if autodiscover {
+        service_types.push(STORE_MESH_SERVICE_TYPE);
+    }
+    let receivers = match service_types
+        .iter()
         .map(|kind| daemon.browse(kind))
-        .into_iter()
         .collect::<Result<Vec<_>, _>>()
     {
         Ok(receivers) => receivers,
@@ -999,8 +1148,56 @@ fn run_mdns_browser(
             return;
         }
     };
+    let registration = if autodiscover {
+        listen
+            .map(|address| {
+                let hostname = own_hostname();
+                let hostname = String::from_utf8_lossy(&hostname);
+                let hostname = hostname.trim_end_matches('.');
+                let instance = format!("narjar-{hostname}");
+                let local_hostname = if hostname.ends_with(".local") {
+                    format!("{hostname}.")
+                } else {
+                    format!("{hostname}.local.")
+                };
+                let addresses = if address.ip().is_unspecified() {
+                    String::new()
+                } else {
+                    address.ip().to_string()
+                };
+                mdns_sd::ServiceInfo::new(
+                    STORE_MESH_SERVICE_TYPE,
+                    &instance,
+                    &local_hostname,
+                    &addresses,
+                    address.port(),
+                    [("narjar", "1"), ("store-mesh", "1")].as_slice(),
+                )
+                .and_then(|info| {
+                    let info = if address.ip().is_unspecified() {
+                        info.enable_addr_auto()
+                    } else {
+                        info
+                    };
+                    let fullname = info.get_fullname().to_owned();
+                    daemon.register(info).map(|_| fullname)
+                })
+            })
+            .transpose()
+    } else {
+        Ok(None)
+    };
+    let registration = match registration {
+        Ok(registration) => registration,
+        Err(error) => {
+            let _ = started.send(Err(format!("cannot advertise store-mesh service: {error}")));
+            let _ = shutdown_mdns(&daemon);
+            return;
+        }
+    };
     let _ = started.send(Ok(()));
     let mut catalog = Catalog::new(MAX_MDNS_CACHES);
+    let mut mesh_catalog = MeshPeerCatalog::default();
     let mut receiver = 0usize;
     while !stopping.load(Ordering::Acquire) {
         for event in events.try_iter().take(100) {
@@ -1012,8 +1209,13 @@ fn run_mdns_browser(
         receiver = receiver.wrapping_add(1);
         match source.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => {
-                catalog.record(event);
-                shared.replace(&catalog);
+                if source_type_is_mesh(&event) {
+                    mesh_catalog.record(event);
+                    shared.replace_mesh(&mesh_catalog);
+                } else {
+                    catalog.record(event);
+                    shared.replace(&catalog);
+                }
             }
             Err(mdns_sd::RecvTimeoutError::Timeout) => {}
             Err(mdns_sd::RecvTimeoutError::Disconnected) => {
@@ -1022,9 +1224,12 @@ fn run_mdns_browser(
             }
         }
     }
-    SERVICE_TYPES.iter().for_each(|kind| {
+    service_types.iter().for_each(|kind| {
         let _ = daemon.stop_browse(kind);
     });
+    if let Some(registration) = registration {
+        let _ = daemon.unregister(&registration);
+    }
     if let Err(error) = shutdown_mdns(&daemon) {
         eprintln!("narjar: cannot stop peer mDNS browser: {error}");
     }
@@ -1039,6 +1244,27 @@ fn shutdown_mdns(daemon: &ServiceDaemon) -> Result<(), String> {
     {
         DaemonStatus::Shutdown => Ok(()),
         _ => Err("peer mDNS daemon did not shut down".to_owned()),
+    }
+}
+
+fn source_type_is_mesh(event: &ServiceEvent) -> bool {
+    match event {
+        ServiceEvent::ServiceResolved(service) => service.ty_domain == STORE_MESH_SERVICE_TYPE,
+        ServiceEvent::ServiceRemoved(service_type, _) => service_type == STORE_MESH_SERVICE_TYPE,
+        ServiceEvent::SearchStarted(service_type)
+        | ServiceEvent::SearchStopped(service_type)
+        | ServiceEvent::ServiceFound(service_type, _) => service_type == STORE_MESH_SERVICE_TYPE,
+        _ => false,
+    }
+}
+
+fn scoped_socket_address(address: &mdns_sd::ScopedIp, port: u16) -> Option<SocketAddr> {
+    match address {
+        mdns_sd::ScopedIp::V4(address) => Some(SocketAddr::from((*address.addr(), port))),
+        mdns_sd::ScopedIp::V6(address) => Some(
+            std::net::SocketAddrV6::new(*address.addr(), port, 0, address.scope_id().index).into(),
+        ),
+        _ => None,
     }
 }
 
@@ -1183,12 +1409,8 @@ impl StoreMesh {
             mdns_identity.self_names,
             mdns_identity.public_origin,
             mdns_identity.listener,
+            settings.autodiscover_enabled,
         ));
-        let mdns_browser = if settings.mdns_enabled && matches!(&fetch, FetchMode::Http) {
-            Some(MdnsBrowser::start(Arc::clone(&mdns_catalog))?)
-        } else {
-            None
-        };
         let substituter_addr = substituter
             .as_ref()
             .map(|substituter| {
@@ -1202,9 +1424,22 @@ impl StoreMesh {
             .map(|listener| listener.local_addr())
             .transpose()
             .map_err(|error| format!("cannot inspect store mesh listener: {error}"))?;
+        let mdns_browser = if (settings.mdns_enabled || settings.autodiscover_enabled)
+            && matches!(&fetch, FetchMode::Http)
+        {
+            Some(MdnsBrowser::start(
+                Arc::clone(&mdns_catalog),
+                settings.mdns_enabled,
+                settings.autodiscover_enabled,
+                listen_addr,
+            )?)
+        } else {
+            None
+        };
         let (shutdown, watch_rx) = watch::channel(false);
         let state = Arc::new(MeshState {
             hosts: settings.hosts.clone(),
+            autodiscover: settings.autodiscover_enabled,
             own: own_hostname(),
             allow: Mutex::new(allow),
             usable: Mutex::new(BTreeSet::new()),
@@ -1275,6 +1510,7 @@ async fn bind_listeners(
 ) -> Result<(Option<TcpListener>, Option<TcpListener>, NameAllow), String> {
     let substituter_enabled = settings.hosts.iter().any(MeshHost::fetch_enabled)
         || settings.mdns_enabled
+        || settings.autodiscover_enabled
         || has_providers;
     let substituter = if substituter_enabled {
         Some(
@@ -1499,12 +1735,6 @@ async fn connect_host(
     Ok(stream)
 }
 
-fn client_allowed(ip: IpAddr, hosts: &[MeshHost], resolved: &[IpAddr]) -> bool {
-    let canonical = ip.to_canonical();
-    source_allowed(canonical, hosts)
-        || (is_mesh_addr(canonical) && resolved.iter().any(|addr| addr.to_canonical() == canonical))
-}
-
 async fn serve_listener(
     listener: TcpListener,
     state: Arc<MeshState>,
@@ -1520,7 +1750,7 @@ async fn serve_listener(
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { break };
                 let allow = current_allow(&state).await;
-                if !client_allowed(peer.ip(), &state.hosts, &allow) {
+                if !client_allowed(peer.ip(), &state.hosts, &allow, state.autodiscover) {
                     drop(stream);
                     continue;
                 }
@@ -2816,7 +3046,11 @@ async fn lookup_peer_narinfo(
     let mut mdns_failed = false;
     let mut usable_hosts = Vec::new();
     let mut unverified_hosts = Vec::new();
-    for host in fetch_targets(&state.hosts, &state.own) {
+    let mut all_hosts = state.hosts.clone();
+    if state.mdns_catalog.autodiscover_enabled {
+        all_hosts.extend(state.mdns_catalog.mesh_candidates(&state.own));
+    }
+    for host in fetch_targets(&all_hosts, &state.own) {
         if mesh_peer_is_backed_off(state, host, Instant::now()) {
             mesh_failed = true;
         } else if locked(&state.usable).contains(host.name()) {
@@ -4438,6 +4672,7 @@ mod tests {
     ) -> MeshState {
         MeshState {
             hosts,
+            autodiscover: false,
             own: own_hostname(),
             allow: Mutex::new(NameAllow {
                 by_host: BTreeMap::new(),
@@ -4458,6 +4693,7 @@ mod tests {
                 Arc::new(Mutex::new(BTreeSet::new())),
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
+                false,
             )),
             peer_providers: Vec::new(),
             fetch,
@@ -4539,6 +4775,7 @@ mod tests {
             &["cache=100.64.0.3".to_owned()],
             Some("100.64.0.1:9722"),
             false,
+            false,
             Duration::from_secs(1),
             MeshResourceLimits::default(),
         )
@@ -4557,11 +4794,35 @@ mod tests {
                 &["peer=100.64.0.3".to_owned()],
                 Some("100.64.0.1:9722"),
                 false,
+                false,
                 Duration::from_secs(1),
                 MeshResourceLimits::default(),
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn mdns_mesh_catalog_accepts_only_versioned_private_mesh_advertisements() {
+        let advertisement = |name: &str, address: &str| {
+            mdns_sd::ServiceInfo::new(
+                STORE_MESH_SERVICE_TYPE,
+                name,
+                "peer.local.",
+                address,
+                9722,
+                [("narjar", "1"), ("store-mesh", "1")].as_slice(),
+            )
+            .expect("service info")
+            .as_resolved_service()
+        };
+        let peer = AdvertisedMeshPeer::try_from(&advertisement("peer", "192.168.1.9"))
+            .expect("private LAN peer");
+        assert_eq!(peer.hosts.len(), 1);
+        assert_eq!(peer.hosts[0].name(), "peer");
+        assert_eq!(peer.hosts[0].socket().unwrap().port(), 9722);
+        assert!(AdvertisedMeshPeer::try_from(&advertisement("peer", "203.0.113.9")).is_err());
+        assert!(AdvertisedMeshPeer::try_from(&advertisement("peer", "127.0.0.1")).is_err());
     }
 
     #[test]
@@ -4748,6 +5009,7 @@ mod tests {
             hosts: Vec::new(),
             listen: None,
             mdns_enabled: false,
+            autodiscover_enabled: false,
             stall_timeout: Duration::from_secs(1),
             substituter: address,
             max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
@@ -4821,6 +5083,7 @@ mod tests {
         });
         let mut state = MeshState {
             hosts: Vec::new(),
+            autodiscover: false,
             own: own_hostname(),
             allow: Mutex::new(NameAllow {
                 by_host: BTreeMap::new(),
@@ -4841,6 +5104,7 @@ mod tests {
                 Arc::new(Mutex::new(BTreeSet::new())),
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
+                false,
             )),
             peer_providers: vec![
                 Arc::new(DelayedTestPeerProvider {
@@ -4942,6 +5206,7 @@ mod tests {
             Arc::clone(&self_names),
             Some("https://cache.example".to_owned()),
             "127.0.0.1:9740".parse().unwrap(),
+            false,
         );
         let make_cache = |fullname: &str, origin: &str, address: SocketAddr| MdnsCache {
             fullname: fullname.to_owned(),
@@ -5756,6 +6021,7 @@ mod tests {
         let self_names = Arc::new(Mutex::new(BTreeSet::new()));
         let state = MeshState {
             hosts: Vec::new(),
+            autodiscover: false,
             own: own_hostname(),
             allow: Mutex::new(NameAllow {
                 by_host: BTreeMap::new(),
@@ -5776,6 +6042,7 @@ mod tests {
                 self_names,
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
+                false,
             )),
             peer_providers: Vec::new(),
             fetch: FetchMode::Http,
@@ -5981,6 +6248,7 @@ mod tests {
             Arc::new(Mutex::new(BTreeSet::new())),
             None,
             "127.0.0.1:9740".parse().unwrap(),
+            false,
         ));
         locked(&catalog.caches).insert(
             "cache._http._tcp.local.".to_owned(),
@@ -6036,6 +6304,7 @@ mod tests {
 
         let mut state = MeshState {
             hosts: Vec::new(),
+            autodiscover: false,
             own: own_hostname(),
             allow: Mutex::new(NameAllow {
                 by_host: BTreeMap::new(),
@@ -6186,6 +6455,7 @@ mod tests {
                 Arc::new(Mutex::new(BTreeSet::new())),
                 None,
                 "127.0.0.1:9740".parse().unwrap(),
+                false,
             ));
             locked(&catalog.caches).insert(
                 fullname.clone(),
@@ -6238,6 +6508,7 @@ mod tests {
             });
             let state = MeshState {
                 hosts: Vec::new(),
+                autodiscover: false,
                 own: own_hostname(),
                 allow: Mutex::new(NameAllow {
                     by_host: BTreeMap::new(),
@@ -6431,21 +6702,23 @@ mod tests {
         let moved = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 3));
         let public = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
         assert!(apply_resolution(None, Err("dns".into())).is_none());
-        assert!(!client_allowed(previous, &hosts, &[]));
+        assert!(!client_allowed(previous, &hosts, &[], false));
 
         let first = apply_resolution(None, Ok(vec![previous])).expect("first");
-        assert!(client_allowed(previous, &hosts, &first));
-        assert!(!client_allowed(moved, &hosts, &first));
-        assert!(!client_allowed(public, &hosts, &[public]));
+        assert!(client_allowed(previous, &hosts, &first, false));
+        assert!(!client_allowed(moved, &hosts, &first, false));
+        assert!(!client_allowed(public, &hosts, &[public], false));
+        assert!(client_allowed(moved, &hosts, &[], true));
+        assert!(!client_allowed(public, &hosts, &[], true));
 
         let next = apply_resolution(Some(&first), Ok(vec![moved])).expect("moved");
-        assert!(!client_allowed(previous, &hosts, &next));
-        assert!(client_allowed(moved, &hosts, &next));
+        assert!(!client_allowed(previous, &hosts, &next, false));
+        assert!(client_allowed(moved, &hosts, &next, false));
 
         let kept = apply_resolution(Some(&next), Err("dns".into())).expect("kept");
         assert_eq!(kept, vec![moved]);
-        assert!(client_allowed(moved, &hosts, &kept));
-        assert!(!client_allowed(previous, &hosts, &kept));
+        assert!(client_allowed(moved, &hosts, &kept, false));
+        assert!(!client_allowed(previous, &hosts, &kept, false));
     }
 
     #[test]

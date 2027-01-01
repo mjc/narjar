@@ -73,6 +73,15 @@
       peerSubstituter.mdns = true;
     };
   };
+  autodiscover = evaluate {
+    services.narjar = {
+      enable = true;
+      storeMesh = {
+        autodiscover = true;
+        listen = "0.0.0.0:9722";
+      };
+    };
+  };
   readThrough = overrides:
     evaluate {
       services.narjar =
@@ -87,6 +96,7 @@
     };
   meshCommand = mesh.systemd.services.narjar.serviceConfig.ExecStart;
   mdnsCommand = mdns.systemd.services.narjar.serviceConfig.ExecStart;
+  autodiscoverCommand = autodiscover.systemd.services.narjar.serviceConfig.ExecStart;
 in
   assert valid defaults;
   assert valid enabled;
@@ -140,6 +150,9 @@ in
   assert lib.hasInfix "--store-mesh-host 'other=100.64.0.2'" meshCommand;
   assert lib.hasInfix "--store-mesh-host 'peer.tail=[fd7a:115c:a1e0::8]:9730'" meshCommand;
   assert lib.hasInfix "--store-mesh-listen 100.64.0.1:9722" meshCommand;
+  assert valid autodiscover;
+  assert lib.hasInfix "--store-mesh-autodiscover" autodiscoverCommand;
+  assert builtins.elem "AF_NETLINK" autodiscover.systemd.services.narjar.serviceConfig.RestrictAddressFamilies;
   assert !(lib.hasInfix "trusted=true" meshCommand);
   assert mesh.nix.settings.substituters == defaults.nix.settings.substituters;
   assert valid mdns;
@@ -156,6 +169,10 @@ in
   });
   assert !valid (readThrough {auth.readTokens = "/run/secrets/read";});
   assert !valid (readThrough {peerSubstituter.mdns = false;});
+  assert valid (readThrough {
+    peerSubstituter.mdns = false;
+    storeMesh.autodiscover = true;
+  });
   assert lib.hasInfix "--peer-substituter-mdns" mdnsCommand;
   assert !(lib.hasInfix "--advertise" mdnsCommand);
   assert builtins.elem "AF_NETLINK" mdns.systemd.services.narjar.serviceConfig.RestrictAddressFamilies;
