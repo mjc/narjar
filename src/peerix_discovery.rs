@@ -573,38 +573,46 @@ impl PeerProvider for Provider {
                             },
                         )
                     });
-                    let mut output_limit_reached = false;
-                    loop {
-                        let hit = tokio::select! {
-                            hit = hit_receiver.recv() => hit,
-                            _ = output.sender.closed() => {
-                                output.cancelled.store(true, Ordering::Release);
-                                break;
-                            }
-                            _ = wait_for_cancel(&output.cancelled) => break,
-                            _ = tokio::time::sleep_until(output.deadline) => {
-                                output.mark_timed_out();
-                                break;
-                            }
-                        };
-                        let Some(hit) = hit else { break };
-                        if !output_limit_reached && !output.emit(hit).await {
-                            if output.cancelled.load(Ordering::Acquire) {
-                                break;
-                            }
-                            output_limit_reached = true;
-                        }
-                    }
-                    drop(hit_receiver);
-                    if !matches!(discovery.await, Ok(Ok(()))) {
-                        let _ = output.send_failure().await;
-                    }
+                    forward_lan_discovery_hits(hit_receiver, discovery, output).await;
                 });
             }
             drop(sender);
             while sources.join_next().await.is_some() {}
             output.finish()
         })
+    }
+}
+
+async fn forward_lan_discovery_hits(
+    mut hit_receiver: tokio::sync::mpsc::Receiver<PeerProviderHit>,
+    discovery: tokio::task::JoinHandle<Result<(), String>>,
+    output: DiscoveryEmitter,
+) {
+    let mut output_limit_reached = false;
+    loop {
+        let hit = tokio::select! {
+            hit = hit_receiver.recv() => hit,
+            _ = output.sender.closed() => {
+                output.cancelled.store(true, Ordering::Release);
+                break;
+            }
+            _ = wait_for_cancel(&output.cancelled) => break,
+            _ = tokio::time::sleep_until(output.deadline) => {
+                output.mark_timed_out();
+                break;
+            }
+        };
+        let Some(hit) = hit else { break };
+        if !output_limit_reached && !output.emit(hit).await {
+            if output.cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            output_limit_reached = true;
+        }
+    }
+    drop(hit_receiver);
+    if !matches!(discovery.await, Ok(Ok(()))) {
+        let _ = output.send_failure().await;
     }
 }
 
@@ -879,6 +887,20 @@ fn lan_hits_stream_until(
     deadline: Instant,
     discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
     cancelled: Arc<AtomicBool>,
+    on_hit: impl FnMut(PeerProviderHit) -> bool,
+) -> Result<(), String> {
+    lan_hits_stream_until_with_probe(hash, deadline, discover, cancelled, lan_peer_hit, on_hit)
+}
+
+fn lan_hits_stream_until_with_probe(
+    hash: &StoreHash,
+    deadline: Instant,
+    discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    cancelled: Arc<AtomicBool>,
+    probe: impl Fn(SocketAddr, &StoreHash, Duration) -> Result<Option<PeerProviderHit>, String>
+    + Send
+    + Sync
+    + 'static,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     if deadline <= Instant::now() {
@@ -889,8 +911,10 @@ fn lan_hits_stream_until(
     }
     let mut last_error = None;
     let mut emitted_hit = false;
+    let mut deadline_expired = false;
     let mut active = 0;
     let (sender, receiver) = mpsc::channel();
+    let probe = Arc::new(probe);
     let peers = discover()?;
     let mut next_peer = peers.into_iter();
     loop {
@@ -899,6 +923,7 @@ fn lan_hits_stream_until(
             let hash = *hash;
             let sender = sender.clone();
             let cancelled = Arc::clone(&cancelled);
+            let probe = Arc::clone(&probe);
             let pool = LAN_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
             active += 1;
             thread::spawn(move || {
@@ -916,7 +941,7 @@ fn lan_hits_stream_until(
                 let result = if remaining.is_zero() {
                     Err("peerix LAN probe deadline expired".into())
                 } else {
-                    lan_peer_hit(peer, &hash, remaining)
+                    probe(peer, &hash, remaining)
                 };
                 let _ = sender.send(result);
             });
@@ -929,24 +954,31 @@ fn lan_hits_stream_until(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            deadline_expired = true;
             break;
         }
         match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
             Ok(Ok(Some(hit))) => {
+                deadline_expired |= Instant::now() >= deadline;
                 emitted_hit = true;
                 if !on_hit(hit) {
                     cancelled.store(true, Ordering::Release);
                     break;
                 }
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(error)) => last_error = Some(error),
+            Ok(Ok(None)) => deadline_expired |= Instant::now() >= deadline,
+            Ok(Err(error)) => {
+                deadline_expired |= Instant::now() >= deadline;
+                last_error = Some(error);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         active -= 1;
     }
-    if emitted_hit {
+    if deadline_expired {
+        Err("peerix LAN probe deadline expired".to_owned())
+    } else if emitted_hit {
         Ok(())
     } else {
         match last_error {
@@ -2343,6 +2375,68 @@ mod tests {
         responder.join().unwrap();
         stalled_worker.join().unwrap();
         healthy_worker.join().unwrap();
+    }
+
+    #[test]
+    fn lan_deadline_with_active_probe_is_reported_after_an_early_hit() {
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let fast_peer = SocketAddr::from(([127, 0, 0, 1], 9_701));
+        let slow_peer = SocketAddr::from(([127, 0, 0, 1], 9_702));
+        let (hit_sender, hit_receiver) = mpsc::channel();
+        let result = lan_hits_stream_until_with_probe(
+            &hash,
+            Instant::now() + Duration::from_millis(200),
+            move || Ok(vec![fast_peer, slow_peer]),
+            Arc::new(AtomicBool::new(false)),
+            move |peer, _, _| {
+                if peer == fast_peer {
+                    Ok(Some(test_hit()))
+                } else {
+                    thread::sleep(Duration::from_millis(400));
+                    Ok(None)
+                }
+            },
+            move |hit| hit_sender.send(hit).is_ok(),
+        );
+
+        assert!(
+            hit_receiver
+                .recv_timeout(Duration::from_millis(100))
+                .is_ok()
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn closed_lan_hit_channel_does_not_hide_worker_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (hit_sender, hit_receiver) = tokio::sync::mpsc::channel(1);
+        let (candidate_sender, mut candidate_receiver) = tokio::sync::mpsc::channel(1);
+        let output = DiscoveryEmitter::new(
+            candidate_sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+
+        runtime.block_on(async {
+            let discovery = tokio::spawn(async move {
+                drop(hit_sender);
+                tokio::task::yield_now().await;
+                Err("scripted LAN deadline failure".to_owned())
+            });
+            forward_lan_discovery_hits(hit_receiver, discovery, output).await;
+        });
+
+        assert!(matches!(
+            candidate_receiver.try_recv(),
+            Ok(PeerProviderCandidate::Failure)
+        ));
     }
 
     #[test]
