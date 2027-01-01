@@ -97,6 +97,14 @@ impl PeerShareService {
         settings: PeerShareSettings,
         stopping: Arc<AtomicBool>,
     ) -> Result<Self, String> {
+        Self::start_with_snapshot(settings, stopping, |index| index.populate_basenames())
+    }
+
+    fn start_with_snapshot(
+        settings: PeerShareSettings,
+        stopping: Arc<AtomicBool>,
+        snapshot: impl FnOnce(&Arc<ShareIndex>),
+    ) -> Result<Self, String> {
         let index = Arc::new(ShareIndex::new_with_stopping(
             settings,
             Arc::clone(&stopping),
@@ -137,7 +145,7 @@ impl PeerShareService {
             }
         };
         // Events are queued after registration and applied only after this snapshot.
-        index.populate_basenames();
+        snapshot(&index);
         drop(scan_done);
         // A failed watcher falls back to periodic reconciliation.
         let _ = watcher_ready.send(());
@@ -915,6 +923,13 @@ impl ShareIndex {
     /// Reconcile cached basename state, `recent_misses`, and `offered` against
     /// the current store directory (or `ValidPaths` when `state_dir` is set).
     pub(crate) fn reconcile_basenames(&self) -> Result<(), String> {
+        self.reconcile_basenames_with_snapshot_hook(|| {})
+    }
+
+    fn reconcile_basenames_with_snapshot_hook(
+        &self,
+        snapshot_ready: impl FnOnce(),
+    ) -> Result<(), String> {
         if self
             .with_reference_db(|db| db.probe_valid_paths())
             .is_some()
@@ -935,6 +950,7 @@ impl ShareIndex {
         else {
             return Ok(());
         };
+        snapshot_ready();
         {
             let mut misses = self
                 .recent_misses
@@ -3782,23 +3798,44 @@ mod tests {
         assert!(unsigned_text.contains(&format!("References: {signed_basename}\n")));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
     #[test]
-    fn watcher_applies_events_after_initial_snapshot() {
+    fn service_applies_events_queued_during_initial_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let mut configured = settings(false, None);
         configured.store_root = root.path().to_owned();
-        let index = Arc::new(ShareIndex::new(configured));
         let stopping = Arc::new(AtomicBool::new(false));
-        let (scan_done, wait_for_scan) = std::sync::mpsc::channel();
-        let watcher =
-            ShareIndex::watch_store(Arc::clone(&index), Arc::clone(&stopping), wait_for_scan)
-                .unwrap();
-        index.populate_basenames();
+        let startup_stopping = Arc::clone(&stopping);
+        let (snapshot_ready, wait_for_snapshot) = std::sync::mpsc::channel();
+        let (resume_snapshot, wait_for_resume) = std::sync::mpsc::channel();
+        let startup = thread::spawn(move || {
+            PeerShareService::start_with_snapshot(configured, startup_stopping, |index| {
+                index
+                    .reconcile_basenames_with_snapshot_hook(|| {
+                        snapshot_ready.send(Arc::clone(index)).unwrap();
+                        wait_for_resume
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    })
+                    .unwrap();
+            })
+            .unwrap()
+        });
+        let index = wait_for_snapshot
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let watcher_registered = index.watcher_active.load(Ordering::Acquire);
         let hash = StoreHash::parse(HASH).unwrap();
         std::fs::write(root.path().join(format!("{HASH}-queued")), b"data").unwrap();
-        assert!(!index.known_basenames.read().unwrap().contains_key(&hash));
-        drop(scan_done);
+        resume_snapshot.send(()).unwrap();
+        let service = startup.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !index.known_basenames.read().unwrap().contains_key(&hash)
             && Instant::now() < deadline
@@ -3807,7 +3844,12 @@ mod tests {
         }
         let found = index.known_basenames.read().unwrap().contains_key(&hash);
         stopping.store(true, Ordering::Release);
-        watcher.join().unwrap();
+        service.unpark();
+        service.join().unwrap();
+        assert!(
+            watcher_registered,
+            "watch must be registered before scanning"
+        );
         assert!(
             found,
             "event queued during initial scan must update the snapshot"
