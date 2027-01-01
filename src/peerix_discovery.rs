@@ -56,6 +56,14 @@ struct AdmissionState {
 
 struct AdmissionPermit<'a>(&'a FairAdmission);
 
+struct DiscoveryCancellationGuard(Arc<AtomicBool>);
+
+impl Drop for DiscoveryCancellationGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl FairAdmission {
     fn new(limit: usize) -> Self {
         Self {
@@ -69,12 +77,27 @@ impl FairAdmission {
         }
     }
 
+    #[cfg(test)]
     fn acquire_until(&self, deadline: Instant) -> Option<AdmissionPermit<'_>> {
+        let never_cancelled = AtomicBool::new(false);
+        self.acquire_until_cancellable(deadline, &never_cancelled)
+    }
+
+    fn acquire_until_cancellable(
+        &self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Option<AdmissionPermit<'_>> {
         let mut state = self.state.lock().ok()?;
         let ticket = state.next_ticket;
         state.next_ticket = state.next_ticket.wrapping_add(1);
         state.queue.push_back(ticket);
         loop {
+            if cancelled.load(Ordering::Acquire) {
+                state.queue.retain(|queued| *queued != ticket);
+                self.changed.notify_all();
+                return None;
+            }
             if state.active < self.limit && state.queue.front() == Some(&ticket) {
                 state.queue.pop_front();
                 state.active += 1;
@@ -87,7 +110,10 @@ impl FairAdmission {
                 self.changed.notify_all();
                 return None;
             }
-            let (next, _) = self.changed.wait_timeout(state, remaining).ok()?;
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, remaining.min(Duration::from_millis(25)))
+                .ok()?;
             state = next;
         }
     }
@@ -295,6 +321,7 @@ impl PeerProvider for Provider {
             let query = hash.as_str().to_owned();
             let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicBool::new(false));
+            let _cancellation_guard = DiscoveryCancellationGuard(Arc::clone(&cancelled));
             let endpoint_probes =
                 Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES));
             let mut sources = tokio::task::JoinSet::new();
@@ -699,7 +726,7 @@ fn lan_hits_stream_with(
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let Some(_permit) = pool.acquire_until(deadline) else {
+                let Some(_permit) = pool.acquire_until_cancellable(deadline, &cancelled) else {
                     let _ = sender.send(Err("peerix LAN probe admission deadline expired".into()));
                     return;
                 };
@@ -1029,7 +1056,7 @@ fn spawn_tracker_probe(
         if cancelled.load(Ordering::Acquire) {
             return;
         }
-        let Some(_permit) = pool.acquire_until(deadline) else {
+        let Some(_permit) = pool.acquire_until_cancellable(deadline, &cancelled) else {
             let _ = sender.send(Err("peerix tracker admission deadline expired".to_owned()));
             return;
         };
@@ -1368,6 +1395,47 @@ mod tests {
                 .is_none()
         );
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn cancelled_saturated_waiter_leaves_fifo_for_live_request() {
+        let admission = Arc::new(FairAdmission::new(1));
+        let holder = admission
+            .acquire_until(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiting_pool = Arc::clone(&admission);
+        let waiting_cancel = Arc::clone(&cancelled);
+        let cancelled_waiter = thread::spawn(move || {
+            waiting_pool
+                .acquire_until_cancellable(Instant::now() + Duration::from_secs(1), &waiting_cancel)
+                .is_none()
+        });
+        while admission.state.lock().unwrap().queue.len() != 1 {
+            thread::yield_now();
+        }
+        cancelled.store(true, Ordering::Release);
+        assert!(cancelled_waiter.join().unwrap());
+        assert!(admission.state.lock().unwrap().queue.is_empty());
+
+        let live_pool = Arc::clone(&admission);
+        let live = thread::spawn(move || {
+            live_pool
+                .acquire_until(Instant::now() + Duration::from_secs(1))
+                .is_some()
+        });
+        drop(holder);
+        assert!(live.join().unwrap());
+    }
+
+    #[test]
+    fn dropping_discovery_cancellation_guard_signals_waiters() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = DiscoveryCancellationGuard(Arc::clone(&cancelled));
+            assert!(!cancelled.load(Ordering::Acquire));
+        }
+        assert!(cancelled.load(Ordering::Acquire));
     }
 
     #[test]
