@@ -70,6 +70,87 @@ impl Drop for DiscoveryCancellationGuard {
     }
 }
 
+#[derive(Clone)]
+struct DiscoveryEmitter {
+    sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    emitted: Arc<std::sync::atomic::AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    timed_out: Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
+}
+
+impl DiscoveryEmitter {
+    fn new(
+        sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        emitted: Arc<std::sync::atomic::AtomicUsize>,
+        cancelled: Arc<AtomicBool>,
+        timed_out: Arc<AtomicBool>,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            sender,
+            emitted,
+            cancelled,
+            timed_out,
+            deadline,
+        }
+    }
+
+    fn mark_timed_out(&self) {
+        self.timed_out.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.timed_out.load(Ordering::Acquire) && self.emitted.load(Ordering::Acquire) == 0 {
+            Err("peerix candidate discovery deadline expired".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn emit(&self, hit: PeerProviderHit) -> bool {
+        if !reserve_discovery_candidate(&self.emitted) {
+            self.cancelled.store(true, Ordering::Release);
+            return false;
+        }
+        let sent = tokio::select! {
+            result = self.sender.send(PeerProviderCandidate::Hit(hit)) => result.is_ok(),
+            _ = self.sender.closed() => false,
+            _ = wait_for_cancel(&self.cancelled) => false,
+            _ = tokio::time::sleep_until(self.deadline) => {
+                self.mark_timed_out();
+                false
+            }
+        };
+        if !sent {
+            self.emitted.fetch_sub(1, Ordering::AcqRel);
+            self.cancelled.store(true, Ordering::Release);
+            return false;
+        }
+        if self.emitted.load(Ordering::Acquire) >= MAX_PEER_PROVIDER_CANDIDATES {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    async fn send_failure(&self) -> bool {
+        let sent = tokio::select! {
+            result = self.sender.send(PeerProviderCandidate::Failure) => result.is_ok(),
+            _ = self.sender.closed() => false,
+            _ = wait_for_cancel(&self.cancelled) => false,
+            _ = tokio::time::sleep_until(self.deadline) => {
+                self.mark_timed_out();
+                false
+            }
+        };
+        if !sent {
+            self.cancelled.store(true, Ordering::Release);
+        }
+        sent
+    }
+}
+
 impl FairAdmission {
     fn new(limit: usize) -> Self {
         Self {
@@ -283,9 +364,17 @@ impl PeerProvider for Provider {
             let query = hash.as_str().to_owned();
             let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
             let peer_cancelled = Arc::new(AtomicBool::new(false));
             let _cancellation_guard = DiscoveryCancellationGuard(Arc::clone(&cancelled));
             let deadline = tokio::time::Instant::now() + self.timeout;
+            let output = DiscoveryEmitter::new(
+                sender.clone(),
+                Arc::clone(&emitted),
+                Arc::clone(&cancelled),
+                Arc::clone(&timed_out),
+                deadline,
+            );
             let mut sources = tokio::task::JoinSet::new();
             let mut static_peers =
                 Vec::with_capacity(self.endpoint_ids.len().min(MAX_PEERIX_ENDPOINT_ATTEMPTS));
@@ -300,20 +389,15 @@ impl PeerProvider for Provider {
             if !static_peers.is_empty() || !self.trackers.is_empty() {
                 let endpoint = Arc::clone(&self.endpoint);
                 let query = query.clone();
-                let sender = sender.clone();
-                let emitted = Arc::clone(&emitted);
-                let cancelled = Arc::clone(&cancelled);
+                let output = output.clone();
                 let probe_peer_cancelled = Arc::clone(&peer_cancelled);
                 sources.spawn(async move {
                     emit_peerix_endpoint_hits(
                         endpoint,
                         peer_batch_receiver,
                         query,
-                        sender,
-                        emitted,
+                        output,
                         probe_peer_cancelled,
-                        cancelled,
-                        deadline,
                     )
                     .await;
                 });
@@ -324,20 +408,19 @@ impl PeerProvider for Provider {
             if !self.trackers.is_empty() {
                 let trackers = self.trackers.clone();
                 let query = query.clone();
-                let sender = sender.clone();
-                let cancelled = Arc::clone(&cancelled);
+                let output = output.clone();
                 let peer_cancelled = Arc::clone(&peer_cancelled);
                 let peer_batch_sender = peer_batch_sender.clone();
                 sources.spawn(async move {
                     let tracker_query = query.clone();
                     let permit = tokio::select! {
                         permit = blocking_discovery_permit(false, deadline) => permit,
-                        _ = sender.closed() => {
-                            cancelled.store(true, Ordering::Release);
+                        _ = output.sender.closed() => {
+                            output.cancelled.store(true, Ordering::Release);
                             peer_cancelled.store(true, Ordering::Release);
                             return;
                         }
-                        _ = wait_for_cancel(&cancelled) => {
+                        _ = wait_for_cancel(&output.cancelled) => {
                             peer_cancelled.store(true, Ordering::Release);
                             return;
                         }
@@ -346,12 +429,12 @@ impl PeerProvider for Provider {
                     let permit = match permit {
                         Ok(permit) => permit,
                         Err(_) => {
-                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                            let _ = output.send_failure().await;
                             return;
                         }
                     };
                     if deadline <= tokio::time::Instant::now() {
-                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        output.mark_timed_out();
                         return;
                     }
                     let tracker_deadline = deadline.into_std();
@@ -377,12 +460,12 @@ impl PeerProvider for Provider {
                     loop {
                         let peers = tokio::select! {
                             peers = tracker_batch_receiver.recv() => peers,
-                            _ = sender.closed() => {
-                                cancelled.store(true, Ordering::Release);
+                            _ = output.sender.closed() => {
+                                output.cancelled.store(true, Ordering::Release);
                                 peer_cancelled.store(true, Ordering::Release);
                                 break;
                             }
-                            _ = wait_for_cancel(&cancelled) => {
+                            _ = wait_for_cancel(&output.cancelled) => {
                                 peer_cancelled.store(true, Ordering::Release);
                                 break;
                             }
@@ -398,16 +481,14 @@ impl PeerProvider for Provider {
                     }
                     drop(tracker_batch_receiver);
                     if !matches!(discovery.await, Ok(Ok(()))) {
-                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        let _ = output.send_failure().await;
                     }
                 });
             }
             drop(peer_batch_sender);
             if self.lan {
                 let hash = *hash;
-                let sender = sender.clone();
-                let emitted = Arc::clone(&emitted);
-                let cancelled = Arc::clone(&cancelled);
+                let output = output.clone();
                 #[cfg(test)]
                 let test_hooks = self.discovery_test_hooks.clone();
                 sources.spawn(async move {
@@ -426,27 +507,27 @@ impl PeerProvider for Provider {
                     let permit_future = async { blocking_discovery_permit(true, deadline).await };
                     let permit = tokio::select! {
                         permit = permit_future => permit,
-                        _ = sender.closed() => {
-                            cancelled.store(true, Ordering::Release);
+                        _ = output.sender.closed() => {
+                            output.cancelled.store(true, Ordering::Release);
                             return;
                         }
-                        _ = wait_for_cancel(&cancelled) => return,
+                        _ = wait_for_cancel(&output.cancelled) => return,
                     };
                     let permit = match permit {
                         Ok(permit) => permit,
                         Err(_) => {
-                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                            let _ = output.send_failure().await;
                             return;
                         }
                     };
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
-                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        output.mark_timed_out();
                         return;
                     }
                     let (hit_sender, mut hit_receiver) =
                         tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
-                    let discovery_cancelled = Arc::clone(&cancelled);
+                    let discovery_cancelled = Arc::clone(&output.cancelled);
                     #[cfg(test)]
                     let lan_target = test_hooks.as_ref().map(|hooks| hooks.lan_target);
                     #[cfg(not(test))]
@@ -479,26 +560,26 @@ impl PeerProvider for Provider {
                     loop {
                         let hit = tokio::select! {
                             hit = hit_receiver.recv() => hit,
-                            _ = sender.closed() => {
-                                cancelled.store(true, Ordering::Release);
+                            _ = output.sender.closed() => {
+                                output.cancelled.store(true, Ordering::Release);
                                 break;
                             }
-                            _ = wait_for_cancel(&cancelled) => break,
+                            _ = wait_for_cancel(&output.cancelled) => break,
                         };
                         let Some(hit) = hit else { break };
-                        if !emit_discovery_hit(&sender, hit, &emitted, &cancelled).await {
+                        if !output.emit(hit).await {
                             break;
                         }
                     }
                     drop(hit_receiver);
                     if !matches!(discovery.await, Ok(Ok(()))) {
-                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        let _ = output.send_failure().await;
                     }
                 });
             }
             drop(sender);
             while sources.join_next().await.is_some() {}
-            Ok(())
+            output.finish()
         })
     }
 }
@@ -507,21 +588,22 @@ async fn emit_peerix_endpoint_hits(
     endpoint: Arc<PeerEndpoint>,
     mut peer_batches: tokio::sync::mpsc::Receiver<Vec<EndpointAddr>>,
     query: String,
-    sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
-    emitted: Arc<std::sync::atomic::AtomicUsize>,
+    output: DiscoveryEmitter,
     peer_cancelled: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
-    deadline: tokio::time::Instant,
 ) {
     let mut peers = VecDeque::new();
     let mut seen = BTreeSet::new();
     let mut pending = tokio::task::JoinSet::new();
     let mut peer_batches_closed = false;
     loop {
-        if cancelled.load(Ordering::Acquire)
-            || emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES
-            || tokio::time::Instant::now() >= deadline
+        if output.cancelled.load(Ordering::Acquire)
+            || output.emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES
         {
+            peer_cancelled.store(true, Ordering::Release);
+            break;
+        }
+        if tokio::time::Instant::now() >= output.deadline {
+            output.mark_timed_out();
             peer_cancelled.store(true, Ordering::Release);
             break;
         }
@@ -531,7 +613,8 @@ async fn emit_peerix_endpoint_hits(
             };
             let endpoint = Arc::clone(&endpoint);
             let query = query.clone();
-            let cancelled = Arc::clone(&cancelled);
+            let cancelled = Arc::clone(&output.cancelled);
+            let deadline = output.deadline;
             pending.spawn(async move {
                 let result = tokio::select! {
                     result = tokio::time::timeout_at(deadline, endpoint.fetch_narinfo(&addr, &query)) => {
@@ -569,29 +652,30 @@ async fn emit_peerix_endpoint_hits(
                                 query,
                             }),
                         };
-                        if !emit_discovery_hit(&sender, hit, &emitted, &cancelled).await {
+                        if !output.emit(hit).await {
                             peer_cancelled.store(true, Ordering::Release);
                             break;
                         }
                     }
                     Some(Ok(Some((_, _, _, Ok(None))))) => {}
                     Some(Ok(Some((_, _, _, Err(_))))) | Some(Err(_)) => {
-                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                        let _ = output.send_failure().await;
                     }
                     Some(Ok(None)) | None => {}
                 }
             }
-            _ = sender.closed() => {
-                cancelled.store(true, Ordering::Release);
+            _ = output.sender.closed() => {
+                output.cancelled.store(true, Ordering::Release);
                 peer_cancelled.store(true, Ordering::Release);
                 break;
             }
-            _ = wait_for_cancel(&cancelled) => {
+            _ = wait_for_cancel(&output.cancelled) => {
                 peer_cancelled.store(true, Ordering::Release);
                 break;
             }
             _ = wait_for_cancel(&peer_cancelled) => break,
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(output.deadline) => {
+                output.mark_timed_out();
                 peer_cancelled.store(true, Ordering::Release);
                 break;
             }
@@ -620,27 +704,6 @@ fn reserve_discovery_candidate(emitted: &std::sync::atomic::AtomicUsize) -> bool
             (count < MAX_PEER_PROVIDER_CANDIDATES).then_some(count + 1)
         })
         .is_ok()
-}
-
-async fn emit_discovery_hit(
-    sender: &tokio::sync::mpsc::Sender<PeerProviderCandidate>,
-    hit: PeerProviderHit,
-    emitted: &std::sync::atomic::AtomicUsize,
-    cancelled: &AtomicBool,
-) -> bool {
-    if !reserve_discovery_candidate(emitted) {
-        cancelled.store(true, Ordering::Release);
-        return false;
-    }
-    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
-        cancelled.store(true, Ordering::Release);
-        false
-    } else {
-        if emitted.load(Ordering::Acquire) >= MAX_PEER_PROVIDER_CANDIDATES {
-            cancelled.store(true, Ordering::Release);
-        }
-        true
-    }
 }
 
 async fn wait_for_cancel(cancelled: &AtomicBool) {
@@ -1581,6 +1644,121 @@ mod tests {
         assert!(permit.is_err());
         assert!(started.elapsed() >= Duration::from_millis(20));
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn blocked_candidate_send_respects_deadline_and_releases_reservation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        assert!(sender.try_send(PeerProviderCandidate::Failure).is_ok());
+        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let output = DiscoveryEmitter::new(
+            sender,
+            Arc::clone(&emitted),
+            Arc::clone(&cancelled),
+            Arc::clone(&timed_out),
+            tokio::time::Instant::now() + Duration::from_millis(25),
+        );
+        let hit = PeerProviderHit {
+            narinfo: Vec::new(),
+            fetcher: Arc::new(Fetcher::Http {
+                url: "http://127.0.0.1/".to_owned(),
+                size: 0,
+            }),
+        };
+        let started = Instant::now();
+
+        assert!(!runtime.block_on(output.emit(hit)));
+
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(emitted.load(Ordering::Acquire), 0);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(timed_out.load(Ordering::Acquire));
+        assert!(output.finish().is_err());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(PeerProviderCandidate::Failure)
+        ));
+    }
+
+    #[test]
+    fn blocked_failure_send_respects_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        assert!(sender.try_send(PeerProviderCandidate::Failure).is_ok());
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let output = DiscoveryEmitter::new(
+            sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&timed_out),
+            tokio::time::Instant::now() + Duration::from_millis(25),
+        );
+        let started = Instant::now();
+
+        assert!(!runtime.block_on(output.send_failure()));
+
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_millis(250));
+        assert!(timed_out.load(Ordering::Acquire));
+        assert!(output.finish().is_err());
+    }
+
+    #[test]
+    fn peerix_endpoint_deadline_without_candidates_is_an_error() {
+        let state = tempfile::tempdir().unwrap();
+        let endpoint = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(2),
+                    lan_discovery: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let output = DiscoveryEmitter::new(
+            sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            tokio::time::Instant::now() + Duration::from_millis(25),
+        );
+        let peer_cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now();
+
+        runtime.block_on(async {
+            let (_batch_sender, batch_receiver) = tokio::sync::mpsc::channel(1);
+            emit_peerix_endpoint_hits(
+                endpoint,
+                batch_receiver,
+                "hash".to_owned(),
+                output.clone(),
+                Arc::clone(&peer_cancelled),
+            )
+            .await;
+        });
+
+        assert!(deadline.elapsed() >= Duration::from_millis(20));
+        assert!(deadline.elapsed() < Duration::from_millis(250));
+        assert!(peer_cancelled.load(Ordering::Acquire));
+        assert!(output.timed_out.load(Ordering::Acquire));
+        assert!(output.finish().is_err());
     }
 
     #[test]
