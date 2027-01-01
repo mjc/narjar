@@ -107,9 +107,14 @@ impl PeerShareService {
         // there is no watcher left detached from a service owner.
         let refresh_index = Arc::clone(&index);
         let refresh_stopping = Arc::clone(&stopping);
+        let (watcher_ready, wait_for_watcher) = std::sync::mpsc::sync_channel::<()>(0);
         let refresh = thread::Builder::new()
             .name("narjar-peer-share".to_owned())
             .spawn(move || {
+                // Do not start a reconciliation until the watcher is installed.
+                if wait_for_watcher.recv().is_err() {
+                    return;
+                }
                 let interval = refresh_index.refresh_interval();
                 while !refresh_stopping.load(Ordering::Acquire) {
                     if let Err(error) = refresh_index.refresh(&refresh_stopping) {
@@ -132,6 +137,8 @@ impl PeerShareService {
                 None
             }
         };
+        // A failed watcher falls back to periodic reconciliation.
+        let _ = watcher_ready.send(());
         Ok(Self {
             index,
             refresh,
