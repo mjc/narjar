@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -673,25 +674,69 @@ fn tracker_peers(
     let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
     let mut last_error = None;
     let mut succeeded = false;
-    for tracker in trackers {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        let mut trackers = trackers.iter();
+        let mut active = 0;
+        for _ in 0..MAX_PARALLEL_ENDPOINT_PROBES {
+            let Some(tracker) = trackers.next() else {
+                break;
+            };
+            spawn_tracker_probe(
+                scope,
+                tracker.clone(),
+                hash.to_owned(),
+                deadline,
+                sender.clone(),
+            );
+            active += 1;
         }
-        match tracker_peers_one(tracker, hash, remaining) {
-            Ok(peers) => {
-                succeeded = true;
-                for addr in peers {
-                    by_id.insert(addr.id.to_string(), addr);
-                }
+        while active > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
             }
-            Err(error) => last_error = Some(error),
+            match receiver.recv_timeout(remaining) {
+                Ok(Ok(peers)) => {
+                    succeeded = true;
+                    for addr in peers {
+                        by_id.insert(addr.id.to_string(), addr);
+                    }
+                }
+                Ok(Err(error)) => last_error = Some(error),
+                Err(_) => break,
+            }
+            active -= 1;
+            if let Some(tracker) = trackers.next() {
+                spawn_tracker_probe(
+                    scope,
+                    tracker.clone(),
+                    hash.to_owned(),
+                    deadline,
+                    sender.clone(),
+                );
+                active += 1;
+            }
         }
-    }
+    });
     if !succeeded && let Some(error) = last_error {
         return Err(error);
     }
     Ok(by_id.into_values().collect())
+}
+
+fn spawn_tracker_probe<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    tracker: HttpUrl,
+    hash: String,
+    deadline: Instant,
+    sender: mpsc::Sender<Result<Vec<EndpointAddr>, String>>,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    scope.spawn(move || {
+        let result = tracker_peers_one(&tracker, &hash, remaining);
+        let _ = sender.send(result);
+    });
 }
 
 fn tracker_peers_one(
@@ -850,6 +895,46 @@ mod tests {
             .is_ok()
         );
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn stalled_tracker_does_not_block_a_later_tracker() {
+        use std::io::{Read, Write};
+        let slow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_address = slow.local_addr().unwrap();
+        let slow_worker = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = slow.accept() {
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request);
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"providers\":[]}",
+                );
+            }
+        });
+        let fast = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_address = fast.local_addr().unwrap();
+        let fast_worker = std::thread::spawn(move || {
+            let (mut stream, _) = fast.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request);
+            let body = b"{\"providers\":[]}";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+
+        let slow: HttpUrl = format!("http://{slow_address}").parse().unwrap();
+        let fast: HttpUrl = format!("http://{fast_address}").parse().unwrap();
+        let started = Instant::now();
+        assert!(tracker_peers(&[slow, fast], "hash", Duration::from_millis(200)).is_ok());
+        assert!(started.elapsed() < Duration::from_millis(250));
+        slow_worker.join().unwrap();
+        fast_worker.join().unwrap();
     }
 
     #[test]
