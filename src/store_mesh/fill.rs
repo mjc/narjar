@@ -185,7 +185,7 @@ impl PeerFill {
                             None,
                         )
                         .map_err(|e| e.to_string())?;
-                    let reader = open_peer(state, route)?;
+                    let reader = open_peer(state, route, attempt_deadline)?;
                     storage
                         .publish_read_through_nar(
                             route.representation.file_name(),
@@ -207,11 +207,18 @@ impl PeerFill {
     }
 }
 
-fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, String> {
+fn open_peer(
+    state: &MeshState,
+    route: &MeshNarRoute,
+    deadline: tokio::time::Instant,
+) -> Result<Box<dyn Read>, String> {
     let size = route.representation.encoded_size().get();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("peer fill deadline expired".into());
+    }
     match &route.provider {
         NarProvider::Mesh(host) => {
-            let deadline = tokio::time::Instant::now() + state.stall;
             let response = tokio::runtime::Handle::current()
                 .block_on(http2_open(state, host, &route.upstream_url, deadline))
                 .map_err(|e| e.to_string())?;
@@ -222,6 +229,7 @@ fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, S
                 response,
                 chunk: Bytes::new(),
                 stall: state.stall,
+                deadline,
             }))
         }
         NarProvider::Mdns(cache) => {
@@ -233,7 +241,7 @@ fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, S
             ) {
                 return Err("refusing a peer fill from this cache".into());
             }
-            let response = mdns_agent(cache, catalog.listener, state.stall)
+            let response = mdns_agent(cache, catalog.listener, remaining)
                 .get(&route.upstream_url)
                 .header("Accept-Encoding", "identity")
                 .call()
@@ -253,7 +261,7 @@ fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, S
         NarProvider::External(fetcher) => {
             let (mut writer, reader) = tokio::io::duplex(32 * 1024);
             let identity = route.identity;
-            let timeout = state.stall;
+            let timeout = remaining.min(state.stall);
             let fetcher = Arc::clone(fetcher);
             let transfer =
                 tokio::spawn(async move { fetcher.fetch(identity, &mut writer, timeout).await });
@@ -261,6 +269,7 @@ fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, S
                 reader,
                 transfer: Some(transfer),
                 stall: timeout,
+                deadline,
             }))
         }
         NarProvider::Local => Err("unsupported peer fill source".into()),
@@ -272,6 +281,15 @@ struct ExternalReader {
     reader: tokio::io::DuplexStream,
     transfer: Option<tokio::task::JoinHandle<Result<(), String>>>,
     stall: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl Drop for ExternalReader {
+    fn drop(&mut self) {
+        if let Some(transfer) = self.transfer.take() {
+            transfer.abort();
+        }
+    }
 }
 
 impl Read for ExternalReader {
@@ -280,8 +298,17 @@ impl Read for ExternalReader {
             return Ok(0);
         }
         let count = tokio::runtime::Handle::current().block_on(async {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "peer fill deadline expired",
+                ));
+            }
             tokio::time::timeout(
-                self.stall,
+                remaining.min(self.stall),
                 tokio::io::AsyncReadExt::read(&mut self.reader, output),
             )
             .await
@@ -306,6 +333,7 @@ struct MeshReader {
     response: H2Response,
     chunk: Bytes,
     stall: Duration,
+    deadline: tokio::time::Instant,
 }
 
 impl Read for MeshReader {
@@ -314,8 +342,17 @@ impl Read for MeshReader {
             return Ok(0);
         }
         if self.chunk.is_empty() {
+            let remaining = self
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "peer fill deadline expired",
+                ));
+            }
             self.chunk = tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(self.stall, async {
+                tokio::time::timeout(remaining.min(self.stall), async {
                     while let Some(frame) = self.response.body.data().await {
                         let chunk = frame.map_err(io::Error::other)?;
                         if !chunk.is_empty() {
@@ -424,6 +461,7 @@ mod tests {
             reader,
             transfer: Some(transfer),
             stall: Duration::from_secs(1),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         let mut received = Vec::new();
         tokio::task::block_in_place(|| input.read_to_end(&mut received)).unwrap();

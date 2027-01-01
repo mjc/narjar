@@ -527,6 +527,7 @@ struct MeshNarRoute {
     upstream_url: String,
     identity: NarIdentity,
     representation: NarRepresentation,
+    external_fallbacks: Vec<Arc<dyn PeerNarFetcher>>,
 }
 
 impl MeshNarRoute {
@@ -536,6 +537,7 @@ impl MeshNarRoute {
             upstream_url: String::new(),
             identity,
             representation: NarRepresentation::Raw(identity),
+            external_fallbacks: Vec::new(),
         }
     }
 }
@@ -2817,6 +2819,7 @@ async fn lookup_mesh_host(
                     upstream_url: upstream_path,
                     identity,
                     representation: NarRepresentation::Raw(identity),
+                    external_fallbacks: Vec::new(),
                 },
                 attempt_deadline,
                 attempt_is_share,
@@ -2935,6 +2938,7 @@ async fn lookup_mdns_cache(
             upstream_url: upstream_url.as_str().to_owned(),
             identity,
             representation,
+            external_fallbacks: Vec::new(),
         },
         attempt_deadline,
         attempt_is_share,
@@ -2955,6 +2959,25 @@ impl PeerCandidateBudget {
     }
 }
 
+fn retain_external_fallback(
+    state: &MeshState,
+    route_path: &str,
+    identity: NarIdentity,
+    fetcher: Arc<dyn PeerNarFetcher>,
+) {
+    let mut routes = locked(&state.routes);
+    let Some(route) = routes.entries.get_mut(route_path) else {
+        return;
+    };
+    if route.route.identity != identity
+        || !matches!(route.route.provider, NarProvider::External(_))
+        || route.route.external_fallbacks.len() >= MAX_PEER_PROVIDER_CANDIDATES - 1
+    {
+        return;
+    }
+    route.route.external_fallbacks.push(fetcher);
+}
+
 async fn lookup_external_provider(
     state: &MeshState,
     provider: &Arc<dyn PeerProvider>,
@@ -2970,6 +2993,7 @@ async fn lookup_external_provider(
     let mut discovery_finished = false;
     let mut failed = false;
     let mut candidate_budget = PeerCandidateBudget::default();
+    let mut first_hit = None;
     loop {
         let candidate = tokio::select! {
             _ = tokio::time::sleep_until(attempt_deadline) => {
@@ -3015,6 +3039,12 @@ async fn lookup_external_provider(
             failed = true;
             continue;
         };
+        if first_hit.is_some() {
+            if state.local_storage.is_none() {
+                retain_external_fallback(state, &format!("/nar/{route_id}"), identity, hit.fetcher);
+            }
+            continue;
+        }
         // Preserve the lookup budget for large provider fills. Narinfo
         // discovery has already completed, so a connect-only deadline here
         // would incorrectly cap the whole transfer at two seconds.
@@ -3029,12 +3059,16 @@ async fn lookup_external_provider(
                 upstream_url: String::new(),
                 identity,
                 representation: NarRepresentation::Raw(identity),
+                external_fallbacks: Vec::new(),
             },
             candidate_deadline,
             attempt_is_share,
         )
         .await;
         match result {
+            PeerLookupResult::Hit { .. } if state.local_storage.is_none() => {
+                first_hit = Some(result);
+            }
             PeerLookupResult::Hit { .. } => return result,
             PeerLookupResult::ExternalMiss {
                 outcome: crate::cache::metrics::PeerSubstituterOutcome::Failure,
@@ -3047,6 +3081,9 @@ async fn lookup_external_provider(
         if tokio::time::Instant::now() >= attempt_deadline {
             break;
         }
+    }
+    if let Some(hit) = first_hit {
+        return hit;
     }
     PeerLookupResult::ExternalMiss {
         source,
@@ -3676,27 +3713,39 @@ async fn substituter_nar_conn(
             result.map_err(|error| error.to_string())
         }
         NarProvider::External(fetcher) => {
-            let result = write_verified_provider_nar(
-                Arc::clone(fetcher),
+            let mut fetchers = Vec::with_capacity(route.external_fallbacks.len() + 1);
+            fetchers.push(Arc::clone(fetcher));
+            fetchers.extend(route.external_fallbacks.iter().cloned());
+            match write_provider_nar_with_fallbacks(
+                fetchers,
                 route.identity,
                 state.stall,
                 stream,
                 keep_alive,
             )
-            .await;
-            match result {
-                Ok(ProviderNarOutcome::Complete) => Ok(keep_alive),
-                Ok(ProviderNarOutcome::FailedBeforeHeaders) => {
-                    invalidate_route(&state.routes, path);
-                    Ok(keep_alive)
-                }
+            .await
+            {
+                Ok(true) => return Ok(keep_alive),
+                Ok(false) => {}
                 Err(error) => {
                     if should_invalidate_peer_route(&error) {
                         invalidate_route(&state.routes, path);
                     }
-                    Err(error.to_string())
+                    return Err(error.to_string());
                 }
             }
+            invalidate_route(&state.routes, path);
+            write_fixed_with_body_conn(
+                stream,
+                404,
+                "Not Found",
+                "text/plain",
+                b"",
+                true,
+                keep_alive,
+            )
+            .await?;
+            Ok(keep_alive)
         }
         NarProvider::Local => unreachable!("local route returned before peer dispatch"),
     }
@@ -3706,6 +3755,22 @@ async fn substituter_nar_conn(
 enum ProviderNarOutcome {
     Complete,
     FailedBeforeHeaders,
+}
+
+async fn write_provider_nar_with_fallbacks(
+    fetchers: Vec<Arc<dyn PeerNarFetcher>>,
+    identity: NarIdentity,
+    timeout: Duration,
+    stream: &mut TcpStream,
+    keep_alive: bool,
+) -> Result<bool, PeerTransferFailure> {
+    for fetcher in fetchers {
+        match write_verified_provider_nar(fetcher, identity, timeout, stream, keep_alive).await? {
+            ProviderNarOutcome::Complete => return Ok(true),
+            ProviderNarOutcome::FailedBeforeHeaders => {}
+        }
+    }
+    Ok(false)
 }
 
 async fn write_verified_provider_nar(
@@ -3785,16 +3850,6 @@ async fn write_verified_provider_nar(
     if result.is_err() {
         abort.abort();
         if !headers_started {
-            let _ = write_fixed_with_body_conn(
-                stream,
-                404,
-                "Not Found",
-                "text/plain",
-                b"",
-                true,
-                keep_alive,
-            )
-            .await;
             return Ok(ProviderNarOutcome::FailedBeforeHeaders);
         }
     }
@@ -4721,6 +4776,28 @@ mod tests {
 
     struct TestPeerFetcher(Vec<u8>);
 
+    struct CountingPeerFetcher {
+        body: Vec<u8>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PeerNarFetcher for CountingPeerFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _identity: NarIdentity,
+            output: &'a mut (dyn AsyncWrite + Unpin + Send),
+            _timeout: Duration,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                output
+                    .write_all(&self.body)
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        }
+    }
+
     impl PeerNarFetcher for TestPeerFetcher {
         fn fetch<'a>(
             &'a self,
@@ -5117,6 +5194,74 @@ mod tests {
         assert!(response.starts_with(b"HTTP/1.1 404"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_transfer_retries_before_headers_but_never_after_downstream_failure() {
+        let expected = b"healthy alternate provider";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(expected).into()),
+            (expected.len() as u64).into(),
+        );
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alternate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first: Arc<dyn PeerNarFetcher> = Arc::new(CountingPeerFetcher {
+            body: Vec::new(),
+            calls: Arc::clone(&first_calls),
+        });
+        let alternate: Arc<dyn PeerNarFetcher> = Arc::new(CountingPeerFetcher {
+            body: expected.to_vec(),
+            calls: Arc::clone(&alternate_calls),
+        });
+        let (mut client, mut server) = loopback_stream_pair().await;
+        assert!(
+            write_provider_nar_with_fallbacks(
+                vec![first, Arc::clone(&alternate)],
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+                false,
+            )
+            .await
+            .unwrap()
+        );
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert_eq!(split_http_response(&response).1, expected);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(alternate_calls.load(Ordering::Relaxed), 1);
+
+        let large = vec![7; NAR_TAIL_BYTES + NAR_CHUNK * 2];
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&large).into()),
+            (large.len() as u64).into(),
+        );
+        let primary_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let never_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let primary: Arc<dyn PeerNarFetcher> = Arc::new(CountingPeerFetcher {
+            body: large,
+            calls: Arc::clone(&primary_calls),
+        });
+        let never: Arc<dyn PeerNarFetcher> = Arc::new(CountingPeerFetcher {
+            body: vec![8; NAR_TAIL_BYTES + NAR_CHUNK * 2],
+            calls: Arc::clone(&never_calls),
+        });
+        let (client, mut server) = loopback_stream_pair().await;
+        drop(client);
+        assert!(
+            write_provider_nar_with_fallbacks(
+                vec![primary, never],
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(never_calls.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn decoder_permit_wait_is_bounded_and_does_not_claim_missing_data() {
         let decoders = Arc::new(Semaphore::new(1));
@@ -5502,6 +5647,7 @@ mod tests {
                 upstream_url: "/nar/peer.nar".to_owned(),
                 identity,
                 representation: NarRepresentation::Raw(identity),
+                external_fallbacks: Vec::new(),
             }
         };
         let mut routes = MeshRoutes::default();
@@ -5717,6 +5863,7 @@ mod tests {
                 upstream_url: "/nar/archive.nar".to_owned(),
                 identity,
                 representation: NarRepresentation::Raw(identity),
+                external_fallbacks: Vec::new(),
             },
             Instant::now(),
         );
@@ -6074,6 +6221,7 @@ mod tests {
             upstream_url: "/nar/peer-fill-budget.nar".to_owned(),
             identity,
             representation: NarRepresentation::Raw(identity),
+            external_fallbacks: Vec::new(),
         };
 
         // Saturated peer_fills returns QueueTimeout when the deadline expires,
@@ -6183,6 +6331,7 @@ mod tests {
             upstream_url: String::new(),
             identity,
             representation: NarRepresentation::Raw(identity),
+            external_fallbacks: Vec::new(),
         };
 
         fill.publish(

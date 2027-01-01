@@ -36,13 +36,20 @@ const LAN_PACKET_HEADER: usize = 5;
 const MAX_PARALLEL_ENDPOINT_PROBES: usize = 8;
 const MAX_BLOCKING_DISCOVERY: usize = 8;
 
-static BLOCKING_DISCOVERY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+static TRACKER_DISCOVERY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+static LAN_DISCOVERY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+static TRACKER_PROBES: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
     std::sync::OnceLock::new();
 
-async fn blocking_discovery_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+async fn blocking_discovery_permit(lan: bool) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    let pool = if lan {
+        &LAN_DISCOVERY
+    } else {
+        &TRACKER_DISCOVERY
+    };
     Arc::clone(
-        BLOCKING_DISCOVERY
-            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY))),
+        pool.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY / 2))),
     )
     .acquire_owned()
     .await
@@ -250,7 +257,7 @@ impl PeerProvider for Provider {
                 let emitted = Arc::clone(&emitted);
                 sources.spawn(async move {
                     let tracker_query = query.clone();
-                    let permit = match blocking_discovery_permit().await {
+                    let permit = match blocking_discovery_permit(false).await {
                         Ok(permit) => permit,
                         Err(_) => {
                             let _ = sender.send(PeerProviderCandidate::Failure).await;
@@ -278,7 +285,7 @@ impl PeerProvider for Provider {
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
                 sources.spawn(async move {
-                    let permit = match blocking_discovery_permit().await {
+                    let permit = match blocking_discovery_permit(true).await {
                         Ok(permit) => permit,
                         Err(_) => {
                             let _ = sender.send(PeerProviderCandidate::Failure).await;
@@ -464,7 +471,10 @@ fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>,
     let deadline = Instant::now() + timeout;
     let mut last_error = None;
     let mut hits = Vec::new();
-    for peer in discover_lan_peers(hash, timeout)? {
+    // Reserve half of the configured window for HTTP narinfo probes after the
+    // broadcast response window closes.
+    let discovery_timeout = timeout / 2;
+    for peer in discover_lan_peers(hash, discovery_timeout)? {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -671,72 +681,64 @@ fn tracker_peers(
     timeout: Duration,
 ) -> Result<Vec<EndpointAddr>, String> {
     let deadline = Instant::now() + timeout;
-    let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
     let mut last_error = None;
     let mut succeeded = false;
-    thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel();
-        let mut trackers = trackers.iter();
-        let mut active = 0;
-        for _ in 0..MAX_PARALLEL_ENDPOINT_PROBES {
-            let Some(tracker) = trackers.next() else {
-                break;
-            };
-            spawn_tracker_probe(
-                scope,
-                tracker.clone(),
-                hash.to_owned(),
-                deadline,
-                sender.clone(),
-            );
+    let (sender, receiver) = mpsc::channel();
+    let mut next = 0;
+    let mut active = 0;
+    while next < trackers.len() && active < MAX_PARALLEL_ENDPOINT_PROBES {
+        if spawn_tracker_probe(&trackers[next], hash, deadline, sender.clone()) {
             active += 1;
         }
-        while active > 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match receiver.recv_timeout(remaining) {
-                Ok(Ok(peers)) => {
-                    succeeded = true;
-                    for addr in peers {
-                        by_id.insert(addr.id.to_string(), addr);
-                    }
-                }
-                Ok(Err(error)) => last_error = Some(error),
-                Err(_) => break,
-            }
-            active -= 1;
-            if let Some(tracker) = trackers.next() {
-                spawn_tracker_probe(
-                    scope,
-                    tracker.clone(),
-                    hash.to_owned(),
-                    deadline,
-                    sender.clone(),
-                );
+        next += 1;
+    }
+    while active > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(Ok(peers)) if !peers.is_empty() => return Ok(peers),
+            Ok(Ok(_)) => succeeded = true,
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => break,
+        }
+        active -= 1;
+        if next < trackers.len() {
+            if spawn_tracker_probe(&trackers[next], hash, deadline, sender.clone()) {
                 active += 1;
             }
+            next += 1;
         }
-    });
+    }
     if !succeeded && let Some(error) = last_error {
         return Err(error);
     }
-    Ok(by_id.into_values().collect())
+    Ok(Vec::new())
 }
 
-fn spawn_tracker_probe<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    tracker: HttpUrl,
-    hash: String,
+fn spawn_tracker_probe(
+    tracker: &HttpUrl,
+    hash: &str,
     deadline: Instant,
     sender: mpsc::Sender<Result<Vec<EndpointAddr>, String>>,
-) {
+) -> bool {
+    let pool = Arc::clone(
+        TRACKER_PROBES
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES))),
+    );
+    let Ok(permit) = pool.try_acquire_owned() else {
+        return false;
+    };
+    let tracker = tracker.clone();
+    let hash = hash.to_owned();
     let remaining = deadline.saturating_duration_since(Instant::now());
-    scope.spawn(move || {
+    thread::spawn(move || {
+        let _permit = permit;
         let result = tracker_peers_one(&tracker, &hash, remaining);
         let _ = sender.send(result);
     });
+    true
 }
 
 fn tracker_peers_one(
@@ -915,24 +917,38 @@ mod tests {
         let fast = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let fast_address = fast.local_addr().unwrap();
         let fast_worker = std::thread::spawn(move || {
-            let (mut stream, _) = fast.accept().unwrap();
-            let mut request = [0; 2048];
-            let _ = stream.read(&mut request);
-            let body = b"{\"providers\":[]}";
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .unwrap();
-            stream.write_all(body).unwrap();
+            let id = "0c7c7b9f1f98f89e7cce1095efbb4d3868f3ff01145c4bfb52a90f5c7d0b3410";
+            for (index, body) in [
+                format!("{{\"providers\":[{{\"peer_id\":\"{id}\"}}]}}"),
+                format!(
+                    "{{\"peers\":[{{\"peer_id\":\"{id}\",\"node_id\":\"{id}\",\"direct_addrs\":[\"100.64.0.7:9722\"]}}]}}"
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (mut stream, _) = fast.accept().unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+                if index == 1 {
+                    break;
+                }
+            }
         });
 
         let slow: HttpUrl = format!("http://{slow_address}").parse().unwrap();
         let fast: HttpUrl = format!("http://{fast_address}").parse().unwrap();
         let started = Instant::now();
-        assert!(tracker_peers(&[slow, fast], "hash", Duration::from_millis(200)).is_ok());
-        assert!(started.elapsed() < Duration::from_millis(250));
+        let peers = tracker_peers(&[slow, fast], "hash", Duration::from_millis(200)).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert!(started.elapsed() < Duration::from_millis(200));
         slow_worker.join().unwrap();
         fast_worker.join().unwrap();
     }
