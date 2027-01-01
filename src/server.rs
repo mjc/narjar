@@ -857,8 +857,6 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         .map_err(|error| Error::runtime(format!("cannot start population sampler: {error}")))?;
     #[cfg(unix)]
     let peer_share = start_peer_share(&config, Arc::clone(&stopping))?;
-    #[cfg(not(unix))]
-    let peer_share = None::<()>;
     #[cfg(unix)]
     let peerix_endpoint = start_peerix_endpoint(
         &config,
@@ -1054,6 +1052,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
     if let Some(sampler) = &population_sampler {
         sampler.thread().unpark();
     }
+    #[cfg(unix)]
     if let Some(refresh) = &peer_share {
         refresh.unpark();
     }
@@ -1112,6 +1111,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .join()
             .map_err(|_| Error::runtime("population sampler panicked"))?;
     }
+    #[cfg(unix)]
     if let Some(refresh) = &peer_share {
         while !refresh.is_finished() {
             if Instant::now() >= deadline {
@@ -1121,6 +1121,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
         }
     }
+    #[cfg(unix)]
     if let Some(refresh) = peer_share {
         refresh.join().map_err(Error::runtime)?;
     }
