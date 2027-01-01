@@ -73,6 +73,7 @@ impl Drop for DiscoveryCancellationGuard {
 #[derive(Clone)]
 struct DiscoveryEmitter {
     sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    reserved: Arc<std::sync::atomic::AtomicUsize>,
     emitted: Arc<std::sync::atomic::AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
@@ -82,6 +83,7 @@ struct DiscoveryEmitter {
 impl DiscoveryEmitter {
     fn new(
         sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        reserved: Arc<std::sync::atomic::AtomicUsize>,
         emitted: Arc<std::sync::atomic::AtomicUsize>,
         cancelled: Arc<AtomicBool>,
         timed_out: Arc<AtomicBool>,
@@ -89,6 +91,7 @@ impl DiscoveryEmitter {
     ) -> Self {
         Self {
             sender,
+            reserved,
             emitted,
             cancelled,
             timed_out,
@@ -102,7 +105,7 @@ impl DiscoveryEmitter {
     }
 
     fn finish(&self) -> Result<(), String> {
-        if self.timed_out.load(Ordering::Acquire) && self.emitted.load(Ordering::Acquire) == 0 {
+        if self.timed_out.load(Ordering::Acquire) {
             Err("peerix candidate discovery deadline expired".to_owned())
         } else {
             Ok(())
@@ -110,8 +113,7 @@ impl DiscoveryEmitter {
     }
 
     async fn emit(&self, hit: PeerProviderHit) -> bool {
-        if !reserve_discovery_candidate(&self.emitted) {
-            self.cancelled.store(true, Ordering::Release);
+        if !reserve_discovery_candidate(&self.reserved) {
             return false;
         }
         let sent = tokio::select! {
@@ -124,11 +126,12 @@ impl DiscoveryEmitter {
             }
         };
         if !sent {
-            self.emitted.fetch_sub(1, Ordering::AcqRel);
+            self.reserved.fetch_sub(1, Ordering::AcqRel);
             self.cancelled.store(true, Ordering::Release);
             return false;
         }
-        if self.emitted.load(Ordering::Acquire) >= MAX_PEER_PROVIDER_CANDIDATES {
+        let emitted = self.emitted.fetch_add(1, Ordering::AcqRel) + 1;
+        if emitted >= MAX_PEER_PROVIDER_CANDIDATES {
             self.cancelled.store(true, Ordering::Release);
         }
         true
@@ -362,6 +365,7 @@ impl PeerProvider for Provider {
     ) -> PeerProviderFuture<'a, ()> {
         Box::pin(async move {
             let query = hash.as_str().to_owned();
+            let reserved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicBool::new(false));
             let timed_out = Arc::new(AtomicBool::new(false));
@@ -370,6 +374,7 @@ impl PeerProvider for Provider {
             let deadline = tokio::time::Instant::now() + self.timeout;
             let output = DiscoveryEmitter::new(
                 sender.clone(),
+                Arc::clone(&reserved),
                 Arc::clone(&emitted),
                 Arc::clone(&cancelled),
                 Arc::clone(&timed_out),
@@ -557,6 +562,7 @@ impl PeerProvider for Provider {
                             },
                         )
                     });
+                    let mut output_limit_reached = false;
                     loop {
                         let hit = tokio::select! {
                             hit = hit_receiver.recv() => hit,
@@ -565,10 +571,17 @@ impl PeerProvider for Provider {
                                 break;
                             }
                             _ = wait_for_cancel(&output.cancelled) => break,
+                            _ = tokio::time::sleep_until(output.deadline) => {
+                                output.mark_timed_out();
+                                break;
+                            }
                         };
                         let Some(hit) = hit else { break };
-                        if !output.emit(hit).await {
-                            break;
+                        if !output_limit_reached && !output.emit(hit).await {
+                            if output.cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            output_limit_reached = true;
                         }
                     }
                     drop(hit_receiver);
@@ -698,8 +711,8 @@ fn enqueue_peerix_endpoints(
     }
 }
 
-fn reserve_discovery_candidate(emitted: &std::sync::atomic::AtomicUsize) -> bool {
-    emitted
+fn reserve_discovery_candidate(reserved: &std::sync::atomic::AtomicUsize) -> bool {
+    reserved
         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count < MAX_PEER_PROVIDER_CANDIDATES).then_some(count + 1)
         })
@@ -1403,6 +1416,16 @@ mod tests {
     use serde_json::json;
     use sha2::Digest;
 
+    fn test_hit() -> PeerProviderHit {
+        PeerProviderHit {
+            narinfo: Vec::new(),
+            fetcher: Arc::new(Fetcher::Http {
+                url: "http://127.0.0.1/".to_owned(),
+                size: 0,
+            }),
+        }
+    }
+
     #[test]
     fn unavailable_tracker_does_not_hide_later_tracker() {
         use std::io::{Read, Write};
@@ -1654,29 +1677,25 @@ mod tests {
             .unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         assert!(sender.try_send(PeerProviderCandidate::Failure).is_ok());
+        let reserved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancelled = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
         let output = DiscoveryEmitter::new(
             sender,
+            Arc::clone(&reserved),
             Arc::clone(&emitted),
             Arc::clone(&cancelled),
             Arc::clone(&timed_out),
             tokio::time::Instant::now() + Duration::from_millis(25),
         );
-        let hit = PeerProviderHit {
-            narinfo: Vec::new(),
-            fetcher: Arc::new(Fetcher::Http {
-                url: "http://127.0.0.1/".to_owned(),
-                size: 0,
-            }),
-        };
         let started = Instant::now();
 
-        assert!(!runtime.block_on(output.emit(hit)));
+        assert!(!runtime.block_on(output.emit(test_hit())));
 
         assert!(started.elapsed() >= Duration::from_millis(20));
         assert!(started.elapsed() < Duration::from_millis(250));
+        assert_eq!(reserved.load(Ordering::Acquire), 0);
         assert_eq!(emitted.load(Ordering::Acquire), 0);
         assert!(cancelled.load(Ordering::Acquire));
         assert!(timed_out.load(Ordering::Acquire));
@@ -1685,6 +1704,85 @@ mod tests {
             receiver.try_recv(),
             Ok(PeerProviderCandidate::Failure)
         ));
+    }
+
+    #[test]
+    fn reserved_candidate_does_not_cancel_an_in_flight_final_send() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        assert!(sender.try_send(PeerProviderCandidate::Failure).is_ok());
+        let reserved = Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_PEER_PROVIDER_CANDIDATES - 1,
+        ));
+        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_PEER_PROVIDER_CANDIDATES - 1,
+        ));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let output = DiscoveryEmitter::new(
+            sender,
+            Arc::clone(&reserved),
+            Arc::clone(&emitted),
+            Arc::clone(&cancelled),
+            Arc::new(AtomicBool::new(false)),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+
+        runtime.block_on(async {
+            let in_flight_output = output.clone();
+            let in_flight = tokio::spawn(async move { in_flight_output.emit(test_hit()).await });
+            while reserved.load(Ordering::Acquire) < MAX_PEER_PROVIDER_CANDIDATES {
+                tokio::task::yield_now().await;
+            }
+
+            assert!(!output.emit(test_hit()).await);
+            assert!(!cancelled.load(Ordering::Acquire));
+            assert_eq!(
+                emitted.load(Ordering::Acquire),
+                MAX_PEER_PROVIDER_CANDIDATES - 1
+            );
+            assert!(matches!(
+                receiver.recv().await,
+                Some(PeerProviderCandidate::Failure)
+            ));
+            assert!(in_flight.await.unwrap());
+        });
+
+        assert_eq!(
+            reserved.load(Ordering::Acquire),
+            MAX_PEER_PROVIDER_CANDIDATES
+        );
+        assert_eq!(
+            emitted.load(Ordering::Acquire),
+            MAX_PEER_PROVIDER_CANDIDATES
+        );
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn timeout_remains_an_error_after_a_candidate_was_delivered() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let output = DiscoveryEmitter::new(
+            sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::clone(&emitted),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        );
+
+        assert!(runtime.block_on(output.emit(test_hit())));
+        assert_eq!(emitted.load(Ordering::Acquire), 1);
+        output.mark_timed_out();
+
+        assert!(output.finish().is_err());
     }
 
     #[test]
@@ -1698,6 +1796,7 @@ mod tests {
         let timed_out = Arc::new(AtomicBool::new(false));
         let output = DiscoveryEmitter::new(
             sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::clone(&timed_out),
@@ -1734,6 +1833,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         let output = DiscoveryEmitter::new(
             sender,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -1848,12 +1948,12 @@ mod tests {
 
     #[test]
     fn peerix_candidate_reservation_stops_at_shared_limit() {
-        let emitted = std::sync::atomic::AtomicUsize::new(MAX_PEER_PROVIDER_CANDIDATES - 1);
+        let reserved = std::sync::atomic::AtomicUsize::new(MAX_PEER_PROVIDER_CANDIDATES - 1);
 
-        assert!(reserve_discovery_candidate(&emitted));
-        assert!(!reserve_discovery_candidate(&emitted));
+        assert!(reserve_discovery_candidate(&reserved));
+        assert!(!reserve_discovery_candidate(&reserved));
         assert_eq!(
-            emitted.load(Ordering::Acquire),
+            reserved.load(Ordering::Acquire),
             MAX_PEER_PROVIDER_CANDIDATES
         );
     }
