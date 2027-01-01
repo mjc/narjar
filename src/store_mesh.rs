@@ -14,7 +14,11 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     task::Poll,
     thread,
     time::{Duration, Instant},
@@ -26,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore, watch},
 };
 use ureq::{
     Agent, Error as UreqError,
@@ -509,6 +513,7 @@ struct MeshState {
     mdns_decoders: Arc<Semaphore>,
     mdns_catalog: Arc<MdnsCatalog>,
     peer_providers: Vec<Arc<dyn PeerProvider>>,
+    external_discoveries: Arc<Mutex<BTreeMap<String, Arc<ExternalDiscovery>>>>,
     fetch: FetchMode,
     stall: Duration,
     connect_timeout: Duration,
@@ -516,7 +521,7 @@ struct MeshState {
     max_encoded_nar_bytes: u64,
     max_decoder_memory_bytes: u64,
     local_storage: Option<LocalCache>,
-    fill_gate: FillGate,
+    fill_gate: Arc<FillGate>,
     metrics: Arc<crate::cache::metrics::Metrics>,
     index: Option<Arc<ShareIndex>>,
 }
@@ -528,6 +533,23 @@ struct MeshNarRoute {
     identity: NarIdentity,
     representation: NarRepresentation,
     external_fallbacks: Vec<Arc<dyn PeerNarFetcher>>,
+}
+
+#[derive(Default)]
+struct ExternalDiscovery {
+    pending: AtomicUsize,
+    changed: Notify,
+}
+
+impl ExternalDiscovery {
+    fn begin(&self) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn finish(&self) {
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        self.changed.notify_waiters();
+    }
 }
 
 impl MeshNarRoute {
@@ -1534,6 +1556,7 @@ impl StoreMesh {
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog,
             peer_providers,
+            external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
             fetch,
             stall: settings.stall_timeout,
             connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -1541,7 +1564,7 @@ impl StoreMesh {
             max_encoded_nar_bytes: settings.max_encoded_nar_bytes,
             max_decoder_memory_bytes: settings.max_decoder_memory_bytes,
             local_storage,
-            fill_gate: FillGate::default(),
+            fill_gate: Arc::new(FillGate::default()),
             metrics,
             index: share,
         });
@@ -2008,20 +2031,6 @@ fn peer_attempt_deadline(
     let attempt_is_share =
         attempts_remaining > 1 || (elapsed > scheduling_tolerance && attempt_budget < total_budget);
     (attempt_deadline, attempt_is_share)
-}
-
-fn staggered_candidate_deadline(
-    total_deadline: tokio::time::Instant,
-    index: usize,
-    candidate_count: usize,
-) -> tokio::time::Instant {
-    let now = tokio::time::Instant::now();
-    let remaining = total_deadline.saturating_duration_since(now);
-    let count = candidate_count.max(1);
-    let fraction = (index.saturating_add(1).min(count) as f64) / count as f64;
-    now.checked_add(remaining.mul_f64(fraction))
-        .unwrap_or(total_deadline)
-        .min(total_deadline)
 }
 
 fn should_back_off_mesh_attempt(error: &MeshFetchError, attempt_is_share: bool) -> bool {
@@ -3085,13 +3094,26 @@ async fn lookup_external_provider(
                     // so additional same-object fetchers remain available for
                     // retries, while releasing the caller as soon as the
                     // first valid provider answers.
+                    let route_path = format!("/nar/{route_id}");
+                    let tracker = {
+                        let mut discoveries = locked(&state.external_discoveries);
+                        if discoveries.len() >= MAX_NAR_ROUTES {
+                            discoveries.retain(|_, discovery| {
+                                discovery.pending.load(Ordering::Acquire) != 0
+                            });
+                        }
+                        Arc::clone(discoveries.entry(route_path.clone()).or_default())
+                    };
+                    tracker.begin();
                     tokio::spawn(retain_external_alternates(
                         discovery,
                         receiver,
                         Arc::clone(&state.routes),
-                        format!("/nar/{route_id}"),
+                        route_path,
                         identity,
                         attempt_deadline,
+                        tracker,
+                        Arc::clone(&state.external_discoveries),
                     ));
                 }
                 return result;
@@ -3125,6 +3147,8 @@ async fn retain_external_alternates(
     route_path: String,
     identity: NarIdentity,
     deadline: tokio::time::Instant,
+    tracker: Arc<ExternalDiscovery>,
+    discoveries: Arc<Mutex<BTreeMap<String, Arc<ExternalDiscovery>>>>,
 ) {
     let mut discovery_finished = false;
     let mut budget = PeerCandidateBudget::default();
@@ -3160,8 +3184,18 @@ async fn retain_external_alternates(
             let route_id = nar_route_id(&store_hash, identity);
             if normalize_mesh_narinfo(&hit.narinfo, &claims, &route_id).is_ok() {
                 retain_external_fallback_in(&routes, &route_path, identity, hit.fetcher);
+                tracker.changed.notify_waiters();
             }
         }
+    }
+    let mut entries = locked(&discoveries);
+    tracker.finish();
+    if tracker.pending.load(Ordering::Acquire) == 0
+        && entries
+            .get(&route_path)
+            .is_some_and(|value| Arc::ptr_eq(value, &tracker))
+    {
+        entries.remove(&route_path);
     }
 }
 
@@ -3222,11 +3256,6 @@ async fn accept_peer_hit(
         },
     ) = &state.local_storage
     {
-        let Ok(_permit) =
-            tokio::time::timeout_at(attempt_deadline, state.fill_gate.lock(*hash)).await
-        else {
-            return peer_fill_miss(&route.provider, source, !attempt_is_share);
-        };
         if let Some(local_body) =
             tokio::task::block_in_place(|| local_fill_hit(cache, hash, route.identity))
         {
@@ -3237,8 +3266,24 @@ async fn accept_peer_hit(
                 normalized: local_body,
             };
         }
+        let Some(fill_permit) = state.fill_gate.try_lock(*hash) else {
+            // Another provider is already filling this hash. Let its bounded
+            // worker continue while this independently validated route races
+            // for the caller; a winning route cancels the other lookup.
+            let path = format!("/nar/{}", nar_route_id(hash, route.identity));
+            locked(&state.routes).insert(path, route, Instant::now());
+            return PeerLookupResult::Hit { source, normalized };
+        };
         if let Err(error) = fill
-            .publish(state, storage, hash, &normalized, &route, attempt_deadline)
+            .publish(
+                state,
+                storage,
+                hash,
+                &normalized,
+                &route,
+                attempt_deadline,
+                fill_permit,
+            )
             .await
         {
             eprintln!(
@@ -3295,18 +3340,15 @@ async fn lookup_peer_narinfo(
         let (phase_deadline, phase_is_share) =
             peer_attempt_deadline(deadline, phase_count, state.stall);
         let mut pool = ConcurrentPool::new();
-        let candidate_count = usable_hosts.len();
-        for (index, host) in usable_hosts.into_iter().enumerate() {
-            let candidate_deadline =
-                staggered_candidate_deadline(phase_deadline, index, candidate_count);
+        for host in usable_hosts {
             pool.push(lookup_mesh_host(
                 state,
                 host,
                 hash,
                 path,
                 expected_identity,
-                candidate_deadline,
-                phase_is_share || candidate_deadline < phase_deadline,
+                phase_deadline,
+                phase_is_share,
             ));
         }
         while let Some(outcome) = pool.next().await {
@@ -3335,47 +3377,35 @@ async fn lookup_peer_narinfo(
         let scheduling_tolerance = (state.stall / 10).min(Duration::from_millis(50));
         let phase_is_share = elapsed > scheduling_tolerance && remaining < state.stall;
         let mut pool = ConcurrentPool::new();
-        let candidate_count =
-            unverified_hosts.len() + mdns_candidates.len() + state.peer_providers.len();
-        let mut candidate_index = 0usize;
         for host in unverified_hosts {
-            let candidate_deadline =
-                staggered_candidate_deadline(deadline, candidate_index, candidate_count);
-            candidate_index += 1;
             pool.push(lookup_mesh_host(
                 state,
                 host,
                 hash,
                 path,
                 expected_identity,
-                candidate_deadline,
-                phase_is_share || candidate_deadline < deadline,
+                deadline,
+                phase_is_share,
             ));
         }
         for cache in mdns_candidates {
-            let candidate_deadline =
-                staggered_candidate_deadline(deadline, candidate_index, candidate_count);
-            candidate_index += 1;
             pool.push(lookup_mdns_cache(
                 state,
                 cache,
                 hash,
                 expected_identity,
-                candidate_deadline,
-                phase_is_share || candidate_deadline < deadline,
+                deadline,
+                phase_is_share,
             ));
         }
         for provider in &state.peer_providers {
-            let candidate_deadline =
-                staggered_candidate_deadline(deadline, candidate_index, candidate_count);
-            candidate_index += 1;
             pool.push(lookup_external_provider(
                 state,
                 provider,
                 hash,
                 expected_identity,
-                candidate_deadline,
-                phase_is_share || candidate_deadline < deadline,
+                deadline,
+                phase_is_share,
             ));
         }
         while let Some(outcome) = pool.next().await {
@@ -3741,9 +3771,19 @@ async fn substituter_nar_conn(
                                     lookup_deadline,
                                 )
                                 .await;
-                                if let Some(retry_route) =
-                                    locked(&state.routes).get(path, Instant::now())
-                                {
+                                let retry_route = locked(&state.routes).get(path, Instant::now());
+                                if let Some(retry_route) = retry_route {
+                                    if !matches!(&retry_route.provider, NarProvider::Mesh(_)) {
+                                        drop(fetch_permit);
+                                        return Box::pin(substituter_nar_conn(
+                                            stream,
+                                            state,
+                                            path,
+                                            include_body,
+                                            keep_alive,
+                                        ))
+                                        .await;
+                                    }
                                     current_route = retry_route;
                                     continue;
                                 }
@@ -3780,7 +3820,19 @@ async fn substituter_nar_conn(
                             lookup_deadline,
                         )
                         .await;
-                        if let Some(retry_route) = locked(&state.routes).get(path, Instant::now()) {
+                        let retry_route = locked(&state.routes).get(path, Instant::now());
+                        if let Some(retry_route) = retry_route {
+                            if !matches!(&retry_route.provider, NarProvider::Mesh(_)) {
+                                drop(fetch_permit);
+                                return Box::pin(substituter_nar_conn(
+                                    stream,
+                                    state,
+                                    path,
+                                    include_body,
+                                    keep_alive,
+                                ))
+                                .await;
+                            }
                             current_route = retry_route;
                             continue;
                         }
@@ -3828,9 +3880,19 @@ async fn substituter_nar_conn(
                                 lookup_deadline,
                             )
                             .await;
-                            if let Some(retry_route) =
-                                locked(&state.routes).get(path, Instant::now())
-                            {
+                            let retry_route = locked(&state.routes).get(path, Instant::now());
+                            if let Some(retry_route) = retry_route {
+                                if !matches!(&retry_route.provider, NarProvider::Mesh(_)) {
+                                    drop(fetch_permit);
+                                    return Box::pin(substituter_nar_conn(
+                                        stream,
+                                        state,
+                                        path,
+                                        include_body,
+                                        keep_alive,
+                                    ))
+                                    .await;
+                                }
                                 current_route = retry_route;
                                 continue;
                             }
@@ -3907,25 +3969,57 @@ async fn substituter_nar_conn(
             result.map_err(|error| error.to_string())
         }
         NarProvider::External(fetcher) => {
-            let mut fetchers = Vec::with_capacity(route.external_fallbacks.len() + 1);
-            fetchers.push(Arc::clone(fetcher));
-            fetchers.extend(route.external_fallbacks.iter().cloned());
-            match write_provider_nar_with_fallbacks(
-                fetchers,
-                route.identity,
-                state.stall,
-                stream,
-                keep_alive,
-            )
-            .await
-            {
-                Ok(true) => return Ok(keep_alive),
-                Ok(false) => {}
-                Err(error) => {
-                    if should_invalidate_peer_route(&error) {
-                        invalidate_route(&state.routes, path);
+            let deadline = tokio::time::Instant::now() + state.stall;
+            let tracker = locked(&state.external_discoveries).get(path).cloned();
+            let mut tried: Vec<Arc<dyn PeerNarFetcher>> = Vec::new();
+            let mut initial = Some(Arc::clone(fetcher));
+            loop {
+                let notified = tracker.as_ref().map(|t| t.changed.notified());
+                tokio::pin!(notified);
+                if let Some(future) = notified.as_mut().as_pin_mut() {
+                    future.enable();
+                }
+                let current = locked(&state.routes).get(path, Instant::now());
+                let mut fetchers: Vec<_> = initial.take().into_iter().collect();
+                if let Some(current) = current.filter(|current| current.identity == route.identity)
+                {
+                    fetchers.extend(current.external_fallbacks);
+                }
+                fetchers.retain(|candidate| !tried.iter().any(|old| Arc::ptr_eq(old, candidate)));
+                for candidate in fetchers {
+                    tried.push(Arc::clone(&candidate));
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
                     }
-                    return Err(error.to_string());
+                    match write_verified_provider_nar(
+                        candidate,
+                        route.identity,
+                        remaining,
+                        stream,
+                        keep_alive,
+                    )
+                    .await
+                    {
+                        Ok(ProviderNarOutcome::Complete) => return Ok(keep_alive),
+                        Ok(ProviderNarOutcome::FailedBeforeHeaders) => {}
+                        Err(error) => {
+                            if should_invalidate_peer_route(&error) {
+                                invalidate_route(&state.routes, path);
+                            }
+                            return Err(error.to_string());
+                        }
+                    }
+                }
+                let Some(t) = &tracker else { break };
+                if t.pending.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                let Some(future) = notified.as_mut().as_pin_mut() else {
+                    break;
+                };
+                if tokio::time::timeout_at(deadline, future).await.is_err() {
+                    break;
                 }
             }
             invalidate_route(&state.routes, path);
@@ -3951,6 +4045,7 @@ enum ProviderNarOutcome {
     FailedBeforeHeaders,
 }
 
+#[cfg(test)]
 async fn write_provider_nar_with_fallbacks(
     fetchers: Vec<Arc<dyn PeerNarFetcher>>,
     identity: NarIdentity,
@@ -5194,6 +5289,7 @@ mod tests {
                 false,
             )),
             peer_providers: Vec::new(),
+            external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
             fetch,
             stall: Duration::from_secs(2),
             connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -5201,7 +5297,7 @@ mod tests {
             max_encoded_nar_bytes: max_nar_bytes,
             max_decoder_memory_bytes: 1024 * 1024,
             local_storage: None,
-            fill_gate: FillGate::default(),
+            fill_gate: Arc::new(FillGate::default()),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         }
@@ -5833,6 +5929,7 @@ mod tests {
                 provider,
                 mismatched_provider,
             ],
+            external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(1),
             connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -5840,7 +5937,7 @@ mod tests {
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 1024 * 1024,
             local_storage: None,
-            fill_gate: FillGate::default(),
+            fill_gate: Arc::new(FillGate::default()),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -6596,6 +6693,7 @@ mod tests {
                 &signed,
                 &route,
                 tokio::time::Instant::now() + Duration::from_millis(50),
+                state.fill_gate.try_lock(store).unwrap(),
             )
             .await;
         std::assert_matches!(timed_out, Err(FillError::QueueTimeout));
@@ -6614,6 +6712,7 @@ mod tests {
                 &signed,
                 &route,
                 tokio::time::Instant::now() + Duration::from_secs(2),
+                state.fill_gate.try_lock(store).unwrap(),
             )
             .await;
         release.await.unwrap();
@@ -6702,6 +6801,7 @@ mod tests {
             &signed,
             &route,
             tokio::time::Instant::now() + Duration::from_secs(2),
+            state.fill_gate.try_lock(store).unwrap(),
         )
         .await
         .unwrap();
@@ -6882,6 +6982,7 @@ mod tests {
                 false,
             )),
             peer_providers: Vec::new(),
+            external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
             connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -6892,7 +6993,7 @@ mod tests {
                 storage: Arc::clone(&storage),
                 fill: None,
             }),
-            fill_gate: FillGate::default(),
+            fill_gate: Arc::new(FillGate::default()),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -7160,6 +7261,7 @@ mod tests {
             mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
             mdns_catalog: catalog,
             peer_providers: Vec::new(),
+            external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
             fetch: FetchMode::Http,
             stall: Duration::from_secs(2),
             connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -7167,7 +7269,7 @@ mod tests {
             max_encoded_nar_bytes: 1024 * 1024,
             max_decoder_memory_bytes: 64 * 1024 * 1024,
             local_storage: None,
-            fill_gate: FillGate::default(),
+            fill_gate: Arc::new(FillGate::default()),
             metrics: Arc::new(crate::cache::metrics::Metrics::default()),
             index: None,
         };
@@ -7364,6 +7466,7 @@ mod tests {
                 mdns_decoders: Arc::new(Semaphore::new(MAX_CONCURRENT_MDNS_DECODERS)),
                 mdns_catalog: Arc::clone(&catalog),
                 peer_providers: Vec::new(),
+                external_discoveries: Arc::new(Mutex::new(BTreeMap::new())),
                 fetch: FetchMode::Http,
                 stall: Duration::from_secs(2),
                 connect_timeout: PEER_CONNECT_TIMEOUT,
@@ -7371,7 +7474,7 @@ mod tests {
                 max_encoded_nar_bytes: 1024 * 1024,
                 max_decoder_memory_bytes: 1024 * 1024,
                 local_storage: None,
-                fill_gate: FillGate::default(),
+                fill_gate: Arc::new(FillGate::default()),
                 metrics: Arc::new(crate::cache::metrics::Metrics::default()),
                 index: None,
             };

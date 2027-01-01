@@ -27,26 +27,26 @@ struct FillSlot {
     users: usize,
 }
 
-pub(super) struct FillPermit<'a> {
-    gate: &'a FillGate,
+pub(super) struct FillPermit {
+    gate: Arc<FillGate>,
     hash: StoreHash,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
-impl Drop for FillPermit<'_> {
+impl Drop for FillPermit {
     fn drop(&mut self) {
         drop(self.guard.take());
         self.gate.release(&self.hash);
     }
 }
 
-struct WaitRegistration<'a> {
-    gate: &'a FillGate,
+struct WaitRegistration {
+    gate: Arc<FillGate>,
     hash: StoreHash,
     armed: bool,
 }
 
-impl Drop for WaitRegistration<'_> {
+impl Drop for WaitRegistration {
     fn drop(&mut self) {
         if self.armed {
             self.gate.release(&self.hash);
@@ -55,7 +55,7 @@ impl Drop for WaitRegistration<'_> {
 }
 
 impl FillGate {
-    pub(super) async fn lock(&self, hash: StoreHash) -> FillPermit<'_> {
+    pub(super) async fn lock(self: &Arc<Self>, hash: StoreHash) -> FillPermit {
         let lock = {
             let mut entries = locked(&self.entries);
             let slot = entries.entry(hash).or_insert_with(|| FillSlot {
@@ -66,16 +66,39 @@ impl FillGate {
             Arc::clone(&slot.lock)
         };
         let mut registration = WaitRegistration {
-            gate: self,
+            gate: Arc::clone(self),
             hash,
             armed: true,
         };
         let guard = lock.lock_owned().await;
         registration.armed = false;
         FillPermit {
-            gate: self,
+            gate: Arc::clone(self),
             hash,
             guard: Some(guard),
+        }
+    }
+
+    pub(super) fn try_lock(self: &Arc<Self>, hash: StoreHash) -> Option<FillPermit> {
+        let lock = {
+            let mut entries = locked(&self.entries);
+            let slot = entries.entry(hash).or_insert_with(|| FillSlot {
+                lock: Arc::new(tokio::sync::Mutex::new(())),
+                users: 0,
+            });
+            slot.users += 1;
+            Arc::clone(&slot.lock)
+        };
+        match lock.try_lock_owned() {
+            Ok(guard) => Some(FillPermit {
+                gate: Arc::clone(self),
+                hash,
+                guard: Some(guard),
+            }),
+            Err(_) => {
+                self.release(&hash);
+                None
+            }
         }
     }
 
@@ -149,6 +172,7 @@ impl PeerFill {
         normalized: &[u8],
         route: &MeshNarRoute,
         attempt_deadline: tokio::time::Instant,
+        fill_permit: FillPermit,
     ) -> Result<(), FillError> {
         let metadata = self
             .keys
@@ -163,16 +187,18 @@ impl PeerFill {
         self.policy
             .ensure_encoded_size_within_limit(size)
             .map_err(|e| e.to_string())?;
-        let _worker = tokio::time::timeout_at(attempt_deadline, state.peer_fills.acquire())
-            .await
-            .map_err(|_| FillError::QueueTimeout)?
-            .map_err(|_| "peer fill queue closed")?;
-        let _decoder = match route.representation.file_name().encoding() {
+        let worker = tokio::time::timeout_at(
+            attempt_deadline,
+            Arc::clone(&state.peer_fills).acquire_owned(),
+        )
+        .await
+        .map_err(|_| FillError::QueueTimeout)?
+        .map_err(|_| "peer fill queue closed")?;
+        let decoder = match route.representation.file_name().encoding() {
             WireEncoding::Raw => None,
             WireEncoding::Compressed(_) => Some(
-                state
-                    .mdns_decoders
-                    .try_acquire()
+                Arc::clone(&state.mdns_decoders)
+                    .try_acquire_owned()
                     .map_err(|_| "decoder busy")?,
             ),
         };
@@ -194,6 +220,9 @@ impl PeerFill {
                 encoding,
                 attempt_deadline,
                 cancelled,
+                fill_permit,
+                worker,
+                decoder,
             )
         });
         match tokio::time::timeout_at(attempt_deadline, work).await {
@@ -246,6 +275,9 @@ fn publish_blocking(
     encoding: WireEncoding,
     deadline: tokio::time::Instant,
     cancelled: Arc<AtomicBool>,
+    _fill_permit: FillPermit,
+    _worker: tokio::sync::OwnedSemaphorePermit,
+    _decoder: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline {
         return Err("peer fill cancelled or deadline expired".to_owned());
@@ -635,24 +667,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthy_later_fill_can_acquire_after_first_candidate_budget_expires() {
+    async fn healthy_later_fill_can_race_without_waiting_for_an_active_fill() {
         let gate = Arc::new(FillGate::default());
         let hash = StoreHash::parse("00000000000000000000000000000000").unwrap();
-        let overall = tokio::time::Instant::now() + Duration::from_millis(200);
-        let first_deadline = super::super::staggered_candidate_deadline(overall, 0, 2);
-        assert!(first_deadline < overall);
-
         let first = gate.lock(hash).await;
-        let healthy = tokio::time::timeout_at(overall, gate.lock(hash));
-        tokio::pin!(healthy);
-        tokio::time::sleep_until(first_deadline).await;
+        assert!(gate.try_lock(hash).is_none());
         drop(first);
+        assert!(gate.try_lock(hash).is_some());
+    }
 
-        let permit = tokio::time::timeout(Duration::from_millis(150), &mut healthy)
-            .await
-            .expect("later candidate retains time after the first budget")
-            .expect("fill gate released before overall deadline");
-        drop(permit);
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_caller_keeps_gate_owned_by_blocking_worker() {
+        let gate = Arc::new(FillGate::default());
+        let hash = StoreHash::parse("00000000000000000000000000000000").unwrap();
+        let permit = gate.try_lock(hash).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.await.unwrap();
+
+        // Dropping/aborting the async caller cannot stop an already-running
+        // blocking task; its permit must continue to exclude overlapping fills.
+        worker.abort();
+        assert!(gate.try_lock(hash).is_none());
+        release_tx.send(()).unwrap();
+        while gate.try_lock(hash).is_none() {
+            tokio::task::yield_now().await;
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
