@@ -205,10 +205,16 @@ impl PeerShareService {
             })
             .map_err(|_| "cannot start peer share cleanup worker")?;
 
-        while !joiner.is_finished() {
+        loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err("peer share shutdown grace period expired");
+            }
+            if joiner.is_finished() {
+                if Instant::now() >= deadline {
+                    return Err("peer share shutdown grace period expired");
+                }
+                break;
             }
             thread::sleep(remaining.min(PEER_JOIN_POLL_INTERVAL));
         }

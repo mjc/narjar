@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{cache::storage::StoreHash, peer_backoff::PeerBackoff, peer_share::ShareIndex};
@@ -46,6 +46,7 @@ const LAN_HTTP_REQUEST_LIMIT: usize = 8 * 1024;
 const LAN_HTTP_MAX_CONNECTIONS: usize = 32;
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 enum PeerFetchError {
@@ -98,6 +99,7 @@ pub(crate) struct PeerEndpoint {
     runtime: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    shutdown_deadline: Mutex<Option<Instant>>,
     backoff: PeerBackoff<EndpointId>,
     #[cfg_attr(not(test), allow(dead_code))]
     stall_timeout: Duration,
@@ -110,6 +112,53 @@ impl PeerEndpoint {
         share: Option<Arc<ShareIndex>>,
     ) -> Result<Self, String> {
         Self::bind(settings, share, false)
+    }
+
+    /// Shut down after the last user has released its endpoint handle, then
+    /// join the endpoint runtime cleanup before returning.
+    pub(crate) fn shutdown_until(self: Arc<Self>, deadline: Instant) -> Result<(), String> {
+        let deadline = self.retain_shutdown_deadline(deadline);
+        while Arc::strong_count(&self) > 1 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("peerix endpoint still has owners at the shutdown deadline".to_owned());
+            }
+            thread::sleep(remaining.min(SHUTDOWN_JOIN_POLL_INTERVAL));
+        }
+        let mut endpoint = Arc::try_unwrap(self)
+            .map_err(|_| "peerix endpoint still has owners at the shutdown deadline".to_owned())?;
+        endpoint.shutdown_runtime_until(deadline)
+    }
+
+    fn retain_shutdown_deadline(&self, deadline: Instant) -> Instant {
+        let mut shutdown_deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *shutdown_deadline.get_or_insert(deadline)
+    }
+
+    fn shutdown_runtime_until(&mut self, deadline: Instant) -> Result<(), String> {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        let Some(runtime) = self.runtime.take() else {
+            return Ok(());
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let close_result = if remaining.is_zero() {
+            Err("peerix endpoint shutdown grace period expired".to_owned())
+        } else {
+            match runtime.block_on(tokio::time::timeout(remaining, self.endpoint.close())) {
+                Ok(()) => Ok(()),
+                Err(_) => Err("peerix endpoint close exceeded the shutdown deadline".to_owned()),
+            }
+        };
+        runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
+        if Instant::now() >= deadline {
+            return Err("peerix endpoint runtime exceeded the shutdown deadline".to_owned());
+        }
+        close_result
     }
 }
 
@@ -277,6 +326,7 @@ impl PeerEndpoint {
             runtime: Some(runtime),
             endpoint,
             shutdown: Some(shutdown),
+            shutdown_deadline: Mutex::new(None),
             backoff: PeerBackoff::default(),
             stall_timeout,
         })
@@ -438,19 +488,33 @@ fn lan_response(
 
 impl Drop for PeerEndpoint {
     fn drop(&mut self) {
-        self.shutdown.take();
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
         if let Some(runtime) = self.runtime.take() {
             let endpoint = self.endpoint.clone();
+            let deadline = {
+                let mut shutdown_deadline = self
+                    .shutdown_deadline
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *shutdown_deadline.get_or_insert_with(|| {
+                    Instant::now()
+                        .checked_add(SHUTDOWN_TIMEOUT)
+                        .unwrap_or_else(Instant::now)
+                })
+            };
             let runtime = Arc::new(Mutex::new(Some(runtime)));
             let worker_runtime = Arc::clone(&runtime);
             if thread::Builder::new()
                 .name("narjar-peerix-shutdown".into())
                 .spawn(move || {
                     let runtime = worker_runtime.lock().unwrap().take().unwrap();
-                    runtime.block_on(async {
-                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, endpoint.close()).await;
-                    });
-                    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        let _ = runtime.block_on(tokio::time::timeout(remaining, endpoint.close()));
+                    }
+                    runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
                 })
                 .is_err()
             {
@@ -1091,6 +1155,42 @@ mod tests {
                 .await
                 .expect("drop task must not panic");
         });
+    }
+
+    #[test]
+    fn explicit_endpoint_shutdown_waits_for_last_owner_and_joins_runtime() {
+        let state = tempfile::tempdir().expect("state");
+        let endpoint = Arc::new(
+            PeerEndpoint::start_local(&settings(state.path(), Duration::from_secs(2)), None)
+                .expect("endpoint"),
+        );
+        let retained = Arc::clone(&endpoint);
+        let (release_owner, wait_for_release) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            wait_for_release.recv().unwrap();
+            drop(retained);
+        });
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        let (finished, wait_for_finish) = std::sync::mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let result = endpoint.shutdown_until(Instant::now() + Duration::from_secs(2));
+            finished.send(result).unwrap();
+        });
+        wait_for_start
+            .recv_timeout(Duration::from_secs(1))
+            .expect("endpoint shutdown worker started");
+        assert!(matches!(
+            wait_for_finish.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        release_owner.send(()).unwrap();
+        wait_for_finish
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown should finish after the last owner releases the endpoint")
+            .expect("endpoint runtime should close and join");
+        owner.join().expect("endpoint owner should finish");
+        shutdown.join().expect("shutdown worker should finish");
     }
 
     #[test]
