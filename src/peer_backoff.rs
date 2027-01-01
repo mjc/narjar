@@ -18,8 +18,10 @@ struct Entry {
 }
 
 /// Tracks transient failures without allowing discovered peers to grow memory
-/// use without bound. Expired entries are reclaimed before the capacity check;
-/// when all slots are active, a new peer is left untracked.
+/// use without bound. Retry history is retained until capacity requires eviction
+/// of the earliest expired entry. Unknown peers are temporarily backed off when
+/// all slots are active. Admission is best-effort: checking does not reserve a
+/// slot, so concurrent attempts can pass before their failures are recorded.
 #[derive(Debug)]
 pub(crate) struct PeerBackoff<K> {
     entries: Mutex<BTreeMap<K, Entry>>,
@@ -41,10 +43,17 @@ impl<K: Ord> PeerBackoff<K> {
     }
 
     pub(crate) fn is_backed_off(&self, peer: &K) -> bool {
+        self.is_backed_off_at(peer, Instant::now())
+    }
+
+    fn is_backed_off_at(&self, peer: &K, now: Instant) -> bool {
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries
-            .get(peer)
-            .is_some_and(|entry| Instant::now() < entry.until)
+        match entries.get(peer) {
+            Some(entry) => now < entry.until,
+            None => {
+                entries.len() >= self.max_peers && entries.values().all(|entry| entry.until > now)
+            }
+        }
     }
 
     pub(crate) fn clear(&self, peer: &K) {
@@ -55,7 +64,10 @@ impl<K: Ord> PeerBackoff<K> {
     }
 
     pub(crate) fn record_failure(&self, peer: K) {
-        let now = Instant::now();
+        self.record_failure_at(peer, Instant::now());
+    }
+
+    fn record_failure_at(&self, peer: K, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&peer) {
             entry.failures = entry.failures.saturating_add(1);
@@ -63,9 +75,20 @@ impl<K: Ord> PeerBackoff<K> {
             return;
         }
 
-        entries.retain(|_, entry| entry.until > now);
         if entries.len() >= self.max_peers {
-            return;
+            let earliest = entries.values().map(|entry| entry.until).min();
+            let Some(expired) = earliest.filter(|until| *until <= now) else {
+                return;
+            };
+            let mut removed = false;
+            entries.retain(|_, entry| {
+                if !removed && entry.until == expired {
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
         }
         entries.insert(
             peer,
@@ -97,14 +120,16 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failures_extend_the_existing_peer_backoff() {
-        let backoff = PeerBackoff::with_capacity(2);
-        backoff.record_failure("peer-a");
-        backoff.record_failure("peer-a");
+    fn expired_history_survives_unrelated_failure_below_capacity() {
+        let backoff = PeerBackoff::with_capacity(3);
+        let now = Instant::now();
+        backoff.record_failure_at("peer-a", now);
+        backoff.record_failure_at("peer-b", now + Duration::from_secs(1));
+        backoff.record_failure_at("peer-a", now + Duration::from_secs(1));
         let entries = backoff.entries.lock().unwrap();
         let entry = entries.get("peer-a").expect("failure entry");
         assert_eq!(entry.failures, 2);
-        assert!(entry.until > Instant::now() + Duration::from_millis(1500));
+        assert_eq!(entry.until, now + Duration::from_secs(3));
     }
 
     #[test]
@@ -113,12 +138,44 @@ mod tests {
         backoff.record_failure("peer-a");
         backoff.record_failure("peer-b");
         assert!(backoff.is_backed_off(&"peer-a"));
-        assert!(!backoff.is_backed_off(&"peer-b"));
+        assert!(backoff.is_backed_off(&"peer-b"));
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
 
         backoff.clear(&"peer-a");
         assert!(!backoff.is_backed_off(&"peer-a"));
         backoff.record_failure("peer-b");
         assert!(backoff.is_backed_off(&"peer-b"));
+    }
+
+    #[test]
+    fn full_capacity_evicts_only_the_earliest_expired_entry() {
+        let backoff = PeerBackoff::with_capacity(3);
+        let now = Instant::now();
+        backoff.record_failure_at("a", now);
+        backoff.record_failure_at("b", now + Duration::from_millis(100));
+        backoff.record_failure_at("c", now + Duration::from_secs(1));
+        let later = now + Duration::from_millis(1100);
+        assert!(!backoff.is_backed_off_at(&"a", later));
+        assert!(!backoff.is_backed_off_at(&"new", later));
+        backoff.record_failure_at("new", later);
+        let entries = backoff.entries.lock().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(!entries.contains_key("a"));
+        assert!(entries.contains_key("b"));
+        assert!(entries.contains_key("c"));
+        assert!(entries.contains_key("new"));
+    }
+
+    #[test]
+    fn full_active_capacity_blocks_unknown_until_expiry() {
+        let backoff = PeerBackoff::with_capacity(1);
+        let now = Instant::now();
+        backoff.record_failure_at("a", now);
+        assert!(backoff.is_backed_off_at(&"b", now));
+        backoff.record_failure_at("b", now);
+        assert_eq!(backoff.entries.lock().unwrap().len(), 1);
+        assert!(!backoff.is_backed_off_at(&"b", now + INITIAL_DELAY));
+        backoff.clear(&"a");
+        assert!(!backoff.is_backed_off_at(&"b", now));
     }
 }
