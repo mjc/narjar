@@ -306,7 +306,9 @@ fn discover_lan_peers_on(
             Ok((length, source))
                 if (length == LAN_PACKET_HEADER || length == LAN_PACKET_HEADER + 2)
                     && response[0] == 1
-                    && response[1..LAN_PACKET_HEADER] == request_id.to_be_bytes() =>
+                    && response[1..LAN_PACKET_HEADER] == request_id.to_be_bytes()
+                    && (crate::store_mesh::is_mesh_addr(source.ip())
+                        || (cfg!(test) && source.ip().is_loopback())) =>
             {
                 let port = if length == LAN_PACKET_HEADER + 2 {
                     u16::from_be_bytes([
