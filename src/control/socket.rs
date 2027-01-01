@@ -171,7 +171,8 @@ fn attempt_socket_connection(
         }
         Err(rustix::io::Errno::AGAIN) => {
             // A full Unix backlog can require retrying connect rather than polling this socket.
-            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            let retry_pause = crate::retry::randomized_delay(Duration::from_millis(10));
+            std::thread::sleep(remaining.min(retry_pause));
             Ok(ConnectionAttempt::Retry)
         }
         Err(rustix::io::Errno::INPROGRESS) => {

@@ -407,7 +407,7 @@ impl QueueLayout {
             let delay = base_backoff_secs
                 .saturating_mul(1u64 << exp)
                 .min(max_backoff_secs);
-            let jittered = crate::retry::randomized_delay(Duration::from_secs(delay)).as_secs();
+            let jittered = ceil_seconds(crate::retry::randomized_delay(Duration::from_secs(delay)));
             item.next_retry_at = now.saturating_add(jittered);
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
@@ -674,6 +674,12 @@ impl QueueLayout {
             items,
         }
     }
+}
+
+fn ceil_seconds(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() != 0))
 }
 
 fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
@@ -1364,6 +1370,13 @@ struct QueueStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_deadline_rounds_subsecond_jitter_up_to_one_second() {
+        assert_eq!(ceil_seconds(Duration::from_millis(501)), 1);
+        assert_eq!(ceil_seconds(Duration::from_secs(1)), 1);
+        assert_eq!(ceil_seconds(Duration::from_millis(1501)), 2);
+    }
     use tempfile::tempdir;
 
     fn fake_name(idx: u32, suffix: &str) -> String {

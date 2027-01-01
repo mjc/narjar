@@ -68,17 +68,37 @@ impl<K: Ord + Clone> PeerBackoff<K> {
     }
 
     pub(crate) fn record_failure(&self, peer: K) {
-        self.record_failure_at(peer, Instant::now());
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut entries, peer, Instant::now(), None);
     }
 
     fn record_failure_at(&self, peer: K, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut entries, peer, now, None);
+    }
+
+    fn record_failure_at_with_delay(&self, peer: K, now: Instant, delay: Duration) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.record_failure_locked(&mut entries, peer, now, Some(delay));
+    }
+
+    fn record_failure_locked(
+        &self,
+        entries: &mut BTreeMap<K, Entry>,
+        peer: K,
+        now: Instant,
+        delay: Option<Duration>,
+    ) {
         let touched = self
             .clock
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(entry) = entries.get_mut(&peer) {
             entry.failures = entry.failures.saturating_add(1);
-            entry.until = now + crate::retry::randomized_delay(backoff_delay(entry.failures));
+            let next_until = now
+                + delay.unwrap_or_else(|| {
+                    crate::retry::randomized_delay(backoff_delay(entry.failures))
+                });
+            entry.until = entry.until.max(next_until);
             entry.touched = touched;
             return;
         }
@@ -87,19 +107,26 @@ impl<K: Ord + Clone> PeerBackoff<K> {
             return;
         }
         if entries.len() >= self.max_peers {
-            if let Some(oldest) = entries
+            let expired = entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.touched)
-                .map(|(peer, _)| peer.clone())
-            {
-                entries.remove(&oldest);
+                .filter(|(_, entry)| entry.until <= now)
+                .min_by_key(|(_, entry)| entry.until)
+                .map(|(peer, _)| peer.clone());
+            let victim = expired.or_else(|| {
+                entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.touched)
+                    .map(|(peer, _)| peer.clone())
+            });
+            if let Some(victim) = victim {
+                entries.remove(&victim);
             }
         }
         entries.insert(
             peer,
             Entry {
                 failures: 1,
-                until: now + crate::retry::randomized_delay(INITIAL_DELAY),
+                until: now + delay.unwrap_or_else(|| crate::retry::randomized_delay(INITIAL_DELAY)),
                 touched,
             },
         );
@@ -131,7 +158,11 @@ mod tests {
         let now = Instant::now();
         backoff.record_failure_at("peer-a", now);
         backoff.record_failure_at("peer-b", now + Duration::from_secs(1));
-        backoff.record_failure_at("peer-a", now + Duration::from_secs(1));
+        backoff.record_failure_at_with_delay(
+            "peer-a",
+            now + Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
         let entries = backoff.entries.lock().unwrap();
         let entry = entries.get("peer-a").expect("failure entry");
         assert_eq!(entry.failures, 2);
@@ -140,10 +171,26 @@ mod tests {
     }
 
     #[test]
+    fn failure_extension_never_shortens_an_existing_deadline() {
+        let backoff = PeerBackoff::with_capacity(2);
+        let now = Instant::now();
+        backoff.record_failure_at_with_delay("a", now, Duration::from_secs(20));
+        backoff.record_failure_at_with_delay(
+            "a",
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
+        let entry = backoff.entries.lock().unwrap();
+        assert_eq!(entry.get("a").unwrap().until, now + Duration::from_secs(20));
+        assert_eq!(entry.get("a").unwrap().failures, 2);
+    }
+
+    #[test]
     fn successful_clear_and_capacity_eviction_allow_new_peers() {
         let backoff = PeerBackoff::with_capacity(1);
-        backoff.record_failure("peer-a");
-        backoff.record_failure("peer-b");
+        let now = Instant::now();
+        backoff.record_failure_at_with_delay("peer-a", now, INITIAL_DELAY);
+        backoff.record_failure_at_with_delay("peer-b", now, INITIAL_DELAY);
         assert!(backoff.is_backed_off(&"peer-b"));
         assert_eq!(backoff.entries.lock().unwrap().len(), 1);
 
@@ -155,9 +202,17 @@ mod tests {
     fn full_capacity_evicts_only_the_earliest_expired_entry() {
         let backoff = PeerBackoff::with_capacity(3);
         let now = Instant::now();
-        backoff.record_failure_at("a", now);
-        backoff.record_failure_at("b", now + Duration::from_millis(100));
-        backoff.record_failure_at("c", now + Duration::from_secs(1));
+        backoff.record_failure_at_with_delay("a", now, Duration::from_secs(1));
+        backoff.record_failure_at_with_delay(
+            "b",
+            now + Duration::from_millis(100),
+            Duration::from_secs(1),
+        );
+        backoff.record_failure_at_with_delay(
+            "c",
+            now + Duration::from_secs(1),
+            Duration::from_secs(1),
+        );
         let later = now + Duration::from_millis(1100);
         assert!(!backoff.is_backed_off_at(&"a", later));
         assert!(!backoff.is_backed_off_at(&"new", later));
@@ -183,12 +238,30 @@ mod tests {
     }
 
     #[test]
+    fn full_capacity_prefers_expired_history_then_uses_lru_to_admit_unknown_peer() {
+        let backoff = PeerBackoff::with_capacity(2);
+        let now = Instant::now();
+        backoff.record_failure_at_with_delay("expired", now, Duration::from_secs(1));
+        backoff.record_failure_at_with_delay("active", now, Duration::from_secs(30));
+        backoff.record_failure_at_with_delay(
+            "new",
+            now + Duration::from_secs(2),
+            Duration::from_secs(1),
+        );
+        let entries = backoff.entries.lock().unwrap();
+        assert!(!entries.contains_key("expired"));
+        assert!(entries.contains_key("active"));
+        assert!(entries.contains_key("new"));
+    }
+
+    #[test]
     fn concurrent_new_failures_are_serialized_and_capacity_remains_bounded() {
         let backoff = std::sync::Arc::new(PeerBackoff::with_capacity(8));
+        let now = Instant::now();
         std::thread::scope(|scope| {
             for peer in 0..64 {
                 let backoff = backoff.clone();
-                scope.spawn(move || backoff.record_failure(peer));
+                scope.spawn(move || backoff.record_failure_at_with_delay(peer, now, INITIAL_DELAY));
             }
         });
         let entries = backoff.entries.lock().unwrap();

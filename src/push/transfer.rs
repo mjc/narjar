@@ -123,6 +123,8 @@ impl RequestKind {
 
 pub(super) fn retry_after_delay(value: &str) -> Option<Duration> {
     let seconds = value.trim().parse::<u64>().ok()?;
+    // Keep the existing one-minute client wait bound even if a server asks
+    // for a longer delay; callers can retry on a later invocation.
     Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)))
 }
 
