@@ -5401,30 +5401,25 @@ mod tests {
         assert_eq!(body, expected);
 
         let (mut client, mut server) = loopback_stream_pair().await;
-        let error = write_verified_provider_nar(
-            Arc::new(TestPeerFetcher(b"corrupt provider bytes".to_vec())),
-            identity,
-            Duration::from_secs(1),
-            &mut server,
-            false,
-        )
-        .await
-        .expect_err("wrong hash must be rejected");
-        assert!(error.to_string().contains("advertised identity"));
+        assert_eq!(
+            write_verified_provider_nar(
+                Arc::new(TestPeerFetcher(b"corrupt provider bytes".to_vec())),
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+                false,
+            )
+            .await
+            .expect("corrupt small objects fail before headers"),
+            ProviderNarOutcome::FailedBeforeHeaders
+        );
         drop(server);
         let mut response = Vec::new();
         client
             .read_to_end(&mut response)
             .await
-            .expect("read short response");
-        let (headers, body) = split_http_response(&response);
-        assert!(headers.starts_with(b"HTTP/1.1 200"));
-        assert!(
-            std::str::from_utf8(headers)
-                .unwrap()
-                .contains(&format!("content-length: {}", expected.len()))
-        );
-        assert!(body.len() < expected.len());
+            .expect("read empty pre-header response");
+        assert!(response.is_empty());
 
         let (mut client, mut server) = loopback_stream_pair().await;
         assert_eq!(
