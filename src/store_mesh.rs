@@ -3805,13 +3805,13 @@ async fn write_verified_provider_nar(
                 &chunk[..count],
                 identity.size().get(),
             )?;
-            if !headers_started {
-                headers_started = true;
-                write_nar_headers_conn(stream, identity.size().get(), keep_alive)
-                    .await
-                    .map_err(PeerTransferFailure::Downstream)?;
-            }
             if send_length > 0 {
+                if !headers_started {
+                    headers_started = true;
+                    write_nar_headers_conn(stream, identity.size().get(), keep_alive)
+                        .await
+                        .map_err(PeerTransferFailure::Downstream)?;
+                }
                 tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
                     .await
                     .map_err(|_| {
@@ -4824,6 +4824,49 @@ mod tests {
         finish_delay: Duration,
     }
 
+    struct FailureThenHitProvider(PeerProviderHit);
+
+    impl PeerProvider for FailureThenHitProvider {
+        fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+            crate::cache::metrics::PeerSubstituterSource::Peerix
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn lookup_candidates<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+        ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn discover<'a>(
+            &'a self,
+            _hash: &'a StoreHash,
+            sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                for _ in 0..MAX_PEER_PROVIDER_CANDIDATES + 8 {
+                    if sender.send(PeerProviderCandidate::Failure).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                let _ = sender
+                    .send(PeerProviderCandidate::Hit(PeerProviderHit {
+                        narinfo: self.0.narinfo.clone(),
+                        fetcher: Arc::clone(&self.0.fetcher),
+                    }))
+                    .await;
+                Ok(())
+            })
+        }
+    }
+
     impl PeerProvider for MultiCandidateProvider {
         fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
             crate::cache::metrics::PeerSubstituterSource::Peerix
@@ -5346,6 +5389,49 @@ mod tests {
         // any of the bounded hit slots.
         let mut after_many_failures = PeerCandidateBudget::default();
         assert!(after_many_failures.admit_hit());
+    }
+
+    #[tokio::test]
+    async fn provider_discovery_admits_hit_after_more_than_sixty_four_failures() {
+        use crate::cache::narinfo::NarInfoMetadata;
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let body = b"late provider hit";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(body).into()),
+            (body.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-package", store.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let provider: Arc<dyn PeerProvider> = Arc::new(FailureThenHitProvider(PeerProviderHit {
+            narinfo,
+            fetcher: Arc::new(TestPeerFetcher(body.to_vec())),
+        }));
+        let state = scripted_state(
+            Vec::new(),
+            FetchMode::Http,
+            Arc::new(Semaphore::new(1)),
+            DEFAULT_MAX_NAR_BYTES,
+        );
+        let result = lookup_external_provider(
+            &state,
+            &provider,
+            &store,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            false,
+        )
+        .await;
+        assert!(matches!(result, PeerLookupResult::Hit { .. }));
     }
 
     #[test]

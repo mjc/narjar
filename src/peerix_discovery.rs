@@ -866,7 +866,9 @@ fn register_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::{narinfo::NarInfoMetadata, object::NarHash};
     use serde_json::json;
+    use sha2::Digest;
 
     #[test]
     fn unavailable_tracker_does_not_hide_later_tracker() {
@@ -1069,5 +1071,64 @@ mod tests {
             peers,
             [SocketAddr::from(([127, 0, 0, 1], LAN_DISCOVERY_PORT))]
         );
+    }
+
+    #[test]
+    fn lan_discovery_hit_fetches_narinfo_from_advertised_http_port() {
+        use std::io::{Read, Write};
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let nar = b"lan peer nar";
+        let identity = crate::cache::object::NarIdentity::new(
+            NarHash::from_digest(sha2::Sha256::digest(nar).into()),
+            (nar.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-lan", hash.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let expected_narinfo = narinfo.clone();
+
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        let http_worker = std::thread::spawn(move || {
+            let (mut stream, _) = http.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                narinfo.len()
+            )
+            .unwrap();
+            stream.write_all(&narinfo).unwrap();
+        });
+
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = udp.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut request = [0; 64];
+            let (length, source) = udp.recv_from(&mut request).unwrap();
+            assert!(length >= LAN_PACKET_HEADER);
+            let mut response = vec![1];
+            response.extend_from_slice(&request[1..LAN_PACKET_HEADER]);
+            response.extend_from_slice(&http_port.to_be_bytes());
+            udp.send_to(&response, source).unwrap();
+        });
+
+        let peers = discover_lan_peers_on(&hash, Duration::from_millis(500), target).unwrap();
+        assert_eq!(peers.len(), 1);
+        let hit = lan_peer_hit(peers[0], &hash, Duration::from_secs(1))
+            .unwrap()
+            .expect("LAN peer hit");
+        assert_eq!(hit.narinfo, expected_narinfo);
+        responder.join().unwrap();
+        http_worker.join().unwrap();
     }
 }
