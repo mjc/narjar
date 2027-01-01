@@ -1022,14 +1022,27 @@ fn drain_batch(
                     deadline_at,
                     reason: failure.short_reason.clone(),
                 };
-                layout
+                if let Err(cooldown_error) = layout
                     .save_destination_retry_after_at(copy_options.target.as_str(), deadline_at)
-                    .map_err(|error| {
+                {
+                    defer_queue_for_retry_after(
+                        layout,
+                        &deferral.reason,
+                        deferral.deadline_at,
+                    )
+                    .map_err(|fallback_error| {
                         Error::runtime(format!(
-                            "persisting destination retry deadline for {}: {error}",
+                            "persisting destination retry deadline for {} failed: {cooldown_error}; \
+                             per-item fallback also failed: {fallback_error}",
                             copy_options.target
                         ))
                     })?;
+                    return Err(Error::runtime(format!(
+                        "persisting destination retry deadline for {} failed: {cooldown_error}; \
+                         applied per-item retry deadlines instead",
+                        copy_options.target
+                    )));
+                }
                 defer_batch_for_retry_after(
                     layout,
                     batch,
@@ -1163,6 +1176,47 @@ fn defer_batch_for_retry_after(
                     "persisting retry state for queued path {name}: {error}"
                 ))
             })?;
+    }
+    Ok(())
+}
+
+fn defer_queue_for_retry_after(
+    layout: &QueueLayout,
+    reason: &str,
+    deadline_at: u64,
+) -> Result<(), Error> {
+    let now = unix_now();
+    for name in read_dir_names(&layout.pending_dir()).map_err(|error| {
+        Error::runtime(format!("listing pending queue for retry deferral: {error}"))
+    })? {
+        let mut item = layout.load_item(&name, None);
+        item.updated_at = now;
+        item.next_retry_at = item.next_retry_at.max(deadline_at);
+        if !item.conflict && !item.permanent {
+            item.last_status = "retry_wait".to_owned();
+            item.last_reason = reason.to_owned();
+        }
+        layout.save_item(&item).map_err(|error| {
+            Error::runtime(format!(
+                "persisting Retry-After fallback for queued path {name}: {error}"
+            ))
+        })?;
+    }
+
+    for name in read_dir_names(&layout.claimed_dir()).map_err(|error| {
+        Error::runtime(format!("listing claimed queue for retry deferral: {error}"))
+    })? {
+        let mut item = layout.load_item(&name, None);
+        item.updated_at = now;
+        item.retry_count = item.retry_count.saturating_add(1);
+        item.last_status = "retry_wait".to_owned();
+        item.last_reason = reason.to_owned();
+        item.next_retry_at = item.next_retry_at.max(deadline_at);
+        layout.save_item(&item).map_err(|error| {
+            Error::runtime(format!(
+                "persisting Retry-After fallback for claimed path {name}: {error}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1371,6 +1425,7 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
+        OpenOptions::new().read(true).open(parent)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -1793,6 +1848,69 @@ mod tests {
                 .unwrap(),
             Some(u64::MAX),
             "the destination cooldown is persisted before any claimed root becomes eligible"
+        );
+    }
+
+    #[test]
+    fn cooldown_write_failure_persists_fallback_before_a_later_drain() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let paths = [
+            make_output(&l.store_dir, 904, "claimed-retry-after-a"),
+            make_output(&l.store_dir, 905, "claimed-retry-after-b"),
+            make_output(&l.store_dir, 906, "unclaimed-retry-after"),
+        ];
+        l.enqueue_paths(&paths, "system", None, None).unwrap();
+        let claimed_names = [
+            basename(&paths[0]).to_owned(),
+            basename(&paths[1]).to_owned(),
+        ];
+        let claimed = l.claim_items(&claimed_names);
+        assert_eq!(claimed.len(), 2);
+
+        // Force the global cooldown read/write to fail while leaving per-item metadata writable.
+        fs::create_dir(l.destination_cooldowns_file()).unwrap();
+        let opts = test_copy_options();
+        let client = DestinationClient::new(&opts).unwrap();
+        let result = drain_batch(
+            &l,
+            &claimed,
+            &opts,
+            &client,
+            None,
+            std::num::NonZeroUsize::new(2).unwrap(),
+            1,
+            60,
+            &mut |_| {
+                Err(PushBatchFailure {
+                    kind: PushFailureKind::Transient,
+                    short_reason: "http_503_service_unavailable".to_owned(),
+                    message: "HTTP 503 Service Unavailable".to_owned(),
+                    retry_after_at: Some(u64::MAX),
+                })
+            },
+            &mut |_| true,
+        );
+        assert!(result.is_err(), "the failed cooldown write must propagate");
+
+        let next_drain = layout(tmp.path());
+        fs::remove_dir(next_drain.destination_cooldowns_file()).unwrap();
+        let recovered = next_drain.recover_abandoned_claims().unwrap();
+        assert_eq!(
+            recovered, 2,
+            "recovery exposes roots with the saved deadline"
+        );
+        for path in paths {
+            let name = basename(&path);
+            assert_eq!(next_drain.load_item(name, None).next_retry_at, u64::MAX);
+        }
+        assert!(
+            next_drain
+                .eligible_items(opts.target.as_str(), unix_now(), &BTreeSet::new())
+                .unwrap()
+                .is_empty(),
+            "a later drain must not retry any root before the fallback deadline"
         );
     }
 
