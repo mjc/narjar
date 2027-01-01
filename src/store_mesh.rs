@@ -182,11 +182,34 @@ pub(crate) fn settings_from_cli_with_allow_and_resource_limits(
     stall_timeout: Duration,
     limits: MeshResourceLimits,
 ) -> Result<Option<MeshSettings>, String> {
+    settings_from_cli_with_providers(
+        hosts,
+        allow,
+        listen,
+        mdns_enabled,
+        autodiscover_enabled,
+        stall_timeout,
+        limits,
+        false,
+    )
+}
+
+pub(crate) fn settings_from_cli_with_providers(
+    hosts: &[String],
+    allow: &[String],
+    listen: Option<&str>,
+    mdns_enabled: bool,
+    autodiscover_enabled: bool,
+    stall_timeout: Duration,
+    limits: MeshResourceLimits,
+    provider_enabled: bool,
+) -> Result<Option<MeshSettings>, String> {
     if hosts.is_empty()
         && allow.is_empty()
         && listen.is_none()
         && !mdns_enabled
         && !autodiscover_enabled
+        && !provider_enabled
     {
         return Ok(None);
     }
@@ -5901,6 +5924,94 @@ mod tests {
 
         driver.abort();
         peer.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_read_through_retains_a_validated_external_peer_payload() {
+        use crate::cache::{
+            narinfo::{NarInfoMetadata, TrustedPublicKeys},
+            storage::{CacheCreation, Directory, NarUploadPolicy, SupportedStorageBackend},
+        };
+        use data_encoding::BASE64;
+        use ed25519_dalek::{Signer, SigningKey};
+        use narjar::nar_encode::{Encoder, Event};
+
+        let store = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let mut encoder = Encoder::new(Vec::new()).unwrap();
+        encoder.push(Event::BeginDirectory).unwrap();
+        encoder.push(Event::EndDirectory).unwrap();
+        let (raw, summary) = encoder.finish().unwrap();
+        let identity = NarIdentity::new(
+            NarHash::from_digest(summary.raw_sha256),
+            summary.raw_size.into(),
+        );
+        let key = SigningKey::from_bytes(&[43; 32]);
+        let keys = Arc::new(
+            TrustedPublicKeys::parse(&format!(
+                "peer:{}",
+                BASE64.encode(key.verifying_key().as_bytes())
+            ))
+            .unwrap(),
+        );
+        let mut metadata = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-peerix", store.as_str()),
+            None,
+            None,
+            identity,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let signature = key.sign(metadata.claims().fingerprint().as_bytes());
+        metadata.add_signature(format!("peer:{}", BASE64.encode(&signature.to_bytes())));
+        let signed = metadata
+            .serialize(NarRepresentation::Raw(identity))
+            .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = Directory::open(root.path()).unwrap();
+        let mut storage = CacheCreation::prepare(&dir, SupportedStorageBackend::FLAT)
+            .and_then(CacheCreation::create_or_complete)
+            .unwrap();
+        storage
+            .configure_advertisement_leases(std::num::NonZeroU64::new(5187600).unwrap(), 0)
+            .unwrap();
+        let storage = Arc::new(storage);
+        let fill = PeerFill {
+            keys: Arc::clone(&keys),
+            policy: NarUploadPolicy::new(1024, 0),
+            encoding: WireEncoding::Raw,
+        };
+        let state = Arc::new(scripted_state(
+            Vec::new(),
+            FetchMode::Http,
+            Arc::new(Semaphore::new(1)),
+            1024,
+        ));
+        let route = MeshNarRoute {
+            provider: NarProvider::External(Arc::new(TestPeerFetcher(raw.clone()))),
+            upstream_url: String::new(),
+            identity,
+            representation: NarRepresentation::Raw(identity),
+        };
+
+        fill.publish(
+            &state,
+            &storage,
+            &store,
+            &signed,
+            &route,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(storage.read_peer_narinfo(&store).unwrap(), Some(signed));
+        let stored = storage
+            .open_nar_range(NarFileName::raw(identity.hash()), 0..identity.size().get())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.identity(), identity);
     }
 
     #[test]

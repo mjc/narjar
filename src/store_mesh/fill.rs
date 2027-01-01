@@ -250,7 +250,54 @@ fn open_peer(state: &MeshState, route: &MeshNarRoute) -> Result<Box<dyn Read>, S
             }
             Ok(Box::new(response.into_body().into_reader()))
         }
-        NarProvider::Local | NarProvider::External(_) => Err("unsupported peer fill source".into()),
+        NarProvider::External(fetcher) => {
+            let (mut writer, reader) = tokio::io::duplex(32 * 1024);
+            let identity = route.identity;
+            let timeout = state.stall;
+            let fetcher = Arc::clone(fetcher);
+            let transfer =
+                tokio::spawn(async move { fetcher.fetch(identity, &mut writer, timeout).await });
+            Ok(Box::new(ExternalReader {
+                reader,
+                transfer: Some(transfer),
+                stall: timeout,
+            }))
+        }
+        NarProvider::Local => Err("unsupported peer fill source".into()),
+    }
+}
+
+/// Expose a bounded async peer stream to the blocking storage verifier.
+struct ExternalReader {
+    reader: tokio::io::DuplexStream,
+    transfer: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    stall: Duration,
+}
+
+impl Read for ExternalReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        let count = tokio::runtime::Handle::current().block_on(async {
+            tokio::time::timeout(
+                self.stall,
+                tokio::io::AsyncReadExt::read(&mut self.reader, output),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer NAR transfer stalled"))?
+        })?;
+        if count == 0
+            && let Some(transfer) = self.transfer.take()
+        {
+            tokio::runtime::Handle::current().block_on(async {
+                transfer
+                    .await
+                    .map_err(io::Error::other)?
+                    .map_err(io::Error::other)
+            })?;
+        }
+        Ok(count)
     }
 }
 
@@ -295,6 +342,28 @@ impl Read for MeshReader {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+
+    struct StreamingFetcher(Vec<u8>);
+
+    impl super::super::PeerNarFetcher for StreamingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _identity: super::super::NarIdentity,
+            output: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+            _timeout: Duration,
+        ) -> super::super::PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                for chunk in self.0.chunks(3) {
+                    output
+                        .write_all(chunk)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            })
+        }
+    }
 
     #[tokio::test]
     async fn fill_gate_serializes_same_hash_and_cleans_up_cancelled_waiters() {
@@ -332,5 +401,35 @@ mod tests {
 
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
         assert!(locked(&gate.entries).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn external_peer_fill_reader_streams_with_bounded_buffering() {
+        let body = (0..128 * 1024).map(|value| value as u8).collect::<Vec<_>>();
+        let (mut writer, reader) = tokio::io::duplex(32 * 1024);
+        let fetcher = Arc::new(StreamingFetcher(body.clone()));
+        let transfer = tokio::spawn(async move {
+            super::super::PeerNarFetcher::fetch(
+                fetcher.as_ref(),
+                super::super::NarIdentity::new(
+                    super::super::NarHash::from_digest([0; 32]),
+                    (body.len() as u64).into(),
+                ),
+                &mut writer,
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        let mut input = ExternalReader {
+            reader,
+            transfer: Some(transfer),
+            stall: Duration::from_secs(1),
+        };
+        let mut received = Vec::new();
+        tokio::task::block_in_place(|| input.read_to_end(&mut received)).unwrap();
+        assert_eq!(
+            received,
+            (0..128 * 1024).map(|value| value as u8).collect::<Vec<_>>()
+        );
     }
 }

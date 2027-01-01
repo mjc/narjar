@@ -1,0 +1,529 @@
+//! Peerix tracker and endpoint discovery for the loopback substituter.
+
+use std::{
+    collections::BTreeSet,
+    io::Read,
+    net::{SocketAddr, UdpSocket},
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use iroh::{EndpointAddr, EndpointId, RelayUrl};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    cache::{narinfo::NarInfoClaims, object::NarRepresentation, storage::StoreHash},
+    http_url::HttpUrl,
+    peerix_endpoint::PeerEndpoint,
+    store_mesh::{PeerNarFetcher, PeerProvider, PeerProviderFuture, PeerProviderHit},
+};
+
+const MAX_TRACKER_PEERS: usize = 10_000;
+const LAN_DISCOVERY_PORT: u16 = 12_304;
+const LAN_MAX_PEERS: usize = 64;
+const LAN_PACKET_HEADER: usize = 5;
+
+static NEXT_LAN_REQUEST_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+#[derive(Clone, Debug)]
+pub(crate) struct Settings {
+    pub(crate) trackers: Vec<HttpUrl>,
+    pub(crate) endpoint_ids: Vec<String>,
+    pub(crate) timeout: Duration,
+    pub(crate) lan: bool,
+}
+
+pub(crate) struct Provider {
+    endpoint: Arc<PeerEndpoint>,
+    trackers: Vec<HttpUrl>,
+    endpoint_ids: Vec<String>,
+    timeout: Duration,
+    lan: bool,
+}
+
+impl Provider {
+    pub(crate) fn new(endpoint: Arc<PeerEndpoint>, settings: Settings) -> Result<Self, String> {
+        let mut seen = BTreeSet::new();
+        for id in &settings.endpoint_ids {
+            EndpointId::from_str(id)
+                .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
+            if !seen.insert(id.clone()) {
+                return Err(format!("peerix endpoint id {id} is listed twice"));
+            }
+        }
+        if settings.timeout.is_zero() {
+            return Err("peerix discovery timeout must be non-zero".to_owned());
+        }
+        Ok(Self {
+            endpoint,
+            trackers: settings.trackers,
+            endpoint_ids: settings.endpoint_ids,
+            timeout: settings.timeout,
+            lan: settings.lan,
+        })
+    }
+
+    async fn peers_for(&self, hash: &StoreHash) -> Result<Vec<EndpointAddr>, String> {
+        let trackers = self.trackers.clone();
+        let hash = hash.as_str().to_owned();
+        let timeout = self.timeout;
+        let local_addr = self.endpoint.addr();
+        let local_id = self.endpoint.id().to_string();
+        let discovered = tokio::task::spawn_blocking(move || {
+            register_endpoint(&trackers, &local_id, &local_addr, timeout);
+            tracker_peers(&trackers, &hash, timeout)
+        })
+        .await
+        .map_err(|error| format!("peerix tracker task failed: {error}"))?;
+        let mut peers = BTreeSet::new();
+        for id in &self.endpoint_ids {
+            let endpoint_id = EndpointId::from_str(id)
+                .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
+            peers.insert(EndpointAddr::new(endpoint_id));
+        }
+        match discovered {
+            Ok(discovered) => peers.extend(discovered),
+            Err(error) if self.lan || !self.endpoint_ids.is_empty() => {
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(peers.into_iter().collect())
+    }
+}
+
+impl PeerProvider for Provider {
+    fn source(&self) -> crate::cache::metrics::PeerSubstituterSource {
+        crate::cache::metrics::PeerSubstituterSource::Peerix
+    }
+
+    fn lookup<'a>(
+        &'a self,
+        hash: &'a StoreHash,
+    ) -> PeerProviderFuture<'a, Option<PeerProviderHit>> {
+        Box::pin(async move {
+            let peers = self.peers_for(hash).await?;
+            if !peers.is_empty() {
+                match self
+                    .endpoint
+                    .fetch_narinfo_from_peers(&peers, hash.as_str())
+                    .await
+                {
+                    Ok(Some((id, narinfo))) => {
+                        let Some(addr) = peers.iter().find(|addr| addr.id == id).cloned() else {
+                            return Err("peerix returned an endpoint absent from its lookup list"
+                                .to_owned());
+                        };
+                        return Ok(Some(PeerProviderHit {
+                            narinfo,
+                            fetcher: Arc::new(Fetcher::Iroh {
+                                endpoint: Arc::clone(&self.endpoint),
+                                addr,
+                                query: hash.as_str().to_owned(),
+                            }),
+                        }));
+                    }
+                    Ok(None) => {}
+                    Err(_) if self.lan => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if self.lan {
+                let hash = hash.clone();
+                let timeout = self.timeout;
+                return tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout))
+                    .await
+                    .map_err(|error| format!("peerix LAN lookup task failed: {error}"))?;
+            }
+            Ok(None)
+        })
+    }
+}
+
+enum Fetcher {
+    Iroh {
+        endpoint: Arc<PeerEndpoint>,
+        addr: EndpointAddr,
+        query: String,
+    },
+    Http {
+        url: String,
+        size: u64,
+    },
+}
+
+impl PeerNarFetcher for Fetcher {
+    fn fetch<'a>(
+        &'a self,
+        identity: crate::cache::object::NarIdentity,
+        output: &'a mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+        _timeout: Duration,
+    ) -> PeerProviderFuture<'a, ()> {
+        Box::pin(async move {
+            match self {
+                Self::Iroh {
+                    endpoint,
+                    addr,
+                    query,
+                } => endpoint.fetch_nar(addr, query, identity, output).await,
+                Self::Http { url, size } if *size == identity.size().get() => {
+                    fetch_http_nar(url.clone(), *size, output, _timeout).await
+                }
+                Self::Http { .. } => Err("peerix LAN NAR size changed".to_owned()),
+            }
+        })
+    }
+}
+
+fn lan_lookup(hash: &StoreHash, timeout: Duration) -> Result<Option<PeerProviderHit>, String> {
+    let mut last_error = None;
+    for peer in discover_lan_peers(hash, timeout)? {
+        match lan_peer_hit(peer, hash, timeout) {
+            Ok(Some(hit)) => return Ok(Some(hit)),
+            Ok(None) => {}
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+fn discover_lan_peers(hash: &StoreHash, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
+    discover_lan_peers_on(
+        hash,
+        timeout,
+        SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+    )
+}
+
+fn discover_lan_peers_on(
+    hash: &StoreHash,
+    timeout: Duration,
+    target: SocketAddr,
+) -> Result<Vec<SocketAddr>, String> {
+    let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
+        .map_err(|error| format!("cannot open peerix LAN discovery socket: {error}"))?;
+    socket
+        .set_broadcast(true)
+        .map_err(|error| format!("cannot enable peerix LAN broadcast: {error}"))?;
+    let request_id = NEXT_LAN_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut request = Vec::with_capacity(LAN_PACKET_HEADER + 32);
+    request.push(0);
+    request.extend_from_slice(&request_id.to_be_bytes());
+    request.extend_from_slice(hash.as_str().as_bytes());
+    socket
+        .send_to(&request, target)
+        .map_err(|error| format!("cannot send peerix LAN discovery request: {error}"))?;
+
+    let deadline = Instant::now() + timeout;
+    let mut peers = BTreeSet::new();
+    let mut response = [0; LAN_PACKET_HEADER + 2];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || peers.len() >= LAN_MAX_PEERS {
+            break;
+        }
+        socket
+            .set_read_timeout(Some(remaining.min(Duration::from_millis(100))))
+            .map_err(|error| format!("cannot set peerix LAN timeout: {error}"))?;
+        match socket.recv_from(&mut response) {
+            Ok((length, source))
+                if (length == LAN_PACKET_HEADER || length == LAN_PACKET_HEADER + 2)
+                    && response[0] == 1
+                    && response[1..LAN_PACKET_HEADER] == request_id.to_be_bytes() =>
+            {
+                let port = if length == LAN_PACKET_HEADER + 2 {
+                    u16::from_be_bytes([
+                        response[LAN_PACKET_HEADER],
+                        response[LAN_PACKET_HEADER + 1],
+                    ])
+                } else {
+                    LAN_DISCOVERY_PORT
+                };
+                if port != 0 {
+                    peers.insert(SocketAddr::new(source.ip(), port));
+                }
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => return Err(format!("peerix LAN receive failed: {error}")),
+        }
+    }
+    Ok(peers.into_iter().collect())
+}
+
+fn lan_peer_hit(
+    peer: SocketAddr,
+    hash: &StoreHash,
+    timeout: Duration,
+) -> Result<Option<PeerProviderHit>, String> {
+    let origin: HttpUrl = format!("http://{peer}")
+        .parse()
+        .map_err(|error| format!("invalid peerix LAN address: {error}"))?;
+    let info_url = origin.endpoint(&[&format!("{}.narinfo", hash.as_str())]);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(timeout))
+        .build()
+        .into();
+    let mut response = agent
+        .get(info_url.as_str())
+        .call()
+        .map_err(|error| error.to_string())?;
+    if response.status() == 404 {
+        return Ok(None);
+    }
+    if response.status() != 200 {
+        return Err(format!(
+            "peerix LAN peer returned HTTP {}",
+            response.status()
+        ));
+    }
+    let narinfo = response
+        .body_mut()
+        .with_config()
+        .limit(crate::cache::narinfo::MAX_NARINFO_BYTES)
+        .read_to_vec()
+        .map_err(|error| error.to_string())?;
+    let Ok((claims, representation, resource)) =
+        NarInfoClaims::parse_external_transport(hash, &narinfo)
+    else {
+        return Ok(None);
+    };
+    let identity = claims.identity();
+    if representation != NarRepresentation::Raw(identity) {
+        return Ok(None);
+    }
+    let url = origin
+        .resolve_trusted_cache_resource(&resource)
+        .map_err(|error| error.to_string())?;
+    Ok(Some(PeerProviderHit {
+        narinfo,
+        fetcher: Arc::new(Fetcher::Http {
+            url: url.as_str().to_owned(),
+            size: identity.size().get(),
+        }),
+    }))
+}
+
+async fn fetch_http_nar(
+    url: String,
+    expected_size: u64,
+    output: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    timeout: Duration,
+) -> Result<(), String> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(4);
+    let transfer = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        let mut response = agent.get(&url).call().map_err(|error| error.to_string())?;
+        if response.status() != 200 {
+            return Err(format!(
+                "peerix LAN NAR returned HTTP {}",
+                response.status()
+            ));
+        }
+        let mut reader = response.body_mut().as_reader();
+        let mut received = 0_u64;
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .map_err(|error| error.to_string())?;
+            if count == 0 {
+                break;
+            }
+            received = received.saturating_add(count as u64);
+            if received > expected_size {
+                return Err("peerix LAN NAR exceeded its declared size".to_owned());
+            }
+            sender
+                .blocking_send(Ok(buffer[..count].to_vec()))
+                .map_err(|_| "peerix LAN NAR receiver closed".to_owned())?;
+        }
+        if received != expected_size {
+            return Err("peerix LAN NAR ended before its declared size".to_owned());
+        }
+        Ok(())
+    });
+    while let Some(chunk) = receiver.recv().await {
+        output
+            .write_all(&chunk?)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    transfer
+        .await
+        .map_err(|error| format!("peerix LAN transfer task failed: {error}"))?
+}
+
+fn tracker_peers(
+    trackers: &[HttpUrl],
+    hash: &str,
+    timeout: Duration,
+) -> Result<Vec<EndpointAddr>, String> {
+    let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
+    for tracker in trackers {
+        let find = tracker.endpoint(&["find", hash]);
+        let peers = get_json(find.as_str(), timeout)?;
+        let Some(providers) = peers.get("providers").and_then(Value::as_array) else {
+            continue;
+        };
+        if providers.len() > MAX_TRACKER_PEERS {
+            return Err("peerix tracker returned too many providers".to_owned());
+        }
+        let wanted: BTreeSet<&str> = providers
+            .iter()
+            .filter_map(|peer| peer.get("peer_id").and_then(Value::as_str))
+            .collect();
+        if wanted.is_empty() {
+            continue;
+        }
+        let iroh = tracker.endpoint(&["iroh", "peers"]);
+        let list = get_json(iroh.as_str(), timeout)?;
+        let Some(rows) = list.get("peers").and_then(Value::as_array) else {
+            continue;
+        };
+        if rows.len() > MAX_TRACKER_PEERS {
+            return Err("peerix tracker returned too many peers".to_owned());
+        }
+        for row in rows {
+            let Some(peer_id) = row.get("peer_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if !wanted.contains(peer_id) {
+                continue;
+            }
+            let Some(addr) = parse_endpoint_addr(row) else {
+                continue;
+            };
+            by_id.insert(addr.id.to_string(), addr);
+        }
+    }
+    Ok(by_id.into_values().collect())
+}
+
+fn parse_endpoint_addr(value: &Value) -> Option<EndpointAddr> {
+    let id = EndpointId::from_str(value.get("node_id")?.as_str()?).ok()?;
+    let mut addr = EndpointAddr::new(id);
+    if let Some(relay) = value.get("relay_url").and_then(Value::as_str)
+        && let Ok(relay) = RelayUrl::from_str(relay)
+    {
+        addr = addr.with_relay_url(relay);
+    }
+    if let Some(direct) = value.get("direct_addrs").and_then(Value::as_array) {
+        for socket in direct
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+        {
+            addr = addr.with_ip_addr(socket);
+        }
+    }
+    (!addr.is_empty()).then_some(addr)
+}
+
+fn get_json(url: &str, timeout: Duration) -> Result<Value, String> {
+    let bytes = crate::peerix_tracker::fetch_get(url, timeout)?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+fn register_endpoint(trackers: &[HttpUrl], node_id: &str, addr: &EndpointAddr, timeout: Duration) {
+    let relay_url = addr.relay_urls().next().map(ToString::to_string);
+    let direct_addrs: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+    for tracker in trackers {
+        let url = tracker.endpoint(&["iroh", "announce"]);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        let body = serde_json::to_vec(&json!({
+            "node_id": node_id,
+            "peer_id": node_id,
+            "relay_url": relay_url,
+            "direct_addrs": direct_addrs,
+        }))
+        .expect("peerix announce body serializes");
+        let _ = agent
+            .post(url.as_str())
+            .header("Content-Type", "application/json")
+            .send(body);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tracker_endpoint_rows_preserve_relay_and_direct_addresses() {
+        let row = json!({
+            "node_id": "0c7c7b9f1f98f89e7cce1095efbb4d3868f3ff01145c4bfb52a90f5c7d0b3410",
+            "relay_url": "https://relay.example.test/",
+            "direct_addrs": ["192.0.2.4:3389", "bad"]
+        });
+        let address = parse_endpoint_addr(&row).expect("valid tracker peer");
+        assert_eq!(address.ip_addrs().count(), 1);
+        assert_eq!(address.relay_urls().count(), 1);
+    }
+
+    #[test]
+    fn empty_tracker_list_returns_without_network_traffic() {
+        assert!(
+            tracker_peers(
+                &[],
+                "0123456789abcdfghijklmnpqrsvwxyz",
+                Duration::from_secs(1),
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn lan_discovery_matches_request_id_and_returns_peer_http_port() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = server.local_addr().unwrap();
+        let responder = std::thread::spawn(move || {
+            let mut request = [0; 64];
+            let (length, client) = server.recv_from(&mut request).unwrap();
+            assert_eq!(request[0], 0);
+            assert_eq!(
+                &request[LAN_PACKET_HEADER..length],
+                b"0123456789abcdfghijklmnpqrsvwxyz"
+            );
+            let mut response = [0; LAN_PACKET_HEADER + 2];
+            response[0] = 1;
+            response[1..LAN_PACKET_HEADER].copy_from_slice(&request[1..LAN_PACKET_HEADER]);
+            response[LAN_PACKET_HEADER..].copy_from_slice(&LAN_DISCOVERY_PORT.to_be_bytes());
+            server.send_to(&response, client).unwrap();
+        });
+        let peers = discover_lan_peers_on(
+            &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
+            Duration::from_millis(200),
+            target,
+        )
+        .unwrap();
+        responder.join().unwrap();
+        assert_eq!(
+            peers,
+            [SocketAddr::from(([127, 0, 0, 1], LAN_DISCOVERY_PORT))]
+        );
+    }
+}

@@ -389,6 +389,11 @@
       "--peerix-endpoint-stall-seconds"
       (toString cfg.peerixEndpoint.stallSeconds)
     ]
+    ++ lib.optionals cfg.peerSubstituter.peerix.enable ["--peerix-discovery"]
+    ++ lib.concatMap (url: ["--peerix-tracker-url" url]) cfg.peerSubstituter.peerix.trackers
+    ++ lib.optionals cfg.peerSubstituter.peerix.noTracker ["--peerix-no-tracker"]
+    ++ lib.optionals cfg.peerSubstituter.peerix.lan ["--peerix-lan"]
+    ++ lib.concatMap (id: ["--peerix-endpoint-id" id]) cfg.peerSubstituter.peerix.endpointIds
     ++ lib.optionals cfg.peerSubstituter.mdns ["--peer-substituter-mdns"]
     ++ lib.optionals cfg.peerSubstituter.readThrough ["--peer-substituter-read-through"]
     ++ lib.optionals (cfg.peerixEndpoint.stateDir != null) [
@@ -702,6 +707,29 @@ in {
     peerSubstituter = {
       readThrough = lib.mkEnableOption "saving verified peer NARs in a dedicated public Narjar cache before returning narinfo";
       mdns = lib.mkEnableOption "mDNS cache peers for the local Nix substituter";
+      peerix = {
+        enable = lib.mkEnableOption "peerix tracker discovery for the local Nix substituter";
+        trackers = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [];
+          description = "Peerix tracker URLs. An empty list uses the Narjar peerix tracker unless noTracker is set.";
+        };
+        noTracker = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Disable tracker traffic while retaining explicit endpoint IDs.";
+        };
+        lan = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable peerix UDP discovery on port 12304 and answer requests for offered paths.";
+        };
+        endpointIds = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [];
+          description = "Explicit Iroh endpoint IDs to query without tracker discovery.";
+        };
+      };
     };
 
     storeMesh = {
@@ -932,6 +960,14 @@ in {
         message = "services.narjar.peerixTracker.upstream must be an HTTP(S) URL with a host";
       }
       {
+        assertion = builtins.all (url: builtins.match "https?://[^/?#@]+([/?#].*)?" url != null) cfg.peerSubstituter.peerix.trackers;
+        message = "services.narjar.peerSubstituter.peerix.trackers entries must be HTTP(S) URLs with a host";
+      }
+      {
+        assertion = !(cfg.peerSubstituter.peerix.noTracker && cfg.peerSubstituter.peerix.trackers != []);
+        message = "services.narjar.peerSubstituter.peerix.noTracker cannot be combined with trackers";
+      }
+      {
         assertion = cfg.peerixEndpoint.stateDir == null || cfg.peerixEndpoint.enable;
         message = "services.narjar.peerixEndpoint.stateDir requires services.narjar.peerixEndpoint.enable";
       }
@@ -966,12 +1002,12 @@ in {
             !cfg.nativeStore.enable
             && !cfg.edge.enable
             && cfg.auth.readTokens == null
-            && (cfg.storeMesh.hosts != {} || cfg.peerSubstituter.mdns || cfg.storeMesh.autodiscover)
+            && (cfg.storeMesh.hosts != {} || cfg.peerSubstituter.mdns || cfg.storeMesh.autodiscover || cfg.peerSubstituter.peerix.enable || cfg.peerSubstituter.peerix.lan || cfg.peerSubstituter.peerix.endpointIds != [])
             && isCanonicalAbsoluteDirectory cfg.dataDir
             && !pathsOverlap cfg.dataDir "/nix/store"
             && (!cfg.p2p.enable || !pathsOverlap cfg.dataDir cfg.p2p.storeDir)
           );
-        message = "Peer read-through requires a dedicated public Narjar cache outside the Nix store and a mesh host or mDNS discovery.";
+        message = "Peer read-through requires a dedicated public Narjar cache outside the Nix store and a mesh or discovered peer.";
       }
       {
         assertion = cfg.storeMesh.listen == null || cfg.storeMesh.listen != "";

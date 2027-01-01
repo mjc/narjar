@@ -209,6 +209,76 @@ fn peer_read_through_requires_an_explicit_dedicated_cache_and_peer_source() {
     ])
     .unwrap_err();
     assert!(error.contains("separate flat-cache"));
+    let peerix = parse_serve_config(&["--peer-substituter-read-through", "--peerix-discovery"])
+        .expect("peerix discovery can back peer read-through");
+    assert!(peerix.peer_read_through);
+    assert!(peerix.store_mesh.is_some());
+    assert!(!peerix.store_mesh.as_ref().unwrap().mdns_enabled);
+    assert_eq!(
+        peerix.peerix_discovery.as_ref().unwrap().trackers[0].as_str(),
+        "https://narjar.mjc.lol/peerix"
+    );
+    let lan = parse_serve_config(&["--peerix-lan", "--peer-substituter-read-through"])
+        .expect("LAN discovery can back peer read-through without trackers");
+    let lan_settings = lan.peerix_discovery.as_ref().unwrap();
+    assert!(lan_settings.lan);
+    assert!(lan_settings.trackers.is_empty());
+    assert!(
+        lan.store_mesh
+            .as_ref()
+            .is_some_and(|mesh| !mesh.mdns_enabled)
+    );
+}
+
+#[test]
+fn peerix_tracker_list_replaces_default_and_explicit_endpoint_ids_need_no_tracker() {
+    let custom = parse_serve_config(&[
+        "--peerix-discovery",
+        "--peerix-tracker-url",
+        "https://tracker.example.test/peerix",
+    ])
+    .unwrap();
+    assert_eq!(
+        custom
+            .peerix_discovery
+            .as_ref()
+            .unwrap()
+            .trackers
+            .iter()
+            .map(|url| url.as_str())
+            .collect::<Vec<_>>(),
+        ["https://tracker.example.test/peerix"]
+    );
+
+    let empty = parse_serve_config(&["--peerix-discovery", "--peerix-no-tracker"])
+        .expect("cleared tracker list should parse");
+    assert!(empty.peerix_discovery.as_ref().unwrap().trackers.is_empty());
+    assert!(
+        parse_serve_config(&[
+            "--peerix-discovery",
+            "--peerix-no-tracker",
+            "--peerix-tracker-url",
+            "https://tracker.example.test/peerix",
+        ])
+        .unwrap_err()
+        .contains("cannot be combined")
+    );
+
+    let explicit = parse_serve_config(&[
+        "--peerix-no-tracker",
+        "--peerix-endpoint-id",
+        "0c7c7b9f1f98f89e7cce1095efbb4d3868f3ff01145c4bfb52a90f5c7d0b3410",
+    ])
+    .expect("an explicit endpoint can be used without discovery");
+    assert!(explicit.peerix_discovery.is_some());
+    assert!(
+        explicit
+            .peerix_discovery
+            .as_ref()
+            .unwrap()
+            .trackers
+            .is_empty()
+    );
 }
 
 #[test]

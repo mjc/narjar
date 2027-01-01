@@ -82,6 +82,23 @@
       };
     };
   };
+  peerix = evaluate {
+    services.narjar = {
+      enable = true;
+      peerSubstituter.peerix = {
+        enable = true;
+        trackers = ["https://tracker.example.test/peerix"];
+      };
+    };
+  };
+  peerixCommand = peerix.systemd.services.narjar.serviceConfig.ExecStart;
+  peerixLan = evaluate {
+    services.narjar = {
+      enable = true;
+      peerSubstituter.peerix.lan = true;
+    };
+  };
+  peerixLanCommand = peerixLan.systemd.services.narjar.serviceConfig.ExecStart;
   readThrough = overrides:
     evaluate {
       services.narjar =
@@ -118,8 +135,11 @@ in
   assert defaults.services.narjar.storeMesh.hosts == {};
   assert defaults.services.narjar.storeMesh.listen == null;
   assert !defaults.services.narjar.peerSubstituter.mdns;
+  assert !defaults.services.narjar.peerSubstituter.peerix.enable;
+  assert defaults.services.narjar.peerSubstituter.peerix.trackers == [];
   assert !(lib.hasInfix "--store-mesh" defaultCommand);
   assert !(lib.hasInfix "--peer-substituter-mdns" defaultCommand);
+  assert !(lib.hasInfix "--peerix-discovery" defaultCommand);
   assert valid tracker;
   assert lib.hasInfix "--peerix-tracker" trackerCommand;
   assert lib.hasInfix "--peerix-tracker-upstream https://sophronesis.dev/peerix" trackerCommand;
@@ -177,6 +197,32 @@ in
   assert !(lib.hasInfix "--advertise" mdnsCommand);
   assert builtins.elem "AF_NETLINK" mdns.systemd.services.narjar.serviceConfig.RestrictAddressFamilies;
   assert mdns.nix.settings.substituters == defaults.nix.settings.substituters;
+  assert valid peerix;
+  assert lib.hasInfix "--peerix-discovery" peerixCommand;
+  assert lib.hasInfix "--peerix-tracker-url https://tracker.example.test/peerix" peerixCommand;
+  assert !(lib.hasInfix "--peer-substituter-mdns" peerixCommand);
+  assert valid peerixLan;
+  assert lib.hasInfix "--peerix-lan" peerixLanCommand;
+  assert !(lib.hasInfix "--peerix-discovery" peerixLanCommand);
+  assert !(lib.hasInfix "--peer-substituter-mdns" peerixLanCommand);
+  assert valid (readThrough {
+    peerSubstituter.mdns = false;
+    peerSubstituter.peerix.enable = true;
+  });
+  assert valid (readThrough {
+    peerSubstituter.mdns = false;
+    peerSubstituter.peerix.lan = true;
+  });
+  assert !valid (evaluate {
+    services.narjar = {
+      enable = true;
+      peerSubstituter.peerix = {
+        enable = true;
+        noTracker = true;
+        trackers = ["https://tracker.example.test/peerix"];
+      };
+    };
+  });
   assert !valid (evaluate {
     services.narjar = {
       enable = true;
@@ -245,56 +291,56 @@ in
       };
     };
   in
-  assert valid allowOnly;
-  assert lib.hasInfix "--store-mesh-allow" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
-  assert lib.hasInfix "tina=192.168.1.5" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
-  assert builtins.all (cfg: !valid cfg) [
-    (evaluate {services.narjar.p2p.enable = true;})
-    (evaluate {services.narjar.p2p.publishAll = true;})
-    (evaluate {services.narjar.p2p.signingKeyFile = "/run/secrets/key";})
-    (evaluate {
-      services.narjar = {
-        enable = true;
-        p2p = {
+    assert valid allowOnly;
+    assert lib.hasInfix "--store-mesh-allow" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
+    assert lib.hasInfix "tina=192.168.1.5" allowOnly.systemd.services.narjar.serviceConfig.ExecStart;
+    assert builtins.all (cfg: !valid cfg) [
+      (evaluate {services.narjar.p2p.enable = true;})
+      (evaluate {services.narjar.p2p.publishAll = true;})
+      (evaluate {services.narjar.p2p.signingKeyFile = "/run/secrets/key";})
+      (evaluate {
+        services.narjar = {
           enable = true;
-          upstream = "cache.nixos.org";
+          p2p = {
+            enable = true;
+            upstream = "cache.nixos.org";
+          };
         };
-      };
-    })
-    (evaluate {
-      services.narjar = {
-        enable = true;
-        p2p = {
+      })
+      (evaluate {
+        services.narjar = {
           enable = true;
-          upstream = "https://";
+          p2p = {
+            enable = true;
+            upstream = "https://";
+          };
         };
-      };
-    })
-    (evaluate {
-      services.narjar = {
-        enable = true;
-        storeMesh = {
-          hosts.tali = "192.168.1.9:9722";
-          allow.tali = "192.168.1.9";
-        };
-      };
-    })
-    (evaluate {
-      services.narjar = {
-        enable = true;
-        storeMesh = {
-          allow.tina = "";
-          listen = "0.0.0.0:9722";
-        };
-      };
-    })
-    (evaluate {
-      services.narjar = {
-        enable = true;
-        p2p = {
+      })
+      (evaluate {
+        services.narjar = {
           enable = true;
-          upstream = "http://";
+          storeMesh = {
+            hosts.tali = "192.168.1.9:9722";
+            allow.tali = "192.168.1.9";
+          };
         };
-      };
-    })
-  ]; "peer share options evaluated"
+      })
+      (evaluate {
+        services.narjar = {
+          enable = true;
+          storeMesh = {
+            allow.tina = "";
+            listen = "0.0.0.0:9722";
+          };
+        };
+      })
+      (evaluate {
+        services.narjar = {
+          enable = true;
+          p2p = {
+            enable = true;
+            upstream = "http://";
+          };
+        };
+      })
+    ]; "peer share options evaluated"

@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
+    net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -25,6 +26,7 @@ use iroh::{
 use narjar::object::{NarHash, NarIdentity};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
 
 pub(crate) const NARINFO_ALPN: &[u8] = b"peerix/narinfo/1";
 pub(crate) const NAR_ALPN: &[u8] = b"peerix/nar/1";
@@ -35,11 +37,16 @@ const NAR_QUERY_LIMIT: usize = 1024;
 #[cfg_attr(not(test), allow(dead_code))]
 const NARINFO_RESPONSE_LIMIT: usize = crate::cache::narinfo::MAX_NARINFO_BYTES as usize;
 const NAR_CHUNK: usize = 64 * 1024;
+const LAN_DISCOVERY_PORT: u16 = 12_304;
+const LAN_REQUEST_HEADER: usize = 5;
+const LAN_PACKET_LIMIT: usize = 128;
 
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointSettings {
     pub(crate) state_dir: PathBuf,
     pub(crate) stall_timeout: Duration,
+    pub(crate) lan_discovery: bool,
+    pub(crate) http_port: u16,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -143,7 +150,7 @@ impl PeerEndpoint {
         }))
     }
 
-    pub(crate) async fn fetch_nar<W: AsyncWrite + Unpin>(
+    pub(crate) async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
         &self,
         addr: &EndpointAddr,
         query: &str,
@@ -193,10 +200,30 @@ impl PeerEndpoint {
         let endpoint = runtime
             .block_on(bind_endpoint(secret, local_only))
             .map_err(|error| format!("cannot bind peerix endpoint: {error}"))?;
+        let lan_socket = if settings.lan_discovery {
+            Some(
+                runtime
+                    .block_on(UdpSocket::bind(SocketAddr::from((
+                        [0, 0, 0, 0],
+                        LAN_DISCOVERY_PORT,
+                    ))))
+                    .map_err(|error| format!("cannot bind peerix LAN discovery socket: {error}"))?,
+            )
+        } else {
+            None
+        };
         let (shutdown, watch) = tokio::sync::watch::channel(false);
         let stall_timeout = settings.stall_timeout;
         let accepting = endpoint.clone();
-        runtime.spawn(accept_loop(accepting, share, stall_timeout, watch));
+        runtime.spawn(accept_loop(
+            accepting,
+            share.clone(),
+            stall_timeout,
+            watch.clone(),
+        ));
+        if let Some(socket) = lan_socket {
+            runtime.spawn(lan_accept_loop(share, watch, socket, settings.http_port));
+        }
         let id = endpoint.id();
         eprintln!("narjar: peerix endpoint {id}");
         Ok(Self {
@@ -235,6 +262,50 @@ impl PeerEndpoint {
         backoff.failures = backoff.failures.saturating_add(1);
         backoff.until = Instant::now() + backoff_delay(backoff.failures);
     }
+}
+
+async fn lan_accept_loop(
+    share: Option<Arc<ShareIndex>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    socket: UdpSocket,
+    http_port: u16,
+) {
+    let mut packet = [0; LAN_PACKET_LIMIT];
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            received = socket.recv_from(&mut packet) => {
+                let Ok((length, peer)) = received else { continue; };
+                if let Some(response) = lan_response(&packet[..length], share.as_ref(), http_port) {
+                    let _ = socket.send_to(&response, peer).await;
+                }
+            }
+        }
+    }
+}
+
+fn lan_response(
+    packet: &[u8],
+    share: Option<&Arc<ShareIndex>>,
+    http_port: u16,
+) -> Option<[u8; LAN_REQUEST_HEADER + 2]> {
+    if packet.len() < LAN_REQUEST_HEADER + 32 || packet[0] != 0 {
+        return None;
+    }
+    let hash_text = std::str::from_utf8(&packet[LAN_REQUEST_HEADER..]).ok()?;
+    let hash = StoreHash::parse(hash_text).ok()?;
+    if !share.is_some_and(|index| index.narinfo(&hash).is_some()) {
+        return None;
+    }
+    let mut response = [0_u8; LAN_REQUEST_HEADER + 2];
+    response[0] = 1;
+    response[1..LAN_REQUEST_HEADER].copy_from_slice(&packet[1..LAN_REQUEST_HEADER]);
+    response[LAN_REQUEST_HEADER..].copy_from_slice(&http_port.to_be_bytes());
+    Some(response)
 }
 
 impl Drop for PeerEndpoint {
@@ -610,7 +681,7 @@ async fn fetch_narinfo(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-async fn fetch_nar<W: AsyncWrite + Unpin>(
+async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
     endpoint: &Endpoint,
     addr: &EndpointAddr,
     query: &str,
@@ -702,6 +773,8 @@ mod tests {
         EndpointSettings {
             state_dir: dir.to_path_buf(),
             stall_timeout: stall,
+            lan_discovery: false,
+            http_port: LAN_DISCOVERY_PORT,
         }
     }
 
@@ -742,6 +815,29 @@ mod tests {
         });
         index.insert_offered_for_test(StoreHash::parse(HASH).expect("hash"), narinfo.clone());
         (root, Arc::new(index), narinfo)
+    }
+
+    #[test]
+    fn lan_discovery_answers_only_for_offered_hashes_and_echoes_request_id() {
+        let (_root, share, _) = offered_share(b"peerix LAN cache");
+        let mut request = vec![0];
+        request.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        request.extend_from_slice(HASH.as_bytes());
+        let response = lan_response(&request, Some(&share), 8080).unwrap();
+        assert_eq!(response[0], 1);
+        assert_eq!(&response[1..LAN_REQUEST_HEADER], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(
+            u16::from_be_bytes([
+                response[LAN_REQUEST_HEADER],
+                response[LAN_REQUEST_HEADER + 1]
+            ]),
+            8080
+        );
+
+        let mut missing = request;
+        missing[LAN_REQUEST_HEADER] = b'a';
+        assert!(lan_response(&missing, Some(&share), 8080).is_none());
+        assert!(lan_response(&missing, None, 8080).is_none());
     }
 
     #[test]

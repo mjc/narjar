@@ -47,6 +47,8 @@ pub(crate) struct ServeConfig {
     #[cfg(unix)]
     pub(crate) peerix_endpoint: Option<crate::peerix_endpoint::EndpointSettings>,
     #[cfg(unix)]
+    pub(crate) peerix_discovery: Option<crate::peerix_discovery::Settings>,
+    #[cfg(unix)]
     pub(crate) store_mesh: Option<crate::store_mesh::MeshSettings>,
     #[cfg(unix)]
     pub(crate) peer_read_through: bool,
@@ -395,6 +397,25 @@ pub(crate) struct ServeArgs {
         requires = "peerix_tracker"
     )]
     peerix_tracker_upstream: Option<HttpUrl>,
+    /// Discover peerix peers through trackers and provide them to the loopback substituter.
+    #[arg(long, env = "NARJAR_PEERIX_DISCOVERY")]
+    peerix_discovery: bool,
+    /// Peerix tracker URL; when omitted, use Narjar's public tracker.
+    #[arg(
+        long = "peerix-tracker-url",
+        env = "NARJAR_PEERIX_TRACKER_URL",
+        requires = "peerix_discovery"
+    )]
+    peerix_tracker_url: Vec<HttpUrl>,
+    /// Do not use the default peerix tracker when no tracker URL is supplied.
+    #[arg(long, env = "NARJAR_PEERIX_NO_TRACKER")]
+    peerix_no_tracker: bool,
+    /// Use peerix UDP LAN discovery on port 12304.
+    #[arg(long, env = "NARJAR_PEERIX_LAN")]
+    peerix_lan: bool,
+    /// Explicit peerix Iroh endpoint id. May be used without tracker discovery.
+    #[arg(long = "peerix-endpoint-id", env = "NARJAR_PEERIX_ENDPOINT_ID")]
+    peerix_endpoint_id: Vec<String>,
     /// Speak the peerix narinfo and NAR protocols on an Iroh endpoint.
     #[arg(long, env = "NARJAR_PEERIX_ENDPOINT")]
     peerix_endpoint: bool,
@@ -555,6 +576,9 @@ impl TryFrom<ServeArgs> for ServeConfig {
             || args.store_mesh_autodiscover
             || args.store_mesh_listen.is_some()
             || args.peer_substituter_mdns
+            || args.peerix_discovery
+            || args.peerix_lan
+            || !args.peerix_endpoint_id.is_empty()
             || args.peer_substituter_read_through
         {
             return Err("the peer substituter requires a unix host".to_owned());
@@ -565,6 +589,8 @@ impl TryFrom<ServeArgs> for ServeConfig {
         #[cfg(unix)]
         let peerix_endpoint = peerix_endpoint_settings(&args);
         #[cfg(unix)]
+        let peerix_discovery = peerix_discovery_settings(&args);
+        #[cfg(unix)]
         let store_mesh = store_mesh_settings(&args)?;
         #[cfg(unix)]
         if args.peer_substituter_read_through {
@@ -574,9 +600,17 @@ impl TryFrom<ServeArgs> for ServeConfig {
             if args.store_mesh_host.is_empty()
                 && !args.peer_substituter_mdns
                 && !args.store_mesh_autodiscover
+                && !args.peerix_discovery
+                && !args.peerix_lan
+                && args.peerix_endpoint_id.is_empty()
             {
-                return Err("peer read-through requires a mesh host or mDNS discovery".to_owned());
+                return Err("peer read-through requires a mesh host or peer discovery".to_owned());
             }
+        }
+        if args.peerix_no_tracker && !args.peerix_tracker_url.is_empty() {
+            return Err(
+                "--peerix-no-tracker cannot be combined with --peerix-tracker-url".to_owned(),
+            );
         }
         Ok(Self {
             hosting: args.hosting.prepare(source.minimum_advertisement_lease())?,
@@ -601,6 +635,8 @@ impl TryFrom<ServeArgs> for ServeConfig {
             #[cfg(unix)]
             peerix_endpoint,
             #[cfg(unix)]
+            peerix_discovery,
+            #[cfg(unix)]
             store_mesh,
             #[cfg(unix)]
             peer_read_through: args.peer_substituter_read_through,
@@ -612,7 +648,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
 fn store_mesh_settings(
     args: &ServeArgs,
 ) -> Result<Option<crate::store_mesh::MeshSettings>, String> {
-    crate::store_mesh::settings_from_cli_with_allow_and_resource_limits(
+    crate::store_mesh::settings_from_cli_with_providers(
         &args.store_mesh_host,
         &args.store_mesh_allow,
         args.store_mesh_listen.as_deref(),
@@ -624,6 +660,7 @@ fn store_mesh_settings(
             max_encoded_nar_bytes: args.max_encoded_nar_bytes.get(),
             max_decoder_memory_bytes: args.max_decoder_memory_bytes.get(),
         },
+        args.peerix_discovery || args.peerix_lan || !args.peerix_endpoint_id.is_empty(),
     )
 }
 
@@ -644,6 +681,8 @@ fn peerix_endpoint_settings(args: &ServeArgs) -> Option<crate::peerix_endpoint::
     Some(crate::peerix_endpoint::EndpointSettings {
         state_dir,
         stall_timeout,
+        lan_discovery: args.peerix_lan,
+        http_port: args.listen.port(),
     })
 }
 
@@ -660,6 +699,30 @@ fn peerix_tracker_settings(args: &ServeArgs) -> Option<crate::peerix_tracker::Tr
     Some(crate::peerix_tracker::TrackerSettings {
         upstream,
         timeout: std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+    })
+}
+
+#[cfg(unix)]
+fn peerix_discovery_settings(args: &ServeArgs) -> Option<crate::peerix_discovery::Settings> {
+    if !args.peerix_discovery && !args.peerix_lan && args.peerix_endpoint_id.is_empty() {
+        return None;
+    }
+    let trackers = if !args.peerix_tracker_url.is_empty() {
+        args.peerix_tracker_url.clone()
+    } else if args.peerix_no_tracker || !args.peerix_discovery {
+        Vec::new()
+    } else {
+        vec![
+            crate::discovery::DEFAULT_PEERIX_TRACKER
+                .parse()
+                .expect("default peerix tracker URL"),
+        ]
+    };
+    Some(crate::peerix_discovery::Settings {
+        trackers,
+        endpoint_ids: args.peerix_endpoint_id.clone(),
+        timeout: std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        lan: args.peerix_lan,
     })
 }
 

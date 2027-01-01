@@ -585,6 +585,38 @@ The endpoint uses a direct path when the peer has one. Otherwise it falls back t
 
 `services.narjar.peerixEndpoint.enable` turns the endpoint on and defaults to off. `stateDir` selects the secret directory and requires a static user; the module creates that directory, mode 0700, before the service starts. `stallSeconds` sets the stall limit and defaults to 60.
 
+## Peerix substituter discovery
+
+`--peerix-discovery` registers the local Iroh endpoint with the configured
+trackers and looks up providers for each store hash. With no tracker URLs it
+uses `https://narjar.mjc.lol/peerix`. Repeat `--peerix-tracker-url` to replace
+the default with an operator list. `--peerix-no-tracker` disables tracker
+requests. Tracker routes must be served by `narjar serve --peerix-tracker` and
+forwarded by any reverse proxy. Peerix discovery is independent of
+`peerSubstituter.mdns`; neither mode enables the other.
+
+`--peerix-endpoint-id` adds an explicit Iroh endpoint to the lookup list. It
+works with tracker discovery disabled. A discovered endpoint only supplies
+narinfo and NAR bytes. Narjar still validates both and does not add signing keys
+or modify Nix substituters. The NixOS options are
+`services.narjar.peerSubstituter.peerix.enable`, `trackers`, `noTracker`, and
+`endpointIds`.
+
+`--peerix-lan` enables peerix UDP discovery on port 12304 without enabling the
+tracker. Requests contain a type byte, a four-byte request ID, and the
+32-character store hash. Responses use type 1, echo the request ID, and include
+the cache HTTP port. Narjar replies only for hashes in its peer-share index. It
+requests a responding cache's `{hash}.narinfo` and NAR over HTTP and accepts raw
+NAR representations. Allow UDP 12304 and the configured `serve --listen` TCP
+port through the LAN firewall. With LAN enabled and no tracker or explicit Iroh
+IDs, Narjar disables Iroh relay networking.
+
+The peerix provider uses the same loopback substituter and read-through path as
+mesh and mDNS peers. With `--peer-substituter-read-through`, Narjar streams
+external peer NAR bytes through a bounded buffer, verifies the signature and
+NAR identity, then retains the validated payload in the dedicated cache before
+returning narinfo.
+
 ## Store mesh
 
 `narjar serve` can fetch store paths from nix-store-mesh hosts and publish shareable paths to them. Static mesh use stays off until the operator sets a host map or a listen address. `--store-mesh-autodiscover` explicitly enables mDNS discovery and advertisement for mesh listeners. It browses only the dedicated `_narjar-store-mesh._tcp` service, separate from HTTP cache advertisements.
@@ -605,9 +637,10 @@ The in-memory route table cannot preserve those bytes across a restart.
 
 On a host with a dedicated public Narjar cache, set
 `services.narjar.peerSubstituter.readThrough = true;` or pass
-`--peer-substituter-read-through` to `serve`. Configure a mesh host or mDNS
-browsing or store-mesh autodiscovery and install the peers' trusted public keys in the cache. Use the
-default `flat-cache` source with either flat or chunked storage. Native-store,
+`--peer-substituter-read-through` to `serve`. Configure a mesh host, mDNS
+browsing, store-mesh autodiscovery, peerix tracker discovery, or peerix LAN mode.
+Install the peers' trusted public keys in the cache. Use the default `flat-cache`
+source with either flat or chunked storage. Native-store,
 private-read and upstream edge configurations cannot enable this option.
 
 A peer narinfo lookup now downloads the NAR before returning success, even

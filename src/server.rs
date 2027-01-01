@@ -861,6 +861,19 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
             .as_ref()
             .map(|refresh| Arc::clone(&refresh.index)),
     )?;
+    #[cfg(unix)]
+    let peerix_provider = config
+        .peerix_discovery
+        .clone()
+        .map(|settings| {
+            let endpoint = peerix_endpoint
+                .as_ref()
+                .ok_or_else(|| Error::runtime("peerix discovery endpoint was not started"))?;
+            crate::peerix_discovery::Provider::new(Arc::clone(endpoint), settings)
+                .map(|provider| Arc::new(provider) as Arc<dyn crate::store_mesh::PeerProvider>)
+                .map_err(Error::runtime)
+        })
+        .transpose()?;
     let upload_policy = NarUploadPolicy::with_limits(
         config.max_encoded_nar_bytes.get(),
         config.max_nar_bytes.get(),
@@ -898,6 +911,7 @@ pub(crate) fn serve(config: ServeConfig) -> Result<(), Error> {
         self_mdns_names.clone(),
         local_peer_storage,
         Arc::clone(&metrics),
+        peerix_provider.into_iter().collect(),
     )?;
     let peerix_refresh = start_peerix_refresh(&config, Arc::clone(&stopping))?;
     let control = match crate::control::ControlService::start(
@@ -1202,13 +1216,31 @@ fn start_peer_share(
 fn start_peerix_endpoint(
     config: &ServeConfig,
     share: Option<Arc<crate::peer_share::ShareIndex>>,
-) -> Result<Option<crate::peerix_endpoint::PeerEndpoint>, Error> {
-    let Some(settings) = config.peerix_endpoint.clone() else {
+) -> Result<Option<Arc<crate::peerix_endpoint::PeerEndpoint>>, Error> {
+    let settings = config.peerix_endpoint.clone().or_else(|| {
+        config
+            .peerix_discovery
+            .as_ref()
+            .map(|discovery| crate::peerix_endpoint::EndpointSettings {
+                state_dir: config.data_dir.join("peerix"),
+                stall_timeout: discovery.timeout,
+                lan_discovery: discovery.lan,
+                http_port: config.listen.port(),
+            })
+    });
+    let Some(settings) = settings else {
         return Ok(None);
     };
-    crate::peerix_endpoint::PeerEndpoint::start(&settings, share)
-        .map(Some)
-        .map_err(Error::runtime)
+    let lan_only = config.peerix_endpoint.is_none()
+        && config.peerix_discovery.as_ref().is_some_and(|discovery| {
+            discovery.lan && discovery.trackers.is_empty() && discovery.endpoint_ids.is_empty()
+        });
+    let started = if lan_only {
+        crate::peerix_endpoint::PeerEndpoint::start_local(&settings, share)
+    } else {
+        crate::peerix_endpoint::PeerEndpoint::start(&settings, share)
+    };
+    started.map(Arc::new).map(Some).map_err(Error::runtime)
 }
 
 #[cfg(unix)]
@@ -1219,6 +1251,7 @@ fn start_store_mesh(
     self_names: crate::discovery::hosting::SelfMdnsNames,
     local_storage: Option<crate::store_mesh::LocalCache>,
     metrics: Arc<crate::cache::metrics::Metrics>,
+    peer_providers: Vec<Arc<dyn crate::store_mesh::PeerProvider>>,
 ) -> Result<Option<crate::store_mesh::StoreMesh>, Error> {
     let Some(settings) = config.store_mesh.clone() else {
         return Ok(None);
@@ -1232,7 +1265,7 @@ fn start_store_mesh(
             self_names,
             local_storage,
             metrics,
-            peer_providers: Vec::new(),
+            peer_providers,
         },
     )
     .map(Some)
@@ -1385,6 +1418,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             None,
             Arc::new(crate::cache::metrics::Metrics::default()),
+            Vec::new(),
         )
         .expect("mesh stays off");
         assert!(started.is_none());

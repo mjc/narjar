@@ -656,7 +656,7 @@ fn read_json(request: &mut Request) -> Result<Value, (StatusCode, &'static str)>
     serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_REQUEST, "invalid json"))
 }
 
-fn fetch_get(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_get(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let agent = idle_agent_allowing_status(timeout);
     let mut response = agent.get(url).call().map_err(|error| error.to_string())?;
     let status = response.status().as_u16();
