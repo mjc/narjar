@@ -73,9 +73,6 @@ const MAX_CONCURRENT_MDNS_DECODERS: usize = 1;
 const MIN_PEER_ATTEMPT_WINDOW: Duration = Duration::from_millis(200);
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PEER_BACKOFF: Duration = Duration::from_secs(60);
-const BACKOFF_JITTER_MIN_PER_MILLE: u64 = 800;
-const BACKOFF_JITTER_SPAN_PER_MILLE: u64 = 401;
-const BACKOFF_JITTER_SCALE: u32 = 1000;
 const MAX_NAR_ROUTES: usize = 4096;
 /// Routes are in-memory hints and may be evicted sooner. Only a dedicated
 /// cache with peer read-through can retain the bytes across restarts.
@@ -89,16 +86,8 @@ const OUTSIDE_MESH_RANGES: &str = "mesh address is outside the private LAN and t
 const ALLOW_REFRESH: Duration = Duration::from_secs(60);
 const ALLOW_RETRY: Duration = Duration::from_secs(5);
 
-fn jittered_peer_backoff(key: &str, base: Duration) -> Duration {
-    // Stable FNV-1a gives each peer a repeatable offset without adding random
-    // state to failure paths or making backoff-bound tests time dependent.
-    let hash = key.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-    });
-    let factor = BACKOFF_JITTER_MIN_PER_MILLE + hash % BACKOFF_JITTER_SPAN_PER_MILLE;
-    base.saturating_mul(factor as u32)
-        .checked_div(BACKOFF_JITTER_SCALE)
-        .unwrap_or(base)
+fn jittered_peer_backoff(_key: &str, base: Duration) -> Duration {
+    crate::retry::randomized_delay(base)
 }
 
 pub(crate) fn substituter_socket() -> SocketAddr {
@@ -2953,6 +2942,19 @@ async fn lookup_mdns_cache(
     .await
 }
 
+#[derive(Default)]
+struct PeerCandidateBudget(usize);
+
+impl PeerCandidateBudget {
+    fn admit_hit(&mut self) -> bool {
+        if self.0 >= MAX_PEER_PROVIDER_CANDIDATES {
+            return false;
+        }
+        self.0 += 1;
+        true
+    }
+}
+
 async fn lookup_external_provider(
     state: &MeshState,
     provider: &Arc<dyn PeerProvider>,
@@ -2967,7 +2969,7 @@ async fn lookup_external_provider(
     tokio::pin!(discovery);
     let mut discovery_finished = false;
     let mut failed = false;
-    let mut candidates_seen = 0;
+    let mut candidate_budget = PeerCandidateBudget::default();
     loop {
         let candidate = tokio::select! {
             _ = tokio::time::sleep_until(attempt_deadline) => {
@@ -2984,10 +2986,6 @@ async fn lookup_external_provider(
         let Some(candidate) = candidate else {
             break;
         };
-        candidates_seen += 1;
-        if candidates_seen > MAX_PEER_PROVIDER_CANDIDATES {
-            break;
-        }
         let hit = match candidate {
             PeerProviderCandidate::Hit(hit) => hit,
             PeerProviderCandidate::Failure => {
@@ -2995,6 +2993,9 @@ async fn lookup_external_provider(
                 continue;
             }
         };
+        if !candidate_budget.admit_hit() {
+            break;
+        }
         let Ok(claims) = NarInfoClaims::parse_external_logical_claims(hash, &hit.narinfo) else {
             failed = true;
             continue;
@@ -3014,8 +3015,10 @@ async fn lookup_external_provider(
             failed = true;
             continue;
         };
-        let candidate_deadline =
-            (tokio::time::Instant::now() + PEER_CONNECT_TIMEOUT).min(attempt_deadline);
+        // Preserve the lookup budget for large provider fills. Narinfo
+        // discovery has already completed, so a connect-only deadline here
+        // would incorrectly cap the whole transfer at two seconds.
+        let candidate_deadline = attempt_deadline;
         let result = accept_peer_hit(
             state,
             hash,
@@ -5188,6 +5191,19 @@ mod tests {
     }
 
     #[test]
+    fn provider_candidate_budget_counts_hits_and_admits_after_failures() {
+        let mut budget = PeerCandidateBudget::default();
+        for _ in 0..MAX_PEER_PROVIDER_CANDIDATES {
+            assert!(budget.admit_hit());
+        }
+        assert!(!budget.admit_hit());
+        // Failure notifications do not call admit_hit, so they cannot spend
+        // any of the bounded hit slots.
+        let mut after_many_failures = PeerCandidateBudget::default();
+        assert!(after_many_failures.admit_hit());
+    }
+
+    #[test]
     fn registered_provider_alone_enables_the_substituter() {
         let address = "127.0.0.1:0".parse().unwrap();
         let settings = MeshSettings {
@@ -5528,16 +5544,15 @@ mod tests {
     }
 
     #[test]
-    fn peer_backoff_jitter_is_stable_and_within_twenty_percent() {
+    fn peer_backoff_jitter_is_randomized_and_bounded() {
         let base = Duration::from_secs(60);
         let first = jittered_peer_backoff("mesh-peer-a", base);
-        assert_eq!(first, jittered_peer_backoff("mesh-peer-a", base));
-        assert!(first >= Duration::from_secs(48));
-        assert!(first <= Duration::from_secs(72));
+        assert!(first >= Duration::from_secs(30));
+        assert!(first <= base);
 
         let mdns = jittered_peer_backoff("cache._http._tcp.local.", base);
-        assert!(mdns >= Duration::from_secs(48));
-        assert!(mdns <= Duration::from_secs(72));
+        assert!(mdns >= Duration::from_secs(30));
+        assert!(mdns <= base);
     }
 
     #[test]

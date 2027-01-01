@@ -32,6 +32,21 @@ const MAX_TRACKER_PEERS: usize = 10_000;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_MAX_PEERS: usize = 64;
 const LAN_PACKET_HEADER: usize = 5;
+const MAX_PARALLEL_ENDPOINT_PROBES: usize = 8;
+const MAX_BLOCKING_DISCOVERY: usize = 8;
+
+static BLOCKING_DISCOVERY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
+async fn blocking_discovery_permit() -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    Arc::clone(
+        BLOCKING_DISCOVERY
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY))),
+    )
+    .acquire_owned()
+    .await
+    .map_err(|_| "peerix discovery worker pool closed".to_owned())
+}
 
 static NEXT_LAN_REQUEST_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
@@ -234,7 +249,15 @@ impl PeerProvider for Provider {
                 let emitted = Arc::clone(&emitted);
                 sources.spawn(async move {
                     let tracker_query = query.clone();
+                    let permit = match blocking_discovery_permit().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                            return;
+                        }
+                    };
                     let discovered = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
                         tracker_peers(&trackers, &tracker_query, timeout)
                     })
                     .await;
@@ -254,15 +277,30 @@ impl PeerProvider for Provider {
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
                 sources.spawn(async move {
-                    match tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout)).await {
-                        Ok(Ok(Some(hit))) => {
-                            if emitted.fetch_add(1, Ordering::Relaxed)
-                                < MAX_PEER_PROVIDER_CANDIDATES
-                            {
-                                let _ = sender.send(PeerProviderCandidate::Hit(hit)).await;
+                    let permit = match blocking_discovery_permit().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            let _ = sender.send(PeerProviderCandidate::Failure).await;
+                            return;
+                        }
+                    };
+                    match tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        lan_hits(&hash, timeout)
+                    })
+                    .await
+                    {
+                        Ok(Ok(hits)) => {
+                            for hit in hits {
+                                if emitted.fetch_add(1, Ordering::Relaxed)
+                                    < MAX_PEER_PROVIDER_CANDIDATES
+                                {
+                                    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
-                        Ok(Ok(None)) => {}
                         _ => {
                             let _ = sender.send(PeerProviderCandidate::Failure).await;
                         }
@@ -283,19 +321,33 @@ async fn emit_peerix_endpoint_hits(
     sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
     emitted: Arc<std::sync::atomic::AtomicUsize>,
 ) {
-    for addr in peers.into_iter().take(MAX_PEER_PROVIDER_CANDIDATES) {
+    let mut peers = peers.into_iter();
+    let mut pending = tokio::task::JoinSet::new();
+    loop {
         if emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
             break;
         }
-        match endpoint.fetch_narinfo(&addr, &query).await {
-            Ok(Some(narinfo)) => {
+        while pending.len() < MAX_PARALLEL_ENDPOINT_PROBES {
+            let Some(addr) = peers.next() else { break };
+            let endpoint = Arc::clone(&endpoint);
+            let query = query.clone();
+            pending.spawn(async move {
+                let result = endpoint.fetch_narinfo(&addr, &query).await;
+                (addr, endpoint, query, result)
+            });
+        }
+        let Some(result) = pending.join_next().await else {
+            break;
+        };
+        match result {
+            Ok((addr, endpoint, query, Ok(Some(narinfo)))) => {
                 if emitted.fetch_add(1, Ordering::Relaxed) < MAX_PEER_PROVIDER_CANDIDATES {
                     let hit = PeerProviderHit {
                         narinfo,
                         fetcher: Arc::new(Fetcher::Iroh {
-                            endpoint: Arc::clone(&endpoint),
+                            endpoint,
                             addr,
-                            query: query.clone(),
+                            query,
                         }),
                     };
                     if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
@@ -303,8 +355,8 @@ async fn emit_peerix_endpoint_hits(
                     }
                 }
             }
-            Ok(None) => {}
-            Err(_) => {
+            Ok((_, _, _, Ok(None))) => {}
+            Ok((_, _, _, Err(_))) | Err(_) => {
                 let _ = sender.send(PeerProviderCandidate::Failure).await;
             }
         }
@@ -404,17 +456,30 @@ impl PeerNarFetcher for Fetcher {
 }
 
 fn lan_lookup(hash: &StoreHash, timeout: Duration) -> Result<Option<PeerProviderHit>, String> {
+    Ok(lan_hits(hash, timeout)?.into_iter().next())
+}
+
+fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>, String> {
+    let deadline = Instant::now() + timeout;
     let mut last_error = None;
+    let mut hits = Vec::new();
     for peer in discover_lan_peers(hash, timeout)? {
-        match lan_peer_hit(peer, hash, timeout) {
-            Ok(Some(hit)) => return Ok(Some(hit)),
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match lan_peer_hit(peer, hash, remaining) {
+            Ok(Some(hit)) => hits.push(hit),
             Ok(None) => {}
             Err(error) => last_error = Some(error),
         }
     }
+    if !hits.is_empty() {
+        return Ok(hits);
+    }
     match last_error {
         Some(error) => Err(error),
-        None => Ok(None),
+        None => Ok(hits),
     }
 }
 
@@ -604,11 +669,16 @@ fn tracker_peers(
     hash: &str,
     timeout: Duration,
 ) -> Result<Vec<EndpointAddr>, String> {
+    let deadline = Instant::now() + timeout;
     let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
     let mut last_error = None;
     let mut succeeded = false;
     for tracker in trackers {
-        match tracker_peers_one(tracker, hash, timeout) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tracker_peers_one(tracker, hash, remaining) {
             Ok(peers) => {
                 succeeded = true;
                 for addr in peers {
@@ -629,6 +699,7 @@ fn tracker_peers_one(
     hash: &str,
     timeout: Duration,
 ) -> Result<Vec<EndpointAddr>, String> {
+    let deadline = Instant::now() + timeout;
     let mut by_id = std::collections::BTreeMap::<String, EndpointAddr>::new();
     let find = tracker.endpoint(&["find", hash]);
     let peers = get_json(find.as_str(), timeout)?;
@@ -646,7 +717,11 @@ fn tracker_peers_one(
         return Ok(Vec::new());
     }
     let iroh = tracker.endpoint(&["iroh", "peers"]);
-    let list = get_json(iroh.as_str(), timeout)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("peerix tracker deadline expired".to_owned());
+    }
+    let list = get_json(iroh.as_str(), remaining)?;
     let Some(rows) = list.get("peers").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
