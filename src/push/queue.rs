@@ -688,7 +688,11 @@ fn ceil_seconds(duration: Duration) -> u64 {
 
 fn retry_deadline_at(now: SystemTime, delay: Duration) -> u64 {
     let since_epoch = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-    ceil_seconds(since_epoch.saturating_add(delay))
+    if delay.is_zero() {
+        since_epoch.as_secs()
+    } else {
+        ceil_seconds(since_epoch.saturating_add(delay))
+    }
 }
 
 fn drain(layout: &QueueLayout, args: &Push) -> Result<(), Error> {
@@ -1392,6 +1396,7 @@ mod tests {
         let now = UNIX_EPOCH + Duration::from_millis(999);
         assert_eq!(retry_deadline_at(now, Duration::from_millis(501)), 2);
         assert_eq!(retry_deadline_at(now, Duration::from_millis(1)), 1);
+        assert_eq!(retry_deadline_at(now, Duration::ZERO), 0);
     }
     use tempfile::tempdir;
 
