@@ -77,7 +77,9 @@ const SQLITE_CACHE_SIZE_KIB: i64 = -512;
 /// SQLite busy timeout in milliseconds for concurrent Nix daemon writes.
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Wake bounded refresh workers so cancellation stays responsive if a commit stalls.
+#[cfg(test)]
 const REFRESH_COMMIT_WAIT_INTERVAL: Duration = Duration::from_millis(50);
+const PEER_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum time a filesystem watcher can remain asleep after shutdown.
 const STORE_WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STORE_WATCH_READ_BUFFER_BYTES: usize = 16 * 1024;
@@ -170,6 +172,7 @@ impl PeerShareService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_finished(&self) -> bool {
         self.refresh.is_finished()
             && self
@@ -188,6 +191,33 @@ impl PeerShareService {
             .map(|watcher| watcher.join().map_err(|_| "peer share watcher panicked"))
             .unwrap_or(Ok(()));
         refresh_result.and(watcher_result)
+    }
+
+    /// Join both workers before the shutdown deadline. If they do not finish
+    /// in time, a cleanup thread retains and joins their handles after the
+    /// caller returns instead of detaching workers that still own the index.
+    pub(crate) fn join_until(self, deadline: Instant) -> Result<(), &'static str> {
+        let (joined, result) = std::sync::mpsc::sync_channel(1);
+        let joiner = thread::Builder::new()
+            .name("narjar-peer-share-join".to_owned())
+            .spawn(move || {
+                let _ = joined.send(self.join());
+            })
+            .map_err(|_| "cannot start peer share cleanup worker")?;
+
+        while !joiner.is_finished() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("peer share shutdown grace period expired");
+            }
+            thread::sleep(remaining.min(PEER_JOIN_POLL_INTERVAL));
+        }
+        joiner
+            .join()
+            .map_err(|_| "peer share cleanup worker panicked")?;
+        result
+            .recv()
+            .unwrap_or(Err("peer share cleanup worker exited without a result"))
     }
 }
 
@@ -2863,6 +2893,42 @@ mod tests {
             "service workers should observe shutdown"
         );
         service.join().expect("service workers should join cleanly");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_share_cleanup_joins_a_blocked_worker_after_cancellation() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stopping = Arc::clone(&stopping);
+        let (entered, wait_for_entry) = std::sync::mpsc::channel();
+        let (exited, wait_for_exit) = std::sync::mpsc::channel();
+        let refresh = thread::spawn(move || {
+            entered.send(()).unwrap();
+            while !worker_stopping.load(Ordering::Acquire) {
+                thread::park();
+            }
+            exited.send(()).unwrap();
+        });
+        wait_for_entry
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered its blocking wait");
+
+        let service = PeerShareService {
+            index: Arc::new(ShareIndex::new_with_stopping(
+                settings(false, None),
+                Arc::clone(&stopping),
+            )),
+            refresh,
+            watcher: None,
+        };
+        stopping.store(true, Ordering::Release);
+        service.unpark();
+        service
+            .join_until(Instant::now() + Duration::from_secs(2))
+            .expect("blocked worker should wake and join");
+        wait_for_exit
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker terminated before cleanup returned");
     }
 
     fn local(

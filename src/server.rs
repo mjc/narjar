@@ -38,6 +38,7 @@ const RECOVERY_PROGRESS_ENTRY_INTERVAL: usize = 1_000;
 const RECOVERY_PROGRESS_TIME_INTERVAL: Duration = Duration::from_secs(10);
 const METRICS_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const POPULATION_SAMPLE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+const PEER_STARTUP_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 const ACCEPT_LISTENER_TOKEN: mio::Token = mio::Token(0);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -1231,6 +1232,7 @@ struct PeerixRefresh {
 #[cfg(unix)]
 struct PeerServiceSupervisor {
     stopping: Arc<AtomicBool>,
+    shutdown_deadline: Option<Instant>,
     share: Option<crate::peer_share::PeerShareService>,
     share_index: Option<Arc<crate::peer_share::ShareIndex>>,
     endpoint: Option<Arc<crate::peerix_endpoint::PeerEndpoint>>,
@@ -1243,6 +1245,7 @@ impl PeerServiceSupervisor {
     fn new(stopping: Arc<AtomicBool>) -> Self {
         Self {
             stopping,
+            shutdown_deadline: None,
             share: None,
             share_index: None,
             endpoint: None,
@@ -1320,28 +1323,34 @@ impl PeerServiceSupervisor {
         }
     }
 
-    fn finish(mut self, deadline: Instant) -> Result<(), Error> {
+    fn request_shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         self.unpark();
+    }
 
-        if let Some(share) = &self.share {
-            wait_for_peer_service(deadline, || share.is_finished())?;
+    fn teardown_runtimes_until(&mut self, deadline: Instant) -> Result<(), Error> {
+        let endpoint = self.endpoint.take();
+        let mesh = self.mesh.take();
+        if endpoint.is_none() && mesh.is_none() {
+            return Ok(());
         }
+        run_peer_teardown_until(deadline, move || {
+            drop(endpoint);
+            drop(mesh);
+        })
+    }
+
+    fn finish(mut self, deadline: Instant) -> Result<(), Error> {
+        self.shutdown_deadline = Some(deadline);
+        self.request_shutdown();
         if let Some(share) = self.share.take() {
-            share.join().map_err(Error::runtime)?;
+            share.join_until(deadline).map_err(Error::runtime)?;
         }
 
-        drop(self.endpoint.take());
-        drop(self.mesh.take());
+        self.teardown_runtimes_until(deadline)?;
 
-        if let Some(tracker) = &self.tracker {
-            wait_for_peer_service(deadline, || tracker.handle.is_finished())?;
-        }
         if let Some(tracker) = self.tracker.take() {
-            tracker
-                .handle
-                .join()
-                .map_err(|_| Error::runtime("peerix tracker refresh panicked"))?;
+            join_peerix_refresh_until(tracker, deadline)?;
         }
         Ok(())
     }
@@ -1351,11 +1360,27 @@ impl PeerServiceSupervisor {
 impl Drop for PeerServiceSupervisor {
     fn drop(&mut self) {
         // Errors during startup or shutdown still cancel the services already
-        // registered here; normal completion joins them in `finish`.
-        self.stopping.store(true, Ordering::Release);
-        self.unpark();
-        drop(self.endpoint.take());
-        drop(self.mesh.take());
+        // registered here. The deadline keeps error cleanup bounded, and the
+        // join helpers retain unfinished workers in cleanup threads.
+        let deadline = self.shutdown_deadline.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(PEER_STARTUP_CLEANUP_GRACE)
+                .unwrap_or_else(Instant::now)
+        });
+        self.request_shutdown();
+        if let Some(share) = self.share.take()
+            && let Err(error) = share.join_until(deadline)
+        {
+            eprintln!("narjar: peer share cleanup did not finish: {error}");
+        }
+        if let Err(error) = self.teardown_runtimes_until(deadline) {
+            eprintln!("narjar: peer runtime teardown did not finish: {error}");
+        }
+        if let Some(tracker) = self.tracker.take()
+            && let Err(error) = join_peerix_refresh_until(tracker, deadline)
+        {
+            eprintln!("narjar: peerix tracker cleanup did not finish: {error}");
+        }
     }
 }
 
@@ -1376,12 +1401,50 @@ fn wait_for_peer_service(
     mut is_finished: impl FnMut() -> bool,
 ) -> Result<(), Error> {
     while !is_finished() {
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(Error::runtime("shutdown grace period expired"));
         }
-        thread::sleep(SHUTDOWN_JOIN_POLL_INTERVAL);
+        thread::sleep(remaining.min(SHUTDOWN_JOIN_POLL_INTERVAL));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn join_peerix_refresh_until(refresh: PeerixRefresh, deadline: Instant) -> Result<(), Error> {
+    let (joined, result) = std::sync::mpsc::sync_channel(1);
+    let joiner = thread::Builder::new()
+        .name("narjar-peerix-tracker-join".to_owned())
+        .spawn(move || {
+            let PeerixRefresh { tracker, handle } = refresh;
+            let result = handle.join().map_err(|_| "peerix tracker refresh panicked");
+            drop(tracker);
+            let _ = joined.send(result);
+        })
+        .map_err(|error| Error::runtime(format!("cannot start peerix tracker cleanup: {error}")))?;
+    wait_for_peer_service(deadline, || joiner.is_finished())?;
+    joiner
+        .join()
+        .map_err(|_| Error::runtime("peerix tracker cleanup worker panicked"))?;
+    result
+        .recv()
+        .map_err(|_| Error::runtime("peerix tracker cleanup worker exited without a result"))?
+        .map_err(Error::runtime)
+}
+
+#[cfg(unix)]
+fn run_peer_teardown_until(
+    deadline: Instant,
+    teardown: impl FnOnce() + Send + 'static,
+) -> Result<(), Error> {
+    let handle = thread::Builder::new()
+        .name("narjar-peer-runtime-teardown".to_owned())
+        .spawn(teardown)
+        .map_err(|error| Error::runtime(format!("cannot start peer runtime teardown: {error}")))?;
+    wait_for_peer_service(deadline, || handle.is_finished())?;
+    handle
+        .join()
+        .map_err(|_| Error::runtime("peer runtime teardown panicked"))
 }
 
 fn start_peerix_refresh(
@@ -1574,6 +1637,65 @@ mod tests {
         super::register_peer_service(&mut slot, "test", 1).unwrap();
         assert!(super::register_peer_service(&mut slot, "test", 2).is_err());
         assert_eq!(slot, Some(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracker_cleanup_joins_a_blocked_worker_after_cancellation() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stopping = Arc::clone(&stopping);
+        let (entered, wait_for_entry) = std::sync::mpsc::channel();
+        let (exited, wait_for_exit) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            entered.send(()).unwrap();
+            while !worker_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                thread::park();
+            }
+            exited.send(()).unwrap();
+        });
+        wait_for_entry
+            .recv_timeout(Duration::from_secs(1))
+            .expect("tracker worker entered its blocking wait");
+
+        let refresh = super::PeerixRefresh {
+            tracker: Arc::new(crate::peerix_tracker::Tracker::new(
+                crate::peerix_tracker::TrackerSettings {
+                    upstream: "http://127.0.0.1:1".parse().unwrap(),
+                    timeout: Duration::from_secs(1),
+                },
+            )),
+            handle,
+        };
+        stopping.store(true, std::sync::atomic::Ordering::Release);
+        refresh.handle.thread().unpark();
+        super::join_peerix_refresh_until(refresh, Instant::now() + Duration::from_secs(2))
+            .expect("blocked tracker worker should wake and join");
+        wait_for_exit
+            .recv_timeout(Duration::from_secs(1))
+            .expect("tracker worker terminated before cleanup returned");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_runtime_teardown_returns_at_its_deadline_while_cleanup_finishes() {
+        let (started, wait_for_start) = std::sync::mpsc::channel();
+        let (release, wait_for_release) = std::sync::mpsc::sync_channel(1);
+        let (finished, wait_for_finish) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(75);
+        let error = super::run_peer_teardown_until(deadline, move || {
+            started.send(()).unwrap();
+            wait_for_release.recv().unwrap();
+            finished.send(()).unwrap();
+        })
+        .expect_err("stalled teardown must respect the grace deadline");
+        assert!(error.to_string().contains("shutdown grace period expired"));
+        wait_for_start
+            .recv_timeout(Duration::from_secs(1))
+            .expect("teardown worker started");
+        release.send(()).unwrap();
+        wait_for_finish
+            .recv_timeout(Duration::from_secs(1))
+            .expect("teardown worker completed after release");
     }
 
     #[cfg(unix)]
