@@ -53,6 +53,7 @@ struct State {
     local_peers: HashMap<String, PeerRow>,
     learned_peers: HashMap<String, PeerRow>,
     local_packages: HashMap<String, HashSet<StoreHash>>,
+    pending_packages: HashMap<String, SystemTime>,
     total_packages: usize,
     learned_providers: HashMap<String, Vec<ProviderRow>>,
     local_iroh: HashMap<String, IrohRow>,
@@ -61,6 +62,18 @@ struct State {
 
 impl State {
     fn prune_expired_local_peers(&mut self, now: SystemTime) {
+        let expired_pending: Vec<_> = self
+            .pending_packages
+            .iter()
+            .filter(|(_, seen)| !is_fresh(**seen, now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired_pending {
+            self.pending_packages.remove(&id);
+            if let Some(removed) = self.local_packages.remove(&id) {
+                self.total_packages = self.total_packages.saturating_sub(removed.len());
+            }
+        }
         let expired: Vec<String> = self
             .local_peers
             .iter()
@@ -366,6 +379,7 @@ impl Tracker {
         if let Some(hashes) = packages.filter(|hashes| !hashes.is_empty()) {
             state.replace_packages(peer_id.clone(), hashes, MAX_HASHES, MAX_TOTAL_PACKAGES)?;
         }
+        state.pending_packages.remove(&peer_id);
         state.local_peers.insert(
             peer_id,
             PeerRow {
@@ -429,7 +443,13 @@ impl Tracker {
         let count = hashes.len();
         let mut state = self.lock();
         state.prune_expired_local_peers(now);
-        state.replace_packages(peer_id, hashes, max_hashes, max_total)?;
+        state.replace_packages(peer_id.clone(), hashes, max_hashes, max_total)?;
+        if !state.local_peers.contains_key(&peer_id) && state.local_packages.contains_key(&peer_id)
+        {
+            state.pending_packages.insert(peer_id, now);
+        } else {
+            state.pending_packages.remove(&peer_id);
+        }
         Ok(json!({"status": "ok", "count": count}))
     }
 
@@ -458,7 +478,13 @@ impl Tracker {
         let removed_count = removed.len();
         let mut state = self.lock();
         state.prune_expired_local_peers(now);
-        state.apply_delta(peer_id, added, removed, max_hashes, max_total)?;
+        state.apply_delta(peer_id.clone(), added, removed, max_hashes, max_total)?;
+        if !state.local_peers.contains_key(&peer_id) && state.local_packages.contains_key(&peer_id)
+        {
+            state.pending_packages.insert(peer_id, now);
+        } else {
+            state.pending_packages.remove(&peer_id);
+        }
         Ok(json!({
             "status": "ok",
             "added": added_count,
@@ -1295,6 +1321,19 @@ mod tests {
                 .iter()
                 .any(|peer| peer["peer_id"] == "learned")
         );
+    }
+
+    #[test]
+    fn unannounced_package_entries_expire() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let now = SystemTime::now();
+        tracker
+            .batch(&json!({"peer_id":"orphan", "hashes":[HASH]}), now)
+            .unwrap();
+        let mut state = tracker.lock();
+        state.prune_expired_local_peers(now + PEER_TTL + Duration::from_secs(1));
+        assert_eq!(state.total_packages, 0);
+        assert!(!state.local_packages.contains_key("orphan"));
     }
 
     #[test]
