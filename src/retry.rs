@@ -135,22 +135,20 @@ mod tests {
         let base = Duration::from_millis(1001);
         let lower_nanos = base.as_nanos().div_ceil(2);
         let width = base.as_nanos() - lower_nanos + 1;
-        let rejected_prefix = width.wrapping_neg() % width;
-        let low = jittered_delay_with(base, || Some(rejected_prefix)).unwrap();
-        let high = jittered_delay_with(base, || Some(rejected_prefix + width - 1)).unwrap();
+        let low = jittered_delay_with(base, || Some(width)).unwrap();
+        let high = jittered_delay_with(base, || Some(2 * width - 1)).unwrap();
         assert_eq!(low, Duration::from_micros(500_500));
         assert_eq!(high, base);
 
         let minimum = Duration::from_secs(3);
         let maximum = Duration::from_secs(4);
         let width = maximum.as_nanos() - minimum.as_nanos() + 1;
-        let rejected_prefix = width.wrapping_neg() % width;
         assert_eq!(
-            jitter_after_with(minimum, maximum, || Some(rejected_prefix)).unwrap(),
+            jitter_after_with(minimum, maximum, || Some(width)).unwrap(),
             minimum
         );
         assert_eq!(
-            jitter_after_with(minimum, maximum, || Some(rejected_prefix + width - 1)).unwrap(),
+            jitter_after_with(minimum, maximum, || Some(2 * width - 1)).unwrap(),
             maximum
         );
     }
