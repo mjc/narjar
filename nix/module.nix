@@ -5,6 +5,10 @@
   ...
 }: let
   cfg = config.services.narjar;
+  isHttpUrl = value: builtins.match "https?://[^/?#@]+([/?#].*)?" value != null;
+  isStoreMeshName = name: builtins.match "[0-9A-Za-z._-]+" name != null;
+  storeMeshNamesAreValid = peers: builtins.all isStoreMeshName (builtins.attrNames peers);
+  storeMeshTargetsAreNonEmpty = peers: builtins.all (target: target != "") (builtins.attrValues peers);
   edgeTrustedPublicKeys = cfg.edge.trustedPublicKeys ++ lib.concatMap (upstream: upstream.trustedPublicKeys) cfg.edge.upstreams;
   executable = lib.getExe' cfg.package "narjar";
   stateDirectory = lib.removePrefix "/var/lib/" cfg.dataDir;
@@ -978,11 +982,11 @@ in {
     };
     assertions = [
       {
-        assertion = !cfg.peerixTracker.enable || builtins.match "https?://[^/?#@]+([/?#].*)?" cfg.peerixTracker.upstream != null;
+        assertion = !cfg.peerixTracker.enable || isHttpUrl cfg.peerixTracker.upstream;
         message = "services.narjar.peerixTracker.upstream must be an HTTP(S) URL with a host";
       }
       {
-        assertion = builtins.all (url: builtins.match "https?://[^/?#@]+([/?#].*)?" url != null) cfg.peerSubstituter.peerix.trackers;
+        assertion = builtins.all isHttpUrl cfg.peerSubstituter.peerix.trackers;
         message = "services.narjar.peerSubstituter.peerix.trackers entries must be HTTP(S) URLs with a host";
       }
       {
@@ -998,19 +1002,19 @@ in {
         message = "services.narjar.peerixEndpoint.stateDir requires dynamicUser = false so the directory is created for the narjar user";
       }
       {
-        assertion = builtins.all (name: builtins.match "[0-9A-Za-z._-]+" name != null) (builtins.attrNames cfg.storeMesh.hosts);
+        assertion = storeMeshNamesAreValid cfg.storeMesh.hosts;
         message = "services.narjar.storeMesh.hosts names are letters, digits, '-', '_', and '.'";
       }
       {
-        assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.hosts);
+        assertion = storeMeshTargetsAreNonEmpty cfg.storeMesh.hosts;
         message = "services.narjar.storeMesh.hosts values are private LAN or Tailscale addresses or hostnames";
       }
       {
-        assertion = builtins.all (name: builtins.match "[0-9A-Za-z._-]+" name != null) (builtins.attrNames cfg.storeMesh.allow);
+        assertion = storeMeshNamesAreValid cfg.storeMesh.allow;
         message = "services.narjar.storeMesh.allow names are letters, digits, '-', '_', and '.'";
       }
       {
-        assertion = builtins.all (target: target != "") (builtins.attrValues cfg.storeMesh.allow);
+        assertion = storeMeshTargetsAreNonEmpty cfg.storeMesh.allow;
         message = "services.narjar.storeMesh.allow values are private LAN or Tailscale addresses or hostnames";
       }
       {

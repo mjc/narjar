@@ -282,6 +282,49 @@ fn peerix_tracker_list_replaces_default_and_explicit_endpoint_ids_need_no_tracke
 }
 
 #[test]
+fn peer_services_share_serve_io_timeout_and_endpoint_override_is_preserved() {
+    let config = parse_serve_config(&[
+        "--io-timeout-seconds",
+        "73",
+        "--peer-share-store",
+        "/nix/store",
+        "--peerix-tracker",
+        "--peerix-endpoint",
+        "--peerix-discovery",
+        "--store-mesh-host",
+        "peer=100.64.0.2",
+    ])
+    .expect("all configured peer services use the serve I/O timeout");
+    let timeout = std::time::Duration::from_secs(73);
+
+    assert_eq!(config.peer_share.as_ref().unwrap().request_timeout, timeout);
+    assert_eq!(config.peerix_tracker.as_ref().unwrap().timeout, timeout);
+    assert_eq!(
+        config.peerix_endpoint.as_ref().unwrap().stall_timeout,
+        timeout
+    );
+    assert_eq!(config.peerix_discovery.as_ref().unwrap().timeout, timeout);
+    assert_eq!(config.store_mesh.as_ref().unwrap().stall_timeout, timeout);
+
+    let endpoint_override = parse_serve_config(&[
+        "--io-timeout-seconds",
+        "73",
+        "--peerix-endpoint",
+        "--peerix-endpoint-stall-seconds",
+        "91",
+    ])
+    .expect("peerix endpoint stall timeout can override the serve I/O timeout");
+    assert_eq!(
+        endpoint_override
+            .peerix_endpoint
+            .as_ref()
+            .unwrap()
+            .stall_timeout,
+        std::time::Duration::from_secs(91)
+    );
+}
+
+#[test]
 fn store_mesh_allow_enables_inbound_without_read_through_target() {
     let config = parse_serve_config(&[
         "--store-mesh-allow",

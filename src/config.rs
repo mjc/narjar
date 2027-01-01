@@ -622,6 +622,7 @@ impl TryFrom<ServeArgs> for ServeConfig {
                 ));
             }
         }
+        let io_timeout = Duration::from_secs(args.io_timeout_seconds.get());
         let source = args.prepare_source().map_err(|error| error.to_string())?;
         if args.peer_share_store.is_none()
             && (args.peer_share_publish_all
@@ -654,14 +655,14 @@ impl TryFrom<ServeArgs> for ServeConfig {
             return Err("the peer substituter requires a unix host".to_owned());
         }
         #[cfg(unix)]
-        let peer_share = peer_share_settings(&args)?;
-        let peerix_tracker = peerix_tracker_settings(&args);
+        let peer_share = peer_share_settings(&args, io_timeout)?;
+        let peerix_tracker = peerix_tracker_settings(&args, io_timeout);
         #[cfg(unix)]
-        let peerix_endpoint = peerix_endpoint_settings(&args);
+        let peerix_endpoint = peerix_endpoint_settings(&args, io_timeout);
         #[cfg(unix)]
-        let peerix_discovery = peerix_discovery_settings(&args);
+        let peerix_discovery = peerix_discovery_settings(&args, io_timeout);
         #[cfg(unix)]
-        let store_mesh = store_mesh_settings(&args)?;
+        let store_mesh = store_mesh_settings(&args, io_timeout)?;
         #[cfg(unix)]
         if args.peer_substituter_read_through {
             if !matches!(source, ServeSource::FlatCache { .. }) {
@@ -717,13 +718,14 @@ impl TryFrom<ServeArgs> for ServeConfig {
 #[cfg(unix)]
 fn store_mesh_settings(
     args: &ServeArgs,
+    io_timeout: Duration,
 ) -> Result<Option<crate::store_mesh::MeshSettings>, String> {
     crate::store_mesh::settings_from_cli_with_providers(
         &args.store_mesh_host,
         &args.store_mesh_allow,
         args.store_mesh_listen.as_deref(),
         (args.peer_substituter_mdns, args.store_mesh_autodiscover),
-        std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        io_timeout,
         crate::store_mesh::MeshResourceLimits {
             max_nar_bytes: args.max_nar_bytes.get(),
             max_encoded_nar_bytes: args.max_encoded_nar_bytes.get(),
@@ -734,7 +736,10 @@ fn store_mesh_settings(
 }
 
 #[cfg(unix)]
-fn peerix_endpoint_settings(args: &ServeArgs) -> Option<crate::peerix_endpoint::EndpointSettings> {
+fn peerix_endpoint_settings(
+    args: &ServeArgs,
+    io_timeout: Duration,
+) -> Option<crate::peerix_endpoint::EndpointSettings> {
     if !args.peerix_endpoint {
         return None;
     }
@@ -742,11 +747,10 @@ fn peerix_endpoint_settings(args: &ServeArgs) -> Option<crate::peerix_endpoint::
         .peerix_endpoint_state_dir
         .clone()
         .unwrap_or_else(|| args.data_dir.join("peerix"));
-    let stall_timeout = std::time::Duration::from_secs(
-        args.peerix_endpoint_stall_seconds
-            .map(NonZeroU64::get)
-            .unwrap_or(args.io_timeout_seconds.get()),
-    );
+    let stall_timeout = args
+        .peerix_endpoint_stall_seconds
+        .map(|seconds| Duration::from_secs(seconds.get()))
+        .unwrap_or(io_timeout);
     Some(crate::peerix_endpoint::EndpointSettings {
         state_dir,
         stall_timeout,
@@ -754,7 +758,10 @@ fn peerix_endpoint_settings(args: &ServeArgs) -> Option<crate::peerix_endpoint::
     })
 }
 
-fn peerix_tracker_settings(args: &ServeArgs) -> Option<crate::peerix_tracker::TrackerSettings> {
+fn peerix_tracker_settings(
+    args: &ServeArgs,
+    io_timeout: Duration,
+) -> Option<crate::peerix_tracker::TrackerSettings> {
     if !args.peerix_tracker {
         return None;
     }
@@ -766,12 +773,15 @@ fn peerix_tracker_settings(args: &ServeArgs) -> Option<crate::peerix_tracker::Tr
     };
     Some(crate::peerix_tracker::TrackerSettings {
         upstream,
-        timeout: std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        timeout: io_timeout,
     })
 }
 
 #[cfg(unix)]
-fn peerix_discovery_settings(args: &ServeArgs) -> Option<crate::peerix_discovery::Settings> {
+fn peerix_discovery_settings(
+    args: &ServeArgs,
+    io_timeout: Duration,
+) -> Option<crate::peerix_discovery::Settings> {
     if !args.peerix_discovery && !args.peerix_lan && args.peerix_endpoint_id.is_empty() {
         return None;
     }
@@ -789,7 +799,7 @@ fn peerix_discovery_settings(args: &ServeArgs) -> Option<crate::peerix_discovery
     Some(crate::peerix_discovery::Settings {
         trackers,
         endpoint_ids: args.peerix_endpoint_id.clone(),
-        timeout: std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        timeout: io_timeout,
         lan: args.peerix_lan,
     })
 }
@@ -797,6 +807,7 @@ fn peerix_discovery_settings(args: &ServeArgs) -> Option<crate::peerix_discovery
 #[cfg(unix)]
 fn peer_share_settings(
     args: &ServeArgs,
+    io_timeout: Duration,
 ) -> Result<Option<crate::peer_share::PeerShareSettings>, String> {
     let Some(store_root) = args.peer_share_store.clone() else {
         return Ok(None);
@@ -822,7 +833,7 @@ fn peer_share_settings(
                 .map(NonZeroU64::get)
                 .unwrap_or(crate::peer_share::DEFAULT_REFRESH_INTERVAL.as_secs()),
         ),
-        request_timeout: std::time::Duration::from_secs(args.io_timeout_seconds.get()),
+        request_timeout: io_timeout,
     }))
 }
 
