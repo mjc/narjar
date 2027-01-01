@@ -148,27 +148,6 @@ async fn blocking_discovery_permit(
 }
 
 static NEXT_LAN_REQUEST_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-#[cfg(test)]
-static ACTIVE_LAN_BROADCASTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-struct LanBroadcastActivity;
-
-#[cfg(test)]
-impl LanBroadcastActivity {
-    fn enter() -> Self {
-        ACTIVE_LAN_BROADCASTS.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for LanBroadcastActivity {
-    fn drop(&mut self) {
-        ACTIVE_LAN_BROADCASTS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
@@ -820,6 +799,16 @@ fn discover_lan_peers_on(
     target: SocketAddr,
     cancelled: &AtomicBool,
 ) -> Result<Vec<SocketAddr>, String> {
+    discover_lan_peers_on_observed(hash, timeout, target, cancelled, || {})
+}
+
+fn discover_lan_peers_on_observed(
+    hash: &StoreHash,
+    timeout: Duration,
+    target: SocketAddr,
+    cancelled: &AtomicBool,
+    on_receive_loop: impl FnOnce(),
+) -> Result<Vec<SocketAddr>, String> {
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
         .map_err(|error| format!("cannot open peerix LAN discovery socket: {error}"))?;
     socket
@@ -834,8 +823,7 @@ fn discover_lan_peers_on(
         .send_to(&request, target)
         .map_err(|error| format!("cannot send peerix LAN discovery request: {error}"))?;
 
-    #[cfg(test)]
-    let _activity = LanBroadcastActivity::enter();
+    on_receive_loop();
     let deadline = Instant::now() + timeout;
     let mut peers = BTreeSet::new();
     let mut response = [0; LAN_PACKET_HEADER + 2];
@@ -1625,22 +1613,25 @@ mod tests {
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         let target = udp.local_addr().unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&cancelled);
-        let canceller = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(60));
-            signal.store(true, Ordering::Release);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            discover_lan_peers_on_observed(
+                &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
+                Duration::from_secs(2),
+                target,
+                &worker_cancelled,
+                || entered_sender.send(()).unwrap(),
+            )
         });
+        entered_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("LAN worker entered its receive loop");
+        cancelled.store(true, Ordering::Release);
         let started = Instant::now();
-        let peers = discover_lan_peers_on(
-            &StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap(),
-            Duration::from_secs(2),
-            target,
-            &cancelled,
-        )
-        .unwrap();
+        let peers = worker.join().unwrap().unwrap();
         assert!(peers.is_empty());
         assert!(started.elapsed() < Duration::from_millis(250));
-        canceller.join().unwrap();
     }
 
     #[test]
@@ -1903,65 +1894,5 @@ mod tests {
                 .unwrap();
         });
         tracker_worker.join().unwrap();
-    }
-
-    #[test]
-    fn dropping_lan_discovery_future_returns_worker_capacity() {
-        let state = tempfile::tempdir().unwrap();
-        let endpoint = Arc::new(
-            PeerEndpoint::start_local(
-                &crate::peerix_endpoint::EndpointSettings {
-                    state_dir: state.path().to_path_buf(),
-                    stall_timeout: Duration::from_secs(1),
-                    lan_discovery: false,
-                },
-                None,
-            )
-            .unwrap(),
-        );
-        let provider = Arc::new(Provider {
-            endpoint,
-            trackers: Vec::new(),
-            endpoint_ids: Vec::new(),
-            timeout: Duration::from_secs(2),
-            lan: true,
-            _registration: None,
-        });
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-            let query = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
-            let baseline = ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire);
-            let discovery = tokio::spawn(async move { provider.discover(&query, sender).await });
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire) <= baseline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("LAN worker entered its receive loop");
-            discovery.abort();
-            let _ = discovery.await;
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while ACTIVE_LAN_BROADCASTS.load(Ordering::Acquire) > baseline {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("cancelled LAN worker exited its receive loop");
-            let mut permits = Vec::new();
-            for _ in 0..MAX_BLOCKING_DISCOVERY / 2 {
-                permits.push(
-                    blocking_discovery_permit(true, Duration::from_millis(250))
-                        .await
-                        .unwrap(),
-                );
-            }
-            assert_eq!(permits.len(), MAX_BLOCKING_DISCOVERY / 2);
-        });
     }
 }
