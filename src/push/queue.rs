@@ -732,9 +732,25 @@ impl QueueLayout {
 
     fn load_destination_cooldowns(&self) -> io::Result<DestinationCooldowns> {
         let mut merged = DestinationCooldowns::empty();
-        for path in self.destination_cooldowns_paths() {
-            if let Some(saved) = read_destination_cooldowns(&path)? {
-                merged.merge(saved);
+        let paths = self.destination_cooldowns_paths();
+        let copies = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for path in paths {
+            match read_destination_cooldowns(&path) {
+                Ok(Some(saved)) => merged.merge(saved),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "cannot safely read destination cooldown copy {}: {error}; refusing to drain because this copy may contain a later Retry-After deadline. Reconcile cooldown copies ({copies}) using any available backup, keep the maximum deadline per destination, and restore the merged record to every copy. Do not clear an unreadable copy until its later deadline is recovered or confirmed expired",
+                            path.display()
+                        ),
+                    ));
+                }
             }
         }
         Ok(merged)
@@ -1938,6 +1954,29 @@ mod tests {
             BTreeSet::from([unclaimed_name, newly_enqueued_name]),
             "the mirror blocks roots added after the failed batch for this destination only"
         );
+    }
+
+    #[test]
+    fn corrupt_cooldown_copy_fails_closed_with_reconciliation_diagnostic() {
+        let tmp = tempdir().unwrap();
+        let l = layout(tmp.path());
+        l.ensure_dirs().unwrap();
+        let destination = "http://retry-after-cache:1";
+        l.save_destination_retry_after_at(destination, u64::MAX)
+            .unwrap();
+        fs::write(l.destination_cooldowns_file(), b"not-json").unwrap();
+
+        let error = l
+            .eligible_items(destination, unix_now(), &BTreeSet::new())
+            .expect_err("a readable mirror cannot prove the corrupt copy has no later deadline")
+            .to_string();
+
+        assert!(error.contains(&l.destination_cooldowns_file().display().to_string()));
+        assert!(error.contains(&l.destination_cooldowns_backup_file().display().to_string()));
+        assert!(error.contains("refusing to drain"));
+        assert!(error.contains("may contain a later Retry-After deadline"));
+        assert!(error.contains("keep the maximum deadline per destination"));
+        assert!(error.contains("Do not clear an unreadable copy"));
     }
 
     #[test]
