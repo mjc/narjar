@@ -3102,19 +3102,29 @@ async fn lookup_external_provider(
                                 discovery.pending.load(Ordering::Acquire) != 0
                             });
                         }
-                        Arc::clone(discoveries.entry(route_path.clone()).or_default())
+                        if discoveries.len() >= MAX_NAR_ROUTES
+                            && !discoveries.contains_key(&route_path)
+                        {
+                            None
+                        } else {
+                            let tracker =
+                                Arc::clone(discoveries.entry(route_path.clone()).or_default());
+                            tracker.begin();
+                            Some(tracker)
+                        }
                     };
-                    tracker.begin();
-                    tokio::spawn(retain_external_alternates(
-                        discovery,
-                        receiver,
-                        Arc::clone(&state.routes),
-                        route_path,
-                        identity,
-                        attempt_deadline,
-                        tracker,
-                        Arc::clone(&state.external_discoveries),
-                    ));
+                    if let Some(tracker) = tracker {
+                        tokio::spawn(retain_external_alternates(
+                            discovery,
+                            receiver,
+                            Arc::clone(&state.routes),
+                            route_path,
+                            identity,
+                            attempt_deadline,
+                            tracker,
+                            Arc::clone(&state.external_discoveries),
+                        ));
+                    }
                 }
                 return result;
             }
@@ -4013,6 +4023,18 @@ async fn substituter_nar_conn(
                 }
                 let Some(t) = &tracker else { break };
                 if t.pending.load(Ordering::Acquire) == 0 {
+                    let untried =
+                        locked(&state.routes)
+                            .get(path, Instant::now())
+                            .is_some_and(|current| {
+                                current.identity == route.identity
+                                    && current.external_fallbacks.iter().any(|candidate| {
+                                        !tried.iter().any(|old| Arc::ptr_eq(old, candidate))
+                                    })
+                            });
+                    if untried {
+                        continue;
+                    }
                     break;
                 }
                 let Some(future) = notified.as_mut().as_pin_mut() else {
