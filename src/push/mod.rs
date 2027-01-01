@@ -838,7 +838,7 @@ mod tests {
 
     use clap::{Args, Command, FromArgMatches};
 
-    use super::transfer::retry_after_delay;
+    use super::transfer::{self, retry_after_delay};
     use super::{
         Agent, DestinationClient, NarInfoMetadata, NativeCopyOptions, Push, TrustedUpstreams,
         dependency_waves,
