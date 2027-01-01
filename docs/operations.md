@@ -609,10 +609,10 @@ continues even when no lookup is in progress.
 `--peerix-lan` enables peerix UDP discovery on port 12304 without enabling the
 tracker. Requests contain a type byte, a four-byte request ID, and the
 32-character store hash. Responses use type 1, echo the request ID, and include
-the cache HTTP port. Narjar replies only for hashes in its peer-share index. It
+the peerix HTTP port. Narjar replies only for hashes in its peer-share index. It
 requests a responding cache's `{hash}.narinfo` and NAR over HTTP and accepts raw
-NAR representations. Allow UDP 12304 and the configured `serve --listen` TCP
-port through the LAN firewall. With LAN enabled and no tracker or explicit Iroh
+NAR representations. Allow UDP and TCP
+port 12304 through the LAN firewall. With LAN enabled and no tracker or explicit Iroh
 IDs, Narjar disables Iroh relay networking.
 
 The peerix provider uses the same loopback substituter and read-through path as

@@ -25,8 +25,8 @@ use iroh::{
 };
 use narjar::object::{NarHash, NarIdentity};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 pub(crate) const NARINFO_ALPN: &[u8] = b"peerix/narinfo/1";
 pub(crate) const NAR_ALPN: &[u8] = b"peerix/nar/1";
@@ -46,7 +46,6 @@ pub(crate) struct EndpointSettings {
     pub(crate) state_dir: PathBuf,
     pub(crate) stall_timeout: Duration,
     pub(crate) lan_discovery: bool,
-    pub(crate) http_port: u16,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -212,6 +211,15 @@ impl PeerEndpoint {
         } else {
             None
         };
+        let lan_http = if settings.lan_discovery && share.is_some() {
+            Some(
+                runtime
+                    .block_on(TcpListener::bind(("0.0.0.0", LAN_DISCOVERY_PORT)))
+                    .map_err(|error| format!("cannot bind peerix LAN HTTP listener: {error}"))?,
+            )
+        } else {
+            None
+        };
         let (shutdown, watch) = tokio::sync::watch::channel(false);
         let stall_timeout = settings.stall_timeout;
         let accepting = endpoint.clone();
@@ -221,8 +229,18 @@ impl PeerEndpoint {
             stall_timeout,
             watch.clone(),
         ));
-        if let Some(socket) = lan_socket {
-            runtime.spawn(lan_accept_loop(share, watch, socket, settings.http_port));
+        if let (Some(socket), Some(listener)) = (lan_socket, lan_http) {
+            let port = listener
+                .local_addr()
+                .map_err(|error| error.to_string())?
+                .port();
+            runtime.spawn(lan_http_accept(
+                listener,
+                share.clone(),
+                watch.clone(),
+                stall_timeout,
+            ));
+            runtime.spawn(lan_accept_loop(share, watch, socket, port));
         }
         let id = endpoint.id();
         eprintln!("narjar: peerix endpoint {id}");
@@ -262,6 +280,111 @@ impl PeerEndpoint {
         backoff.failures = backoff.failures.saturating_add(1);
         backoff.until = Instant::now() + backoff_delay(backoff.failures);
     }
+}
+
+async fn lan_http_accept(
+    listener: TcpListener,
+    share: Option<Arc<ShareIndex>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    timeout: Duration,
+) {
+    let permits = Arc::new(tokio::sync::Semaphore::new(32));
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { break },
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { break };
+                if !crate::store_mesh::is_mesh_addr(peer.ip()) && !peer.ip().is_loopback() { continue; }
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
+                let share = share.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Some(share) = share { let _ = lan_http_request(stream, share, timeout).await; }
+                });
+            }
+        }
+    }
+}
+
+async fn lan_http_request(
+    mut stream: TcpStream,
+    share: Arc<ShareIndex>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut request = Vec::new();
+    let mut buf = [0; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+            .await
+            .map_err(|_| "request stalled")?
+            .map_err(|e| e.to_string())?;
+        if n == 0 || request.len() + n > 8192 {
+            return Err("invalid LAN request".into());
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    let line = request
+        .split(|b| *b == b'\n')
+        .next()
+        .ok_or("missing request")?;
+    let line = std::str::from_utf8(line)
+        .map_err(|_| "invalid request")?
+        .trim_end_matches('\r');
+    let mut fields = line.split_whitespace();
+    if fields.next() != Some("GET") {
+        return Err("unsupported method".into());
+    }
+    let path = fields.next().ok_or("missing path")?;
+    if !matches!(fields.next(), Some("HTTP/1.1" | "HTTP/1.0")) || fields.next().is_some() {
+        return Err("invalid request line".into());
+    }
+    if let Some(hash) = path
+        .strip_prefix('/')
+        .and_then(|p| p.strip_suffix(".narinfo"))
+        .and_then(|h| StoreHash::parse(h).ok())
+    {
+        if let Some(body) = ShareIndex::resolve_narinfo_async(&share, hash, timeout).await {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            wait_for(timeout, "LAN headers", stream.write_all(header.as_bytes())).await?;
+            return wait_for(timeout, "LAN narinfo", stream.write_all(&body)).await;
+        }
+    } else if let Some(query) = path.strip_prefix("/nar/")
+        && let Some(hash) = share.hash_for_nar_request(&format!("nar/{query}"))
+    {
+        let share = Arc::clone(&share);
+        let mut spool = tokio::task::spawn_blocking(move || checked_nar(&share, &hash))
+            .await
+            .map_err(|e| e.to_string())??;
+        let size = spool.as_file().metadata().map_err(|e| e.to_string())?.len();
+        let header =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+        wait_for(timeout, "LAN headers", stream.write_all(header.as_bytes())).await?;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let worker = tokio::task::spawn_blocking(move || {
+            io::copy(&mut spool, &mut ChunkWriter { chunks: sender })
+        });
+        while let Some(chunk) = tokio::time::timeout(timeout, receiver.recv())
+            .await
+            .map_err(|_| "LAN NAR stalled")?
+        {
+            wait_for(timeout, "LAN NAR write", stream.write_all(&chunk)).await?;
+        }
+        worker
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    wait_for(
+        timeout,
+        "LAN miss",
+        stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+    )
+    .await
 }
 
 async fn lan_accept_loop(
@@ -774,7 +897,6 @@ mod tests {
             state_dir: dir.to_path_buf(),
             stall_timeout: stall,
             lan_discovery: false,
-            http_port: LAN_DISCOVERY_PORT,
         }
     }
 
@@ -815,6 +937,45 @@ mod tests {
         });
         index.insert_offered_for_test(StoreHash::parse(HASH).expect("hash"), narinfo.clone());
         (root, Arc::new(index), narinfo)
+    }
+
+    #[test]
+    fn lan_http_serves_the_shared_store_path() {
+        let (_root, share, info) = offered_share(b"peerix LAN payload");
+        let mut raw = Vec::new();
+        share
+            .write_nar(&StoreHash::parse(HASH).unwrap(), &mut raw)
+            .unwrap();
+        let url = std::str::from_utf8(&info)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap()
+            .to_owned();
+        runtime().block_on(async {
+            for (path, expected) in [(format!("/{HASH}.narinfo"), info), (format!("/{url}"), raw)] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let client = TcpStream::connect(listener.local_addr().unwrap());
+                let (client, accepted) = tokio::join!(client, listener.accept());
+                let mut client = client.unwrap();
+                let (server, _) = accepted.unwrap();
+                let task = tokio::spawn(lan_http_request(
+                    server,
+                    Arc::clone(&share),
+                    Duration::from_secs(5),
+                ));
+                client
+                    .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).await.unwrap();
+                task.await.unwrap().unwrap();
+                let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                assert!(response.starts_with(b"HTTP/1.1 200"));
+                assert_eq!(&response[split..], expected);
+            }
+        });
     }
 
     #[test]

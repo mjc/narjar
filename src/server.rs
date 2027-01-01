@@ -1232,7 +1232,6 @@ fn start_peerix_endpoint(
                 state_dir: config.data_dir.join("peerix"),
                 stall_timeout: discovery.timeout,
                 lan_discovery: discovery.lan,
-                http_port: config.listen.port(),
             })
     });
     let Some(settings) = settings else {

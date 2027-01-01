@@ -681,7 +681,6 @@ fn peerix_endpoint_settings(args: &ServeArgs) -> Option<crate::peerix_endpoint::
         state_dir,
         stall_timeout,
         lan_discovery: args.peerix_lan,
-        http_port: args.listen.port(),
     })
 }
 
