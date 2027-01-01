@@ -1153,6 +1153,21 @@ fn invalidate_mdns_route(
     locked(routes).remove(route_path);
 }
 
+fn invalidate_mdns_transfer_error(
+    catalog: &MdnsCatalog,
+    routes: &Mutex<MeshRoutes>,
+    fullname: &str,
+    route_path: &str,
+    error: &PeerTransferFailure,
+    now: Instant,
+) -> bool {
+    if !should_invalidate_peer_route(error) {
+        return false;
+    }
+    invalidate_mdns_route(catalog, routes, fullname, route_path, now);
+    true
+}
+
 struct MdnsBrowser {
     stopping: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -2793,6 +2808,28 @@ enum PeerLookupResult {
     },
 }
 
+impl PeerLookupResult {
+    fn miss(source: crate::cache::metrics::PeerSubstituterSource, failed: bool) -> Self {
+        use crate::cache::metrics::{PeerSubstituterOutcome, PeerSubstituterSource};
+
+        match source {
+            PeerSubstituterSource::Mesh => Self::MeshMiss { failed },
+            PeerSubstituterSource::Mdns => Self::MdnsMiss { failed },
+            PeerSubstituterSource::Peerix => Self::ExternalMiss {
+                source,
+                outcome: if failed {
+                    PeerSubstituterOutcome::Failure
+                } else {
+                    PeerSubstituterOutcome::Miss
+                },
+            },
+            PeerSubstituterSource::Local => {
+                unreachable!("local lookups do not produce peer misses")
+            }
+        }
+    }
+}
+
 enum PeerNarinfoCheck {
     Candidate {
         identity: NarIdentity,
@@ -2816,24 +2853,6 @@ struct PeerCandidate {
     transport_url: Result<String, String>,
     backoff: PeerCandidateBackoff,
     encoded_size_limit: Option<u64>,
-}
-
-fn candidate_miss(
-    source: crate::cache::metrics::PeerSubstituterSource,
-    failed: bool,
-) -> PeerLookupResult {
-    match source {
-        crate::cache::metrics::PeerSubstituterSource::Mesh => PeerLookupResult::MeshMiss { failed },
-        crate::cache::metrics::PeerSubstituterSource::Mdns => PeerLookupResult::MdnsMiss { failed },
-        source => PeerLookupResult::ExternalMiss {
-            source,
-            outcome: if failed {
-                crate::cache::metrics::PeerSubstituterOutcome::Failure
-            } else {
-                crate::cache::metrics::PeerSubstituterOutcome::Miss
-            },
-        },
-    }
 }
 
 /// Shared second stage for every transport: apply narinfo identity and size
@@ -2862,17 +2881,17 @@ async fn accept_peer_candidate(
             identity,
             normalized,
         } => (identity, normalized),
-        PeerNarinfoCheck::Ineligible => return candidate_miss(candidate.source, false),
+        PeerNarinfoCheck::Ineligible => return PeerLookupResult::miss(candidate.source, false),
         PeerNarinfoCheck::Invalid => {
             back_off_candidate(state, &candidate.backoff);
-            return candidate_miss(candidate.source, true);
+            return PeerLookupResult::miss(candidate.source, true);
         }
     };
     candidate.route.upstream_url = match candidate.transport_url {
         Ok(url) => url,
         Err(_) => {
             back_off_candidate(state, &candidate.backoff);
-            return candidate_miss(candidate.source, true);
+            return PeerLookupResult::miss(candidate.source, true);
         }
     };
     if let PeerCandidateBackoff::Mesh(host) = &candidate.backoff {
@@ -3260,14 +3279,7 @@ async fn lookup_external_provider(
             break;
         }
     }
-    PeerLookupResult::ExternalMiss {
-        source,
-        outcome: if failed {
-            crate::cache::metrics::PeerSubstituterOutcome::Failure
-        } else {
-            crate::cache::metrics::PeerSubstituterOutcome::Miss
-        },
-    }
+    PeerLookupResult::miss(source, failed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3331,27 +3343,6 @@ async fn retain_external_alternates(
             .is_some_and(|value| Arc::ptr_eq(value, &tracker))
     {
         entries.remove(&route_path);
-    }
-}
-
-fn peer_fill_miss(
-    provider: &NarProvider,
-    source: crate::cache::metrics::PeerSubstituterSource,
-    failed: bool,
-) -> PeerLookupResult {
-    use crate::cache::metrics::PeerSubstituterOutcome;
-    match provider {
-        NarProvider::Mesh(_) => PeerLookupResult::MeshMiss { failed },
-        NarProvider::Mdns(_) => PeerLookupResult::MdnsMiss { failed },
-        NarProvider::External(_) => PeerLookupResult::ExternalMiss {
-            source,
-            outcome: if failed {
-                PeerSubstituterOutcome::Failure
-            } else {
-                PeerSubstituterOutcome::Miss
-            },
-        },
-        NarProvider::Local => unreachable!("only peer routes enter the fill path"),
     }
 }
 
@@ -3429,7 +3420,7 @@ async fn accept_peer_hit(
                 FillError::QueueTimeout => !attempt_is_share,
                 FillError::Failed(_) => true,
             };
-            return peer_fill_miss(&route.provider, source, failed);
+            return PeerLookupResult::miss(source, failed);
         }
         route = MeshNarRoute::local(route.identity);
     }
@@ -4091,9 +4082,15 @@ async fn substituter_nar_conn(
             }
             .stream(stream, keep_alive)
             .await;
-            if result.as_ref().is_err_and(should_invalidate_peer_route) {
-                invalidate_route(&state.routes, path);
-                state.mdns_catalog.back_off(&cache.fullname, Instant::now());
+            if let Err(error) = &result {
+                invalidate_mdns_transfer_error(
+                    &state.mdns_catalog,
+                    &state.routes,
+                    &cache.fullname,
+                    path,
+                    error,
+                    Instant::now(),
+                );
             }
             result.map_err(|error| error.to_string())
         }
@@ -4246,12 +4243,13 @@ async fn write_verified_provider_nar(
     result.map(|()| ProviderNarOutcome::Complete)
 }
 
-/// Shared streaming verifier for peer NARs. It bounds bytes, hashes the raw
-/// decoded stream, and withholds the tail until identity verification passes.
-/// Callers keep their transport-specific decoding and can choose when headers
-/// commit by calling `commit_headers` (mDNS commits after its HTTP status).
-struct VerifiedNarWriter<'a> {
-    stream: &'a mut TcpStream,
+/// Shared streaming verifier for peer and local NARs. It bounds bytes, hashes
+/// the raw decoded stream, and withholds the tail until identity verification
+/// passes. Callers keep their transport-specific decoding and can choose when
+/// headers commit by calling `commit_headers` (mDNS commits after its HTTP
+/// status).
+struct VerifiedNarWriter<'a, W = TcpStream> {
+    stream: &'a mut W,
     identity: NarIdentity,
     timeout: Duration,
     keep_alive: bool,
@@ -4261,13 +4259,8 @@ struct VerifiedNarWriter<'a> {
     withheld: Vec<u8>,
 }
 
-impl<'a> VerifiedNarWriter<'a> {
-    fn new(
-        stream: &'a mut TcpStream,
-        identity: NarIdentity,
-        timeout: Duration,
-        keep_alive: bool,
-    ) -> Self {
+impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
+    fn new(stream: &'a mut W, identity: NarIdentity, timeout: Duration, keep_alive: bool) -> Self {
         Self {
             stream,
             identity,
@@ -4341,44 +4334,29 @@ async fn write_verified_local_nar(
     stream: &mut TcpStream,
     keep_alive: bool,
 ) -> Result<bool, String> {
-    write_nar_headers_conn(stream, identity.size().get(), keep_alive).await?;
-    let mut received = 0u64;
-    let mut hasher = Sha256::new();
+    let mut verifier = VerifiedNarWriter::new(stream, identity, timeout, keep_alive);
+    verifier
+        .commit_headers()
+        .await
+        .map_err(|error| error.to_string())?;
     let mut buffer = vec![0; NAR_CHUNK];
-    let mut withheld = Vec::with_capacity(NAR_TAIL_BYTES * 2);
     loop {
         let count = tokio::task::block_in_place(|| body.read(&mut buffer))
             .map_err(|error| error.to_string())?;
         if count == 0 {
             break;
         }
-        received = received
-            .checked_add(count as u64)
-            .ok_or_else(|| "local NAR size overflow".to_owned())?;
-        if received > identity.size().get() {
-            return Ok(false);
-        }
-        hasher.update(&buffer[..count]);
-        withheld.extend_from_slice(&buffer[..count]);
-        let send_length = withheld.len().saturating_sub(NAR_TAIL_BYTES);
-        if send_length > 0 {
-            tokio::time::timeout(timeout, stream.write_all(&withheld[..send_length]))
-                .await
-                .map_err(|_| "loopback NAR write stalled".to_owned())?
-                .map_err(|error| error.to_string())?;
-            withheld.drain(..send_length);
+        match verifier.push(&buffer[..count]).await {
+            Ok(()) => {}
+            Err(error) if error.is_peer_failure() => return Ok(false),
+            Err(error) => return Err(error.to_string()),
         }
     }
-    if received != identity.size().get()
-        || NarHash::from_digest(hasher.finalize().into()) != identity.hash()
-    {
-        return Ok(false);
+    match verifier.finish().await {
+        Ok(()) => Ok(true),
+        Err(error) if error.is_peer_failure() => Ok(false),
+        Err(error) => Err(error.to_string()),
     }
-    tokio::time::timeout(timeout, stream.write_all(&withheld))
-        .await
-        .map_err(|_| "loopback NAR write stalled".to_owned())?
-        .map_err(|error| error.to_string())?;
-    Ok(true)
 }
 
 fn invalidate_route(routes: &Mutex<MeshRoutes>, path: &str) {
@@ -5174,8 +5152,8 @@ async fn write_method_not_allowed(stream: &mut TcpStream) -> Result<(), String> 
     .await
 }
 
-async fn write_nar_headers_conn(
-    stream: &mut TcpStream,
+async fn write_nar_headers_conn<W: AsyncWrite + Unpin>(
+    stream: &mut W,
     length: u64,
     keep_alive: bool,
 ) -> Result<(), String> {
@@ -5183,7 +5161,13 @@ async fn write_nar_headers_conn(
     let header = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/x-nix-nar\r\ncontent-length: {length}\r\nconnection: {connection}\r\n\r\n"
     );
-    write_substituter_bytes(stream, header.as_bytes()).await
+    tokio::time::timeout(
+        SUBSTITUTER_WRITE_TIMEOUT,
+        stream.write_all(header.as_bytes()),
+    )
+    .await
+    .map_err(|_| "loopback response write stalled".to_owned())?
+    .map_err(|error| error.to_string())
 }
 
 async fn write_substituter_bytes(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
@@ -7265,6 +7249,143 @@ mod tests {
         assert!(!should_invalidate_peer_route(
             &PeerTransferFailure::Downstream("client disconnected".to_owned())
         ));
+    }
+
+    #[test]
+    fn peer_lookup_misses_share_source_and_failure_mapping() {
+        use crate::cache::metrics::{PeerSubstituterOutcome, PeerSubstituterSource};
+
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Mesh, false),
+            PeerLookupResult::MeshMiss { failed: false }
+        ));
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Mesh, true),
+            PeerLookupResult::MeshMiss { failed: true }
+        ));
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Mdns, false),
+            PeerLookupResult::MdnsMiss { failed: false }
+        ));
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Mdns, true),
+            PeerLookupResult::MdnsMiss { failed: true }
+        ));
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Peerix, false),
+            PeerLookupResult::ExternalMiss {
+                source: PeerSubstituterSource::Peerix,
+                outcome: PeerSubstituterOutcome::Miss,
+            }
+        ));
+        assert!(matches!(
+            PeerLookupResult::miss(PeerSubstituterSource::Peerix, true),
+            PeerLookupResult::ExternalMiss {
+                source: PeerSubstituterSource::Peerix,
+                outcome: PeerSubstituterOutcome::Failure,
+            }
+        ));
+    }
+
+    #[derive(Default)]
+    struct FailOnTailWrite {
+        writes: usize,
+    }
+
+    impl AsyncWrite for FailOnTailWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.writes += 1;
+            if this.writes == 2 {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "loopback client disconnected at tail",
+                )))
+            } else {
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _context: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn mdns_downstream_failure_at_verified_finish_preserves_route_and_backoff() {
+        use crate::discovery::advertisement::{AdvertisedCache, SetupPage};
+
+        let bytes = b"small NAR held until verifier.finish";
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(bytes).into()),
+            (bytes.len() as u64).into(),
+        );
+        let fullname = "cache._http._tcp.local.".to_owned();
+        let route_path = "/nar/mdns-tail-failure".to_owned();
+        let cache = MdnsCache {
+            fullname: fullname.clone(),
+            cache: AdvertisedCache {
+                origin: "http://cache.local".parse().unwrap(),
+                setup: SetupPage::NotAdvertised,
+                addresses: Vec::new(),
+            },
+            allow_loopback_for_test: false,
+        };
+        let routes = Mutex::new(MeshRoutes::default());
+        let now = Instant::now();
+        locked(&routes).insert(
+            route_path.clone(),
+            MeshNarRoute {
+                provider: NarProvider::Mdns(cache.clone()),
+                upstream_url: "http://cache.local/nar/object".to_owned(),
+                identity,
+                representation: NarRepresentation::Raw(identity),
+                external_fallbacks: Vec::new(),
+            },
+            now,
+        );
+        let catalog = MdnsCatalog::new(
+            Arc::new(Mutex::new(BTreeSet::new())),
+            None,
+            "127.0.0.1:9740".parse().unwrap(),
+            false,
+        );
+
+        let mut downstream = FailOnTailWrite::default();
+        let mut verifier =
+            VerifiedNarWriter::new(&mut downstream, identity, Duration::from_secs(1), false);
+        verifier.commit_headers().await.unwrap();
+        verifier.push(bytes).await.unwrap();
+        let error = verifier
+            .finish()
+            .await
+            .expect_err("downstream tail write should fail");
+        assert!(matches!(&error, PeerTransferFailure::Downstream(_)));
+
+        assert!(!invalidate_mdns_transfer_error(
+            &catalog,
+            &routes,
+            &fullname,
+            &route_path,
+            &error,
+            Instant::now(),
+        ));
+        assert!(locked(&routes).get(&route_path, Instant::now()).is_some());
+        assert!(!locked(&catalog.backoff).contains_key(&fullname));
     }
 
     #[test]
