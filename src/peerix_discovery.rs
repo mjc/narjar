@@ -294,6 +294,9 @@ impl PeerProvider for Provider {
         Box::pin(async move {
             let query = hash.as_str().to_owned();
             let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let endpoint_probes =
+                Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES));
             let mut sources = tokio::task::JoinSet::new();
             let static_peers = self
                 .endpoint_ids
@@ -309,8 +312,19 @@ impl PeerProvider for Provider {
                 let query = query.clone();
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
+                let cancelled = Arc::clone(&cancelled);
+                let endpoint_probes = Arc::clone(&endpoint_probes);
                 sources.spawn(async move {
-                    emit_peerix_endpoint_hits(endpoint, static_peers, query, sender, emitted).await;
+                    emit_peerix_endpoint_hits(
+                        endpoint,
+                        static_peers,
+                        query,
+                        sender,
+                        emitted,
+                        endpoint_probes,
+                        cancelled,
+                    )
+                    .await;
                 });
             }
             if !self.trackers.is_empty() {
@@ -320,6 +334,8 @@ impl PeerProvider for Provider {
                 let query = query.clone();
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
+                let cancelled = Arc::clone(&cancelled);
+                let endpoint_probes = Arc::clone(&endpoint_probes);
                 sources.spawn(async move {
                     let deadline = tokio::time::Instant::now() + timeout;
                     let tracker_query = query.clone();
@@ -341,10 +357,15 @@ impl PeerProvider for Provider {
                         return;
                     }
                     let (peer_sender, mut peer_receiver) = tokio::sync::mpsc::channel(1);
+                    let discovery_cancelled = Arc::clone(&cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         tracker_peers_stream(&trackers, &tracker_query, remaining, |peers| {
-                            let _ = peer_sender.blocking_send(peers);
+                            let sent = peer_sender.blocking_send(peers).is_ok();
+                            if !sent {
+                                discovery_cancelled.store(true, Ordering::Release);
+                            }
+                            sent
                         })
                     });
                     let mut probes = tokio::task::JoinSet::new();
@@ -353,9 +374,19 @@ impl PeerProvider for Provider {
                         let query = query.clone();
                         let sender = sender.clone();
                         let emitted = Arc::clone(&emitted);
+                        let cancelled = Arc::clone(&cancelled);
+                        let endpoint_probes = Arc::clone(&endpoint_probes);
                         probes.spawn(async move {
-                            emit_peerix_endpoint_hits(endpoint, peers, query, sender, emitted)
-                                .await;
+                            emit_peerix_endpoint_hits(
+                                endpoint,
+                                peers,
+                                query,
+                                sender,
+                                emitted,
+                                endpoint_probes,
+                                cancelled,
+                            )
+                            .await;
                         });
                     }
                     while probes.join_next().await.is_some() {}
@@ -369,6 +400,7 @@ impl PeerProvider for Provider {
                 let timeout = self.timeout;
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
+                let cancelled = Arc::clone(&cancelled);
                 sources.spawn(async move {
                     let deadline = tokio::time::Instant::now() + timeout;
                     let permit = match blocking_discovery_permit(
@@ -389,16 +421,24 @@ impl PeerProvider for Provider {
                         return;
                     }
                     let (hit_sender, mut hit_receiver) = tokio::sync::mpsc::channel(1);
+                    let discovery_cancelled = Arc::clone(&cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         lan_hits_stream(&hash, remaining, |hit| {
-                            let _ = hit_sender.blocking_send(hit);
+                            let sent = hit_sender.blocking_send(hit).is_ok();
+                            if !sent {
+                                discovery_cancelled.store(true, Ordering::Release);
+                            }
+                            sent
                         })
                     });
                     while let Some(hit) = hit_receiver.recv().await {
-                        if emitted.fetch_add(1, Ordering::Relaxed) < MAX_PEER_PROVIDER_CANDIDATES
-                            && sender.send(PeerProviderCandidate::Hit(hit)).await.is_err()
-                        {
+                        if emitted.fetch_add(1, Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
+                            cancelled.store(true, Ordering::Release);
+                            break;
+                        }
+                        if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                            cancelled.store(true, Ordering::Release);
                             break;
                         }
                     }
@@ -420,27 +460,41 @@ async fn emit_peerix_endpoint_hits(
     query: String,
     sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
     emitted: Arc<std::sync::atomic::AtomicUsize>,
+    permits: Arc<tokio::sync::Semaphore>,
+    cancelled: Arc<AtomicBool>,
 ) {
     let mut peers = peers.into_iter();
     let mut pending = tokio::task::JoinSet::new();
     loop {
-        if emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
+        if cancelled.load(Ordering::Acquire)
+            || emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES
+        {
             break;
         }
         while pending.len() < MAX_PARALLEL_ENDPOINT_PROBES {
             let Some(addr) = peers.next() else { break };
             let endpoint = Arc::clone(&endpoint);
             let query = query.clone();
+            let permits = Arc::clone(&permits);
+            let cancelled = Arc::clone(&cancelled);
             pending.spawn(async move {
-                let result = endpoint.fetch_narinfo(&addr, &query).await;
-                (addr, endpoint, query, result)
+                let permit = permits.acquire_owned().await.ok()?;
+                if cancelled.load(Ordering::Acquire) {
+                    return None;
+                }
+                let result = tokio::select! {
+                    result = endpoint.fetch_narinfo(&addr, &query) => result,
+                    _ = wait_for_cancel(&cancelled) => return None,
+                };
+                drop(permit);
+                Some((addr, endpoint, query, result))
             });
         }
         let Some(result) = pending.join_next().await else {
             break;
         };
         match result {
-            Ok((addr, endpoint, query, Ok(Some(narinfo)))) => {
+            Ok(Some((addr, endpoint, query, Ok(Some(narinfo))))) => {
                 if emitted.fetch_add(1, Ordering::Relaxed) < MAX_PEER_PROVIDER_CANDIDATES {
                     let hit = PeerProviderHit {
                         narinfo,
@@ -451,15 +505,23 @@ async fn emit_peerix_endpoint_hits(
                         }),
                     };
                     if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+                        cancelled.store(true, Ordering::Release);
                         break;
                     }
                 }
             }
-            Ok((_, _, _, Ok(None))) => {}
-            Ok((_, _, _, Err(_))) | Err(_) => {
+            Ok(Some((_, _, _, Ok(None)))) => {}
+            Ok(Some((_, _, _, Err(_)))) | Err(_) => {
                 let _ = sender.send(PeerProviderCandidate::Failure).await;
             }
+            Ok(None) => break,
         }
+    }
+}
+
+async fn wait_for_cancel(cancelled: &AtomicBool) {
+    while !cancelled.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -561,14 +623,17 @@ fn lan_lookup(hash: &StoreHash, timeout: Duration) -> Result<Option<PeerProvider
 
 fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>, String> {
     let mut hits = Vec::new();
-    lan_hits_stream(hash, timeout, |hit| hits.push(hit))?;
+    lan_hits_stream(hash, timeout, |hit| {
+        hits.push(hit);
+        true
+    })?;
     Ok(hits)
 }
 
 fn lan_hits_stream(
     hash: &StoreHash,
     timeout: Duration,
-    mut on_hit: impl FnMut(PeerProviderHit),
+    mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     lan_hits_stream_with(
         hash,
@@ -585,10 +650,12 @@ fn lan_hits_stream_with(
     hash: &StoreHash,
     timeout: Duration,
     discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
-    mut on_hit: impl FnMut(PeerProviderHit),
+    mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_error = None;
+    let mut emitted_hit = false;
+    let cancelled = Arc::new(AtomicBool::new(false));
     let mut active = 0;
     let (sender, receiver) = mpsc::channel();
     let peers = discover()?;
@@ -599,9 +666,13 @@ fn lan_hits_stream_with(
             let hash = hash.clone();
             let sender = sender.clone();
             let deadline = deadline;
+            let cancelled = Arc::clone(&cancelled);
             let pool = LAN_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
             active += 1;
             thread::spawn(move || {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let Some(_permit) = pool.acquire_until(deadline) else {
                     let _ = sender.send(Err("peerix LAN probe admission deadline expired".into()));
                     return;
@@ -623,16 +694,26 @@ fn lan_hits_stream_with(
             break;
         }
         match receiver.recv_timeout(remaining) {
-            Ok(Ok(Some(hit))) => on_hit(hit),
+            Ok(Ok(Some(hit))) => {
+                emitted_hit = true;
+                if !on_hit(hit) {
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+            }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => break,
         }
         active -= 1;
     }
-    match last_error {
-        Some(error) => Err(error),
-        None => Ok(()),
+    if emitted_hit {
+        Ok(())
+    } else {
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -825,6 +906,7 @@ fn tracker_peers(
     let mut by_id = std::collections::BTreeMap::new();
     tracker_peers_stream(trackers, hash, timeout, |peers| {
         by_id.extend(peers.into_iter().map(|addr| (addr.id.to_string(), addr)));
+        true
     })?;
     Ok(by_id.into_values().collect())
 }
@@ -833,7 +915,7 @@ fn tracker_peers_stream(
     trackers: &[HttpUrl],
     hash: &str,
     timeout: Duration,
-    mut on_peers: impl FnMut(Vec<EndpointAddr>),
+    mut on_peers: impl FnMut(Vec<EndpointAddr>) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_error = None;
@@ -855,7 +937,9 @@ fn tracker_peers_stream(
         match receiver.recv_timeout(remaining) {
             Ok(Ok(peers)) => {
                 succeeded = true;
-                on_peers(peers);
+                if !on_peers(peers) {
+                    return Ok(());
+                }
             }
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => break,
@@ -1155,6 +1239,7 @@ mod tests {
                 Duration::from_millis(500),
                 |peers| {
                     sender.send(peers).unwrap();
+                    true
                 },
             )
             .unwrap();
@@ -1218,6 +1303,36 @@ mod tests {
                 .is_none()
         );
         assert!(started.elapsed() < Duration::from_millis(150));
+    }
+
+    #[test]
+    fn concurrent_tracker_batches_share_one_probe_limit() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES));
+            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut tasks = tokio::task::JoinSet::new();
+            for _batch in 0..5 {
+                for _probe in 0..MAX_PARALLEL_ENDPOINT_PROBES {
+                    let permits = Arc::clone(&permits);
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    tasks.spawn(async move {
+                        let _permit = permits.acquire_owned().await.unwrap();
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }
+            while tasks.join_next().await.is_some() {}
+            assert_eq!(peak.load(Ordering::SeqCst), MAX_PARALLEL_ENDPOINT_PROBES);
+        });
     }
 
     #[test]
@@ -1462,7 +1577,7 @@ mod tests {
                 &hash,
                 Duration::from_millis(700),
                 || discover_lan_peers_on(&hash, Duration::from_millis(350), target),
-                |hit| sender.send(hit).unwrap(),
+                |hit| sender.send(hit).is_ok(),
             )
         });
         let hit = receiver.recv_timeout(Duration::from_millis(600)).unwrap();
@@ -1471,5 +1586,118 @@ mod tests {
         responder.join().unwrap();
         stalled_worker.join().unwrap();
         healthy_worker.join().unwrap();
+    }
+
+    #[test]
+    fn provider_discover_streams_a_real_hit_and_finishes_after_receiver_closes() {
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let basename = format!("{}-package", hash.as_str());
+        let store_path = root.path().join(&basename);
+        std::fs::write(&store_path, b"peerix discovery integration").unwrap();
+        let (digest, nar_size) = crate::push::hash_store_nar(&store_path).unwrap();
+        let identity =
+            crate::cache::object::NarIdentity::new(NarHash::from_digest(digest), nar_size.into());
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{basename}"),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let share = ShareIndex::new(crate::peer_share::PeerShareSettings {
+            store_root: root.path().to_path_buf(),
+            upstream: "https://cache.nixos.org".parse().unwrap(),
+            publish_all: false,
+            signing_key: None,
+            state_dir: None,
+            refresh_interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(1),
+        });
+        share.insert_offered_for_test(hash, narinfo);
+        let remote_state = tempfile::tempdir().unwrap();
+        let remote = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: remote_state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(2),
+                    lan_discovery: false,
+                },
+                Some(Arc::new(share)),
+            )
+            .unwrap(),
+        );
+        let client_state = tempfile::tempdir().unwrap();
+        let client = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: client_state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(2),
+                    lan_discovery: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let tracker_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tracker_address = tracker_listener.local_addr().unwrap();
+        let peer_id = remote.id().to_string();
+        let direct_addrs: Vec<_> = remote.addr().ip_addrs().map(ToString::to_string).collect();
+        assert!(!direct_addrs.is_empty());
+        let tracker_worker = thread::spawn(move || {
+            use std::io::{Read, Write};
+            for body in [
+                json!({"providers": [{"peer_id": peer_id}]}),
+                json!({"peers": [{"peer_id": peer_id, "node_id": peer_id, "direct_addrs": direct_addrs}]}),
+            ] {
+                let (mut stream, _) = tracker_listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request);
+                let body = serde_json::to_vec(&body).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        let provider = Arc::new(Provider {
+            endpoint: client,
+            trackers: vec![format!("http://{tracker_address}").parse().unwrap()],
+            endpoint_ids: Vec::new(),
+            timeout: Duration::from_secs(2),
+            lan: false,
+            _registration: None,
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+            let discover = tokio::spawn(async move { provider.discover(&hash, sender).await });
+            let candidate = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .expect("discover streams without waiting for its source task")
+                .expect("real peer hit");
+            let PeerProviderCandidate::Hit(hit) = candidate else {
+                panic!("expected a peer hit candidate");
+            };
+            assert!(!hit.narinfo.is_empty());
+            drop(receiver);
+            tokio::time::timeout(Duration::from_secs(2), discover)
+                .await
+                .expect("discovery exits after the receiver closes")
+                .unwrap()
+                .unwrap();
+        });
+        tracker_worker.join().unwrap();
     }
 }
