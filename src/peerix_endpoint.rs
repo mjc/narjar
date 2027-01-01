@@ -149,7 +149,9 @@ impl PeerEndpoint {
         let close_result = if remaining.is_zero() {
             Err("peerix endpoint shutdown grace period expired".to_owned())
         } else {
-            match runtime.block_on(tokio::time::timeout(remaining, self.endpoint.close())) {
+            match runtime
+                .block_on(async { tokio::time::timeout(remaining, self.endpoint.close()).await })
+            {
                 Ok(()) => Ok(()),
                 Err(_) => Err("peerix endpoint close exceeded the shutdown deadline".to_owned()),
             }
@@ -512,7 +514,9 @@ impl Drop for PeerEndpoint {
                     let runtime = worker_runtime.lock().unwrap().take().unwrap();
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
-                        let _ = runtime.block_on(tokio::time::timeout(remaining, endpoint.close()));
+                        let _ = runtime.block_on(async {
+                            tokio::time::timeout(remaining, endpoint.close()).await
+                        });
                     }
                     runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
                 })
