@@ -1,7 +1,7 @@
 //! Peerix tracker and endpoint discovery for the loopback substituter.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     io::Read,
     net::{SocketAddr, UdpSocket},
     str::FromStr,
@@ -34,7 +34,13 @@ const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_MAX_PEERS: usize = 64;
 const LAN_PACKET_HEADER: usize = 5;
 const MAX_PARALLEL_ENDPOINT_PROBES: usize = 8;
-const MAX_BLOCKING_DISCOVERY: usize = 8;
+const MAX_BLOCKING_DISCOVERY_WORKERS: usize = 8;
+// Keep tracker and LAN workers isolated while bounding their combined pool.
+const MAX_TRACKER_DISCOVERY_WORKERS: usize = MAX_BLOCKING_DISCOVERY_WORKERS / 2;
+const MAX_LAN_DISCOVERY_WORKERS: usize = MAX_BLOCKING_DISCOVERY_WORKERS / 2;
+const PEERIX_DISCOVERY_CHANNEL_CAPACITY: usize = 1;
+// Match the batch lookup's bound while streaming static and tracker results.
+const MAX_PEERIX_ENDPOINT_ATTEMPTS: usize = MAX_PEER_PROVIDER_CANDIDATES;
 
 static TRACKER_DISCOVERY: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
     std::sync::OnceLock::new();
@@ -130,28 +136,26 @@ impl Drop for AdmissionPermit<'_> {
 
 async fn blocking_discovery_permit(
     lan: bool,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
-    let pool = if lan {
-        &LAN_DISCOVERY
+    let (pool, limit) = if lan {
+        (&LAN_DISCOVERY, MAX_LAN_DISCOVERY_WORKERS)
     } else {
-        &TRACKER_DISCOVERY
+        (&TRACKER_DISCOVERY, MAX_TRACKER_DISCOVERY_WORKERS)
     };
     blocking_discovery_permit_from(
-        Arc::clone(
-            pool.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_DISCOVERY / 2))),
-        ),
-        timeout,
+        Arc::clone(pool.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(limit)))),
+        deadline,
     )
     .await
 }
 
 async fn blocking_discovery_permit_from(
     semaphore: Arc<tokio::sync::Semaphore>,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
     let pool = semaphore.acquire_owned();
-    tokio::time::timeout(timeout, pool)
+    tokio::time::timeout_at(deadline, pool)
         .await
         .map_err(|_| "peerix discovery worker admission deadline expired".to_owned())?
         .map_err(|_| "peerix discovery worker pool closed".to_owned())
@@ -243,93 +247,30 @@ impl PeerProvider for Provider {
         hash: &'a StoreHash,
     ) -> PeerProviderFuture<'a, Vec<PeerProviderHit>> {
         Box::pin(async move {
-            let mut peers = BTreeSet::new();
-            for id in &self.endpoint_ids {
-                let endpoint_id = EndpointId::from_str(id)
-                    .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
-                peers.insert(EndpointAddr::new(endpoint_id));
-            }
-
-            // Keep tracker and LAN discovery independent so a stalled tracker
-            // never gates explicit IDs or a LAN response.
-            let tracker_hash = hash.as_str().to_owned();
-            let tracker_task = async {
-                let trackers = self.trackers.clone();
-                let timeout = self.timeout;
-                tokio::task::spawn_blocking(move || {
-                    tracker_peers(&trackers, &tracker_hash, timeout)
-                })
-                .await
-                .map_err(|error| format!("peerix tracker task failed: {error}"))?
-            };
-            let lan_task = async {
-                if !self.lan {
-                    return Ok(None);
-                }
-                let hash = *hash;
-                let timeout = self.timeout;
-                tokio::task::spawn_blocking(move || lan_lookup(&hash, timeout))
-                    .await
-                    .map_err(|error| format!("peerix LAN lookup task failed: {error}"))?
-            };
-            let (tracked, lan_hit) = tokio::join!(tracker_task, lan_task);
-            let tracker_failed = tracked.is_err();
-            if let Ok(tracked) = tracked {
-                peers.extend(tracked);
-            }
-            let lan_failed = lan_hit.is_err();
+            let (sender, mut receiver) =
+                tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
+            let mut discovery = self.discover(hash, sender);
+            let mut discovery_done = false;
+            let mut failed = false;
             let mut hits = Vec::new();
-            if let Ok(Some(hit)) = lan_hit {
-                hits.push(hit);
-            }
-            if peers.is_empty()
-                && hits.is_empty()
-                && ((!self.trackers.is_empty() && tracker_failed) || (self.lan && lan_failed))
-            {
-                return Err("peerix tracker and LAN discovery failed".to_owned());
-            }
-
-            let mut pending = tokio::task::JoinSet::new();
-            for addr in peers
-                .into_iter()
-                .take(MAX_PEER_PROVIDER_CANDIDATES.saturating_sub(hits.len()))
-            {
-                let endpoint = Arc::clone(&self.endpoint);
-                let query = hash.as_str().to_owned();
-                pending.spawn(async move {
-                    let body = endpoint.fetch_narinfo(&addr, &query).await?;
-                    Ok::<_, String>(body.map(|narinfo| PeerProviderHit {
-                        narinfo,
-                        fetcher: Arc::new(Fetcher::Iroh {
-                            endpoint,
-                            addr,
-                            query,
-                        }),
-                    }))
-                });
-            }
-            let mut peer_failed = false;
-            while let Some(result) = pending.join_next().await {
-                match result {
-                    Ok(Ok(Some(hit))) => {
-                        hits.push(hit);
-                        if hits.len() >= MAX_PEER_PROVIDER_CANDIDATES {
-                            pending.abort_all();
-                            break;
-                        }
+            loop {
+                tokio::select! {
+                    result = &mut discovery, if !discovery_done => {
+                        result?;
+                        discovery_done = true;
                     }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(_)) | Err(_) => peer_failed = true,
+                    candidate = receiver.recv() => match candidate {
+                        Some(PeerProviderCandidate::Hit(hit)) => hits.push(hit),
+                        Some(PeerProviderCandidate::Failure) => failed = true,
+                        None => break,
+                    }
                 }
             }
-            if hits.is_empty()
-                && ((!self.trackers.is_empty() && tracker_failed)
-                    || (self.lan && lan_failed)
-                    || peer_failed)
-            {
-                return Err("peerix candidate discovery or lookup failed".to_owned());
+            if hits.is_empty() && failed {
+                Err("peerix candidate discovery or lookup failed".to_owned())
+            } else {
+                Ok(hits)
             }
-            Ok(hits)
         })
     }
 
@@ -342,79 +283,90 @@ impl PeerProvider for Provider {
             let query = hash.as_str().to_owned();
             let emitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicBool::new(false));
+            let peer_cancelled = Arc::new(AtomicBool::new(false));
             let _cancellation_guard = DiscoveryCancellationGuard(Arc::clone(&cancelled));
-            let endpoint_probes =
-                Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES));
+            let deadline = tokio::time::Instant::now() + self.timeout;
             let mut sources = tokio::task::JoinSet::new();
-            let static_peers = self
-                .endpoint_ids
-                .iter()
-                .map(|id| {
-                    EndpointId::from_str(id)
-                        .map(EndpointAddr::new)
-                        .map_err(|error| format!("invalid peerix endpoint id: {error}"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if !static_peers.is_empty() {
+            let mut static_peers =
+                Vec::with_capacity(self.endpoint_ids.len().min(MAX_PEERIX_ENDPOINT_ATTEMPTS));
+            for id in self.endpoint_ids.iter().take(MAX_PEERIX_ENDPOINT_ATTEMPTS) {
+                let endpoint_id = EndpointId::from_str(id)
+                    .map_err(|error| format!("invalid peerix endpoint id: {error}"))?;
+                static_peers.push(EndpointAddr::new(endpoint_id));
+            }
+
+            let (peer_batch_sender, peer_batch_receiver) =
+                tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
+            if !static_peers.is_empty() || !self.trackers.is_empty() {
                 let endpoint = Arc::clone(&self.endpoint);
                 let query = query.clone();
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
                 let cancelled = Arc::clone(&cancelled);
-                let endpoint_probes = Arc::clone(&endpoint_probes);
+                let probe_peer_cancelled = Arc::clone(&peer_cancelled);
                 sources.spawn(async move {
                     emit_peerix_endpoint_hits(
                         endpoint,
-                        static_peers,
+                        peer_batch_receiver,
                         query,
                         sender,
                         emitted,
-                        endpoint_probes,
+                        probe_peer_cancelled,
                         cancelled,
+                        deadline,
                     )
                     .await;
                 });
+                if !static_peers.is_empty() && peer_batch_sender.send(static_peers).await.is_err() {
+                    peer_cancelled.store(true, Ordering::Release);
+                }
             }
             if !self.trackers.is_empty() {
                 let trackers = self.trackers.clone();
-                let timeout = self.timeout;
-                let endpoint = Arc::clone(&self.endpoint);
                 let query = query.clone();
                 let sender = sender.clone();
-                let emitted = Arc::clone(&emitted);
                 let cancelled = Arc::clone(&cancelled);
-                let endpoint_probes = Arc::clone(&endpoint_probes);
+                let peer_cancelled = Arc::clone(&peer_cancelled);
+                let peer_batch_sender = peer_batch_sender.clone();
                 sources.spawn(async move {
-                    let deadline = tokio::time::Instant::now() + timeout;
                     let tracker_query = query.clone();
-                    let permit = match blocking_discovery_permit(
-                        false,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await
-                    {
+                    let permit = tokio::select! {
+                        permit = blocking_discovery_permit(false, deadline) => permit,
+                        _ = sender.closed() => {
+                            cancelled.store(true, Ordering::Release);
+                            peer_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = wait_for_cancel(&cancelled) => {
+                            peer_cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = wait_for_cancel(&peer_cancelled) => return,
+                    };
+                    let permit = match permit {
                         Ok(permit) => permit,
                         Err(_) => {
                             let _ = sender.send(PeerProviderCandidate::Failure).await;
                             return;
                         }
                     };
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
+                    if deadline <= tokio::time::Instant::now() {
                         let _ = sender.send(PeerProviderCandidate::Failure).await;
                         return;
                     }
-                    let (peer_sender, mut peer_receiver) = tokio::sync::mpsc::channel(1);
-                    let discovery_cancelled = Arc::clone(&cancelled);
+                    let tracker_deadline = deadline.into_std();
+                    let (tracker_batch_sender, mut tracker_batch_receiver) =
+                        tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
+                    let discovery_cancelled = Arc::clone(&peer_cancelled);
                     let discovery = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        tracker_peers_stream(
+                        tracker_peers_stream_until(
                             &trackers,
                             &tracker_query,
-                            remaining,
+                            tracker_deadline,
                             Arc::clone(&discovery_cancelled),
                             |peers| {
-                                let sent = peer_sender.blocking_send(peers).is_ok();
+                                let sent = tracker_batch_sender.blocking_send(peers).is_ok();
                                 if !sent {
                                     discovery_cancelled.store(true, Ordering::Release);
                                 }
@@ -422,79 +374,62 @@ impl PeerProvider for Provider {
                             },
                         )
                     });
-                    let mut probes = tokio::task::JoinSet::new();
                     loop {
                         let peers = tokio::select! {
-                            peers = peer_receiver.recv() => peers,
+                            peers = tracker_batch_receiver.recv() => peers,
                             _ = sender.closed() => {
                                 cancelled.store(true, Ordering::Release);
+                                peer_cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                            _ = wait_for_cancel(&cancelled) => {
+                                peer_cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                            _ = wait_for_cancel(&peer_cancelled) => {
                                 break;
                             }
                         };
                         let Some(peers) = peers else { break };
-                        let endpoint = Arc::clone(&endpoint);
-                        let query = query.clone();
-                        let sender = sender.clone();
-                        let emitted = Arc::clone(&emitted);
-                        let cancelled = Arc::clone(&cancelled);
-                        let endpoint_probes = Arc::clone(&endpoint_probes);
-                        probes.spawn(async move {
-                            emit_peerix_endpoint_hits(
-                                endpoint,
-                                peers,
-                                query,
-                                sender,
-                                emitted,
-                                endpoint_probes,
-                                cancelled,
-                            )
-                            .await;
-                        });
+                        if peer_batch_sender.send(peers).await.is_err() {
+                            peer_cancelled.store(true, Ordering::Release);
+                            break;
+                        }
                     }
-                    drop(peer_receiver);
-                    while probes.join_next().await.is_some() {}
+                    drop(tracker_batch_receiver);
                     if !matches!(discovery.await, Ok(Ok(()))) {
                         let _ = sender.send(PeerProviderCandidate::Failure).await;
                     }
                 });
             }
+            drop(peer_batch_sender);
             if self.lan {
                 let hash = *hash;
-                let timeout = self.timeout;
                 let sender = sender.clone();
                 let emitted = Arc::clone(&emitted);
                 let cancelled = Arc::clone(&cancelled);
                 #[cfg(test)]
                 let test_hooks = self.discovery_test_hooks.clone();
                 sources.spawn(async move {
-                    let deadline = tokio::time::Instant::now() + timeout;
                     #[cfg(test)]
-                    let permit = {
+                    let permit_future = {
                         let semaphore =
                             test_hooks.as_ref().map(|hooks| Arc::clone(&hooks.lan_pool));
                         match semaphore {
-                            Some(semaphore) => {
-                                blocking_discovery_permit_from(
-                                    semaphore,
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                                )
-                                .await
-                            }
-                            None => {
-                                blocking_discovery_permit(
-                                    true,
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                                )
-                                .await
-                            }
+                            Some(semaphore) => blocking_discovery_permit_from(semaphore, deadline),
+                            None => blocking_discovery_permit(true, deadline),
                         }
                     };
                     #[cfg(not(test))]
-                    let permit = blocking_discovery_permit(
-                        true,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await;
+                    let permit_future = blocking_discovery_permit(true, deadline);
+                    let permit = tokio::select! {
+                        permit = permit_future => permit,
+                        _ = sender.closed() => {
+                            cancelled.store(true, Ordering::Release);
+                            return;
+                        }
+                        _ = wait_for_cancel(&cancelled) => return,
+                    };
                     let permit = match permit {
                         Ok(permit) => permit,
                         Err(_) => {
@@ -507,7 +442,8 @@ impl PeerProvider for Provider {
                         let _ = sender.send(PeerProviderCandidate::Failure).await;
                         return;
                     }
-                    let (hit_sender, mut hit_receiver) = tokio::sync::mpsc::channel(1);
+                    let (hit_sender, mut hit_receiver) =
+                        tokio::sync::mpsc::channel(PEERIX_DISCOVERY_CHANNEL_CAPACITY);
                     let discovery_cancelled = Arc::clone(&cancelled);
                     #[cfg(test)]
                     let lan_target = test_hooks.as_ref().map(|hooks| hooks.lan_target);
@@ -519,9 +455,9 @@ impl PeerProvider for Provider {
                         let entered = test_hooks.as_ref().map(|hooks| hooks.lan_entered.clone());
                         #[cfg(not(test))]
                         let entered: Option<mpsc::Sender<()>> = None;
-                        lan_hits_stream_observed(
+                        lan_hits_stream_observed_until(
                             &hash,
-                            remaining,
+                            deadline.into_std(),
                             Arc::clone(&discovery_cancelled),
                             lan_target,
                             move || {
@@ -545,14 +481,10 @@ impl PeerProvider for Provider {
                                 cancelled.store(true, Ordering::Release);
                                 break;
                             }
+                            _ = wait_for_cancel(&cancelled) => break,
                         };
                         let Some(hit) = hit else { break };
-                        if emitted.fetch_add(1, Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES {
-                            cancelled.store(true, Ordering::Release);
-                            break;
-                        }
-                        if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
-                            cancelled.store(true, Ordering::Release);
+                        if !emit_discovery_hit(&sender, hit, &emitted, &cancelled).await {
                             break;
                         }
                     }
@@ -571,66 +503,141 @@ impl PeerProvider for Provider {
 
 async fn emit_peerix_endpoint_hits(
     endpoint: Arc<PeerEndpoint>,
-    peers: Vec<EndpointAddr>,
+    mut peer_batches: tokio::sync::mpsc::Receiver<Vec<EndpointAddr>>,
     query: String,
     sender: tokio::sync::mpsc::Sender<PeerProviderCandidate>,
     emitted: Arc<std::sync::atomic::AtomicUsize>,
-    permits: Arc<tokio::sync::Semaphore>,
+    peer_cancelled: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    deadline: tokio::time::Instant,
 ) {
-    let mut peers = peers.into_iter();
+    let mut peers = VecDeque::new();
+    let mut seen = BTreeSet::new();
     let mut pending = tokio::task::JoinSet::new();
+    let mut peer_batches_closed = false;
     loop {
         if cancelled.load(Ordering::Acquire)
             || emitted.load(Ordering::Relaxed) >= MAX_PEER_PROVIDER_CANDIDATES
+            || tokio::time::Instant::now() >= deadline
         {
+            peer_cancelled.store(true, Ordering::Release);
             break;
         }
-        while pending.len() < MAX_PARALLEL_ENDPOINT_PROBES {
-            let Some(addr) = peers.next() else { break };
+        while pending.len() < MAX_PARALLEL_ENDPOINT_PROBES && !peers.is_empty() {
+            let Some(addr) = peers.pop_front() else {
+                break;
+            };
             let endpoint = Arc::clone(&endpoint);
             let query = query.clone();
-            let permits = Arc::clone(&permits);
             let cancelled = Arc::clone(&cancelled);
             pending.spawn(async move {
-                let permit = permits.acquire_owned().await.ok()?;
-                if cancelled.load(Ordering::Acquire) {
-                    return None;
-                }
                 let result = tokio::select! {
-                    result = endpoint.fetch_narinfo(&addr, &query) => result,
+                    result = tokio::time::timeout_at(deadline, endpoint.fetch_narinfo(&addr, &query)) => {
+                        Some(result
+                            .map_err(|_| "peerix endpoint discovery deadline expired".to_owned())
+                            .and_then(|result| result))
+                    },
                     _ = wait_for_cancel(&cancelled) => return None,
                 };
-                drop(permit);
-                Some((addr, endpoint, query, result))
+                result.map(|result| (addr, endpoint, query, result))
             });
         }
-        let Some(result) = pending.join_next().await else {
+        if pending.is_empty() && peer_batches_closed && peers.is_empty() {
             break;
-        };
-        match result {
-            Ok(Some((addr, endpoint, query, Ok(Some(narinfo))))) => {
-                if emitted.fetch_add(1, Ordering::Relaxed) < MAX_PEER_PROVIDER_CANDIDATES {
-                    let hit = PeerProviderHit {
-                        narinfo,
-                        fetcher: Arc::new(Fetcher::Iroh {
-                            endpoint,
-                            addr,
-                            query,
-                        }),
-                    };
-                    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
-                        cancelled.store(true, Ordering::Release);
-                        break;
-                    }
+        }
+        if seen.len() >= MAX_PEERIX_ENDPOINT_ATTEMPTS && peers.is_empty() && pending.is_empty() {
+            peer_cancelled.store(true, Ordering::Release);
+            break;
+        }
+        tokio::select! {
+            batch = peer_batches.recv(), if !peer_batches_closed && seen.len() < MAX_PEERIX_ENDPOINT_ATTEMPTS => {
+                match batch {
+                    Some(batch) => enqueue_peerix_endpoints(batch, &mut seen, &mut peers),
+                    None => peer_batches_closed = true,
                 }
             }
-            Ok(Some((_, _, _, Ok(None)))) => {}
-            Ok(Some((_, _, _, Err(_)))) | Err(_) => {
-                let _ = sender.send(PeerProviderCandidate::Failure).await;
+            result = pending.join_next(), if !pending.is_empty() => {
+                match result {
+                    Some(Ok(Some((addr, endpoint, query, Ok(Some(narinfo)))))) => {
+                        let hit = PeerProviderHit {
+                            narinfo,
+                            fetcher: Arc::new(Fetcher::Iroh {
+                                endpoint,
+                                addr,
+                                query,
+                            }),
+                        };
+                        if !emit_discovery_hit(&sender, hit, &emitted, &cancelled).await {
+                            peer_cancelled.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Some(Ok(Some((_, _, _, Ok(None))))) => {}
+                    Some(Ok(Some((_, _, _, Err(_))))) | Some(Err(_)) => {
+                        let _ = sender.send(PeerProviderCandidate::Failure).await;
+                    }
+                    Some(Ok(None)) | None => {}
+                }
             }
-            Ok(None) => break,
+            _ = sender.closed() => {
+                cancelled.store(true, Ordering::Release);
+                peer_cancelled.store(true, Ordering::Release);
+                break;
+            }
+            _ = wait_for_cancel(&cancelled) => {
+                peer_cancelled.store(true, Ordering::Release);
+                break;
+            }
+            _ = wait_for_cancel(&peer_cancelled) => break,
+            _ = tokio::time::sleep_until(deadline) => {
+                peer_cancelled.store(true, Ordering::Release);
+                break;
+            }
         }
+    }
+}
+
+fn enqueue_peerix_endpoints(
+    batch: Vec<EndpointAddr>,
+    seen: &mut BTreeSet<EndpointAddr>,
+    pending: &mut VecDeque<EndpointAddr>,
+) {
+    for addr in batch {
+        if seen.len() >= MAX_PEERIX_ENDPOINT_ATTEMPTS {
+            break;
+        }
+        if seen.insert(addr.clone()) {
+            pending.push_back(addr);
+        }
+    }
+}
+
+fn reserve_discovery_candidate(emitted: &std::sync::atomic::AtomicUsize) -> bool {
+    emitted
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_PEER_PROVIDER_CANDIDATES).then_some(count + 1)
+        })
+        .is_ok()
+}
+
+async fn emit_discovery_hit(
+    sender: &tokio::sync::mpsc::Sender<PeerProviderCandidate>,
+    hit: PeerProviderHit,
+    emitted: &std::sync::atomic::AtomicUsize,
+    cancelled: &AtomicBool,
+) -> bool {
+    if !reserve_discovery_candidate(emitted) {
+        cancelled.store(true, Ordering::Release);
+        return false;
+    }
+    if sender.send(PeerProviderCandidate::Hit(hit)).await.is_err() {
+        cancelled.store(true, Ordering::Release);
+        false
+    } else {
+        if emitted.load(Ordering::Acquire) >= MAX_PEER_PROVIDER_CANDIDATES {
+            cancelled.store(true, Ordering::Release);
+        }
+        true
     }
 }
 
@@ -732,71 +739,65 @@ impl PeerNarFetcher for Fetcher {
     }
 }
 
-fn lan_lookup(hash: &StoreHash, timeout: Duration) -> Result<Option<PeerProviderHit>, String> {
-    Ok(lan_hits(hash, timeout)?.into_iter().next())
-}
-
-fn lan_hits(hash: &StoreHash, timeout: Duration) -> Result<Vec<PeerProviderHit>, String> {
-    let mut hits = Vec::new();
-    lan_hits_stream(hash, timeout, Arc::new(AtomicBool::new(false)), |hit| {
-        hits.push(hit);
-        true
-    })?;
-    Ok(hits)
-}
-
-fn lan_hits_stream(
+fn lan_hits_stream_observed_until(
     hash: &StoreHash,
-    timeout: Duration,
-    cancelled: Arc<AtomicBool>,
-    on_hit: impl FnMut(PeerProviderHit) -> bool,
-) -> Result<(), String> {
-    lan_hits_stream_observed(hash, timeout, cancelled, None, || {}, on_hit)
-}
-
-fn lan_hits_stream_observed(
-    hash: &StoreHash,
-    timeout: Duration,
+    deadline: Instant,
     cancelled: Arc<AtomicBool>,
     target: Option<SocketAddr>,
     on_receive_loop: impl FnOnce() + Send + 'static,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
     let discover_cancelled = Arc::clone(&cancelled);
-    lan_hits_stream_with(
+    let now = Instant::now();
+    let discovery_deadline = now + deadline.saturating_duration_since(now) / 2;
+    lan_hits_stream_until(
         hash,
-        timeout,
-        move || {
-            let discovery_timeout = timeout / 2;
-            match target {
-                Some(target) => discover_lan_peers_on_observed(
-                    hash,
-                    discovery_timeout,
-                    target,
-                    &discover_cancelled,
-                    on_receive_loop,
-                ),
-                None => discover_lan_peers_observed(
-                    hash,
-                    discovery_timeout,
-                    &discover_cancelled,
-                    on_receive_loop,
-                ),
-            }
+        deadline,
+        move || match target {
+            Some(target) => discover_lan_peers_on_deadline(
+                hash,
+                discovery_deadline,
+                target,
+                &discover_cancelled,
+                on_receive_loop,
+            ),
+            None => discover_lan_peers_on_deadline(
+                hash,
+                discovery_deadline,
+                SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
+                &discover_cancelled,
+                on_receive_loop,
+            ),
         },
         cancelled,
         &mut on_hit,
     )
 }
 
+#[cfg(test)]
 fn lan_hits_stream_with(
     hash: &StoreHash,
     timeout: Duration,
     discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
     cancelled: Arc<AtomicBool>,
+    on_hit: impl FnMut(PeerProviderHit) -> bool,
+) -> Result<(), String> {
+    lan_hits_stream_until(hash, Instant::now() + timeout, discover, cancelled, on_hit)
+}
+
+fn lan_hits_stream_until(
+    hash: &StoreHash,
+    deadline: Instant,
+    discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    cancelled: Arc<AtomicBool>,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    if deadline <= Instant::now() {
+        return Err("peerix LAN discovery deadline expired".to_owned());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let mut last_error = None;
     let mut emitted_hit = false;
     let mut active = 0;
@@ -866,21 +867,6 @@ fn lan_hits_stream_with(
     }
 }
 
-fn discover_lan_peers_observed(
-    hash: &StoreHash,
-    timeout: Duration,
-    cancelled: &AtomicBool,
-    on_receive_loop: impl FnOnce(),
-) -> Result<Vec<SocketAddr>, String> {
-    discover_lan_peers_on_observed(
-        hash,
-        timeout,
-        SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
-        cancelled,
-        on_receive_loop,
-    )
-}
-
 #[cfg(test)]
 fn discover_lan_peers_on(
     hash: &StoreHash,
@@ -891,6 +877,7 @@ fn discover_lan_peers_on(
     discover_lan_peers_on_observed(hash, timeout, target, cancelled, || {})
 }
 
+#[cfg(test)]
 fn discover_lan_peers_on_observed(
     hash: &StoreHash,
     timeout: Duration,
@@ -898,6 +885,25 @@ fn discover_lan_peers_on_observed(
     cancelled: &AtomicBool,
     on_receive_loop: impl FnOnce(),
 ) -> Result<Vec<SocketAddr>, String> {
+    discover_lan_peers_on_deadline(
+        hash,
+        Instant::now() + timeout,
+        target,
+        cancelled,
+        on_receive_loop,
+    )
+}
+
+fn discover_lan_peers_on_deadline(
+    hash: &StoreHash,
+    deadline: Instant,
+    target: SocketAddr,
+    cancelled: &AtomicBool,
+    on_receive_loop: impl FnOnce(),
+) -> Result<Vec<SocketAddr>, String> {
+    if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
+        return Ok(Vec::new());
+    }
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
         .map_err(|error| format!("cannot open peerix LAN discovery socket: {error}"))?;
     socket
@@ -913,7 +919,6 @@ fn discover_lan_peers_on_observed(
         .map_err(|error| format!("cannot send peerix LAN discovery request: {error}"))?;
 
     on_receive_loop();
-    let deadline = Instant::now() + timeout;
     let mut peers = BTreeSet::new();
     let mut response = [0; LAN_PACKET_HEADER + 2];
     loop {
@@ -1068,6 +1073,7 @@ async fn fetch_http_nar(
         .map_err(|error| format!("peerix LAN transfer task failed: {error}"))?
 }
 
+#[cfg(test)]
 fn tracker_peers(
     trackers: &[HttpUrl],
     hash: &str,
@@ -1092,9 +1098,27 @@ fn tracker_peers_stream(
     hash: &str,
     timeout: Duration,
     cancelled: Arc<AtomicBool>,
+    on_peers: impl FnMut(Vec<EndpointAddr>) -> bool,
+) -> Result<(), String> {
+    tracker_peers_stream_until(
+        trackers,
+        hash,
+        Instant::now() + timeout,
+        cancelled,
+        on_peers,
+    )
+}
+
+fn tracker_peers_stream_until(
+    trackers: &[HttpUrl],
+    hash: &str,
+    deadline: Instant,
+    cancelled: Arc<AtomicBool>,
     mut on_peers: impl FnMut(Vec<EndpointAddr>) -> bool,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + timeout;
+    if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
+        return Ok(());
+    }
     let mut last_error = None;
     let mut succeeded = false;
     let (sender, receiver) = mpsc::channel();
@@ -1539,6 +1563,24 @@ mod tests {
     }
 
     #[test]
+    fn blocking_discovery_admission_respects_its_absolute_deadline() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+        let started = Instant::now();
+        let permit = runtime.block_on(blocking_discovery_permit_from(
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            deadline,
+        ));
+
+        assert!(permit.is_err());
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
     fn dropping_provider_discovery_releases_lan_worker_permit() {
         let state = tempfile::tempdir().unwrap();
         let endpoint = Arc::new(
@@ -1604,33 +1646,72 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_tracker_batches_share_one_probe_limit() {
+    fn peerix_endpoint_batches_deduplicate_and_cap_attempts() {
+        const ID: &str = "0c7c7b9f1f98f89e7cce1095efbb4d3868f3ff01145c4bfb52a90f5c7d0b3410";
+        let first = EndpointAddr::new(EndpointId::from_str(ID).unwrap())
+            .with_ip_addr(SocketAddr::from(([100, 64, 0, 1], 9722)));
+        let mut batch = vec![first.clone(), first.clone()];
+        batch.extend((2..=(MAX_PEERIX_ENDPOINT_ATTEMPTS + 1)).map(|index| {
+            EndpointAddr::new(EndpointId::from_str(ID).unwrap())
+                .with_ip_addr(SocketAddr::from(([100, 64, 0, index as u8], 9722)))
+        }));
+        let mut seen = BTreeSet::new();
+        let mut pending = VecDeque::new();
+
+        enqueue_peerix_endpoints(batch, &mut seen, &mut pending);
+
+        assert_eq!(seen.len(), MAX_PEERIX_ENDPOINT_ATTEMPTS);
+        assert_eq!(pending.len(), MAX_PEERIX_ENDPOINT_ATTEMPTS);
+        assert_eq!(pending.iter().filter(|addr| *addr == &first).count(), 1);
+    }
+
+    #[test]
+    fn peerix_candidate_reservation_stops_at_shared_limit() {
+        let emitted = std::sync::atomic::AtomicUsize::new(MAX_PEER_PROVIDER_CANDIDATES - 1);
+
+        assert!(reserve_discovery_candidate(&emitted));
+        assert!(!reserve_discovery_candidate(&emitted));
+        assert_eq!(
+            emitted.load(Ordering::Acquire),
+            MAX_PEER_PROVIDER_CANDIDATES
+        );
+    }
+
+    #[test]
+    fn empty_provider_batch_finishes_after_stream_closes() {
+        let state = tempfile::tempdir().unwrap();
+        let endpoint = Arc::new(
+            PeerEndpoint::start_local(
+                &crate::peerix_endpoint::EndpointSettings {
+                    state_dir: state.path().to_path_buf(),
+                    stall_timeout: Duration::from_secs(1),
+                    lan_discovery: false,
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let provider = Provider {
+            endpoint,
+            trackers: Vec::new(),
+            endpoint_ids: Vec::new(),
+            timeout: Duration::from_secs(1),
+            lan: false,
+            _registration: None,
+            discovery_test_hooks: None,
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(async {
-            let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_ENDPOINT_PROBES));
-            let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut tasks = tokio::task::JoinSet::new();
-            for _batch in 0..5 {
-                for _probe in 0..MAX_PARALLEL_ENDPOINT_PROBES {
-                    let permits = Arc::clone(&permits);
-                    let active = Arc::clone(&active);
-                    let peak = Arc::clone(&peak);
-                    tasks.spawn(async move {
-                        let _permit = permits.acquire_owned().await.unwrap();
-                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                        peak.fetch_max(now, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    });
-                }
-            }
-            while tasks.join_next().await.is_some() {}
-            assert_eq!(peak.load(Ordering::SeqCst), MAX_PARALLEL_ENDPOINT_PROBES);
-        });
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+
+        assert!(
+            runtime
+                .block_on(provider.lookup_candidates(&hash))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1928,7 +2009,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_discover_streams_a_real_hit_and_finishes_after_receiver_closes() {
+    fn provider_streams_and_collects_hits_through_shared_discovery() {
         let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
         let root = tempfile::tempdir().unwrap();
         let basename = format!("{}-package", hash.as_str());
@@ -1989,21 +2070,23 @@ mod tests {
         assert!(!direct_addrs.is_empty());
         let tracker_worker = thread::spawn(move || {
             use std::io::{Read, Write};
-            for body in [
-                json!({"providers": [{"peer_id": peer_id}]}),
-                json!({"peers": [{"peer_id": peer_id, "node_id": peer_id, "direct_addrs": direct_addrs}]}),
-            ] {
-                let (mut stream, _) = tracker_listener.accept().unwrap();
-                let mut request = [0; 2048];
-                let _ = stream.read(&mut request);
-                let body = serde_json::to_vec(&body).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                )
-                .unwrap();
-                stream.write_all(&body).unwrap();
+            for _lookup in 0..2 {
+                for body in [
+                    json!({"providers": [{"peer_id": peer_id.clone()}]}),
+                    json!({"peers": [{"peer_id": peer_id.clone(), "node_id": peer_id.clone(), "direct_addrs": direct_addrs.clone()}]}),
+                ] {
+                    let (mut stream, _) = tracker_listener.accept().unwrap();
+                    let mut request = [0; 2048];
+                    let _ = stream.read(&mut request);
+                    let body = serde_json::to_vec(&body).unwrap();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    stream.write_all(&body).unwrap();
+                }
             }
         });
         let provider = Arc::new(Provider {
@@ -2022,7 +2105,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async move {
             let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
-            let discover = tokio::spawn(async move { provider.discover(&hash, sender).await });
+            let discovery_provider = Arc::clone(&provider);
+            let discovery_hash = hash;
+            let discover =
+                tokio::spawn(
+                    async move { discovery_provider.discover(&discovery_hash, sender).await },
+                );
             let candidate = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
                 .await
                 .expect("discover streams without waiting for its source task")
@@ -2037,6 +2125,8 @@ mod tests {
                 .expect("discovery exits after the receiver closes")
                 .unwrap()
                 .unwrap();
+            let hits = provider.lookup_candidates(&hash).await.unwrap();
+            assert_eq!(hits.len(), 1, "batch lookup collects the streamed peer hit");
         });
         tracker_worker.join().unwrap();
     }
