@@ -3150,6 +3150,7 @@ async fn lookup_external_provider(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn retain_external_alternates(
     mut discovery: PeerProviderFuture<'static, ()>,
     mut receiver: tokio::sync::mpsc::Receiver<PeerProviderCandidate>,

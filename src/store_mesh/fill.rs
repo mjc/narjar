@@ -40,12 +40,14 @@ impl Drop for FillPermit {
     }
 }
 
+#[cfg(test)]
 struct WaitRegistration {
     gate: Arc<FillGate>,
     hash: StoreHash,
     armed: bool,
 }
 
+#[cfg(test)]
 impl Drop for WaitRegistration {
     fn drop(&mut self) {
         if self.armed {
@@ -55,6 +57,7 @@ impl Drop for WaitRegistration {
 }
 
 impl FillGate {
+    #[cfg(test)]
     pub(super) async fn lock(self: &Arc<Self>, hash: StoreHash) -> FillPermit {
         let lock = {
             let mut entries = locked(&self.entries);
@@ -164,6 +167,7 @@ impl From<&str> for FillError {
 }
 
 impl PeerFill {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn publish(
         &self,
         state: &MeshState,
@@ -265,6 +269,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish_blocking(
     context: &FillContext,
     storage: &Storage,

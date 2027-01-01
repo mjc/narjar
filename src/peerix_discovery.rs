@@ -790,9 +790,8 @@ fn lan_hits_stream_with(
     loop {
         while active < MAX_PARALLEL_ENDPOINT_PROBES {
             let Some(peer) = next_peer.next() else { break };
-            let hash = hash.clone();
+            let hash = *hash;
             let sender = sender.clone();
-            let deadline = deadline;
             let cancelled = Arc::clone(&cancelled);
             let pool = LAN_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
             active += 1;
@@ -866,6 +865,7 @@ fn discover_lan_peers_observed(
     )
 }
 
+#[cfg(test)]
 fn discover_lan_peers_on(
     hash: &StoreHash,
     timeout: Duration,

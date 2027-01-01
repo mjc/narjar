@@ -75,11 +75,13 @@ impl<K: Ord + Clone> PeerBackoff<K> {
         self.record_failure_locked(&mut entries, peer, Instant::now(), None);
     }
 
+    #[cfg(test)]
     fn record_failure_at(&self, peer: K, now: Instant) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         self.record_failure_locked(&mut entries, peer, now, None);
     }
 
+    #[cfg(test)]
     fn record_failure_at_with_delay(&self, peer: K, now: Instant, delay: Duration) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         self.record_failure_locked(&mut entries, peer, now, Some(delay));
