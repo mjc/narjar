@@ -140,6 +140,7 @@ enum RetryAfter {
     Invalid,
 }
 
+#[cfg(test)]
 pub(super) fn retry_after_delay(value: &str) -> Option<Duration> {
     match retry_after_delay_at(value, SystemTime::now()) {
         RetryAfter::Delay(delay) => Some(delay),
