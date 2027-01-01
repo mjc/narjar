@@ -18,6 +18,8 @@ mod narinfo_signing;
 mod native_store;
 mod operator;
 #[cfg(unix)]
+mod peer_backoff;
+#[cfg(unix)]
 mod peer_share;
 #[cfg(unix)]
 mod peerix_discovery;

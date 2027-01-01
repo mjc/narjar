@@ -7,7 +7,6 @@
 //! a fallback, and tests bind loopback with that fallback removed.
 
 use std::{
-    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     net::SocketAddr,
@@ -15,10 +14,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use crate::{cache::storage::StoreHash, peer_share::ShareIndex};
+use crate::{cache::storage::StoreHash, peer_backoff::PeerBackoff, peer_share::ShareIndex};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{Connection, SendStream, presets},
@@ -40,6 +39,11 @@ const NAR_CHUNK: usize = 64 * 1024;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
+const ENDPOINT_RUNTIME_WORKERS: usize = 2;
+const LAN_HTTP_REQUEST_LIMIT: usize = 8 * 1024;
+const LAN_HTTP_MAX_CONNECTIONS: usize = 32;
+const STREAM_CHANNEL_CAPACITY: usize = 4;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointSettings {
@@ -48,18 +52,11 @@ pub(crate) struct EndpointSettings {
     pub(crate) lan_discovery: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-struct Backoff {
-    failures: u32,
-    until: Instant,
-}
-
 pub(crate) struct PeerEndpoint {
     runtime: Option<tokio::runtime::Runtime>,
     endpoint: Endpoint,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    backoff: Mutex<BTreeMap<EndpointId, Backoff>>,
+    backoff: PeerBackoff<EndpointId>,
     #[cfg_attr(not(test), allow(dead_code))]
     stall_timeout: Duration,
 }
@@ -200,7 +197,7 @@ impl PeerEndpoint {
         }
         let secret = SecretKey::from_bytes(&load_or_create_secret(&settings.state_dir)?);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(ENDPOINT_RUNTIME_WORKERS)
             .enable_io()
             .enable_time()
             .thread_name("narjar-peerix")
@@ -258,37 +255,21 @@ impl PeerEndpoint {
             runtime: Some(runtime),
             endpoint,
             shutdown: Some(shutdown),
-            backoff: Mutex::new(BTreeMap::new()),
+            backoff: PeerBackoff::default(),
             stall_timeout,
         })
     }
 
     fn is_backed_off(&self, id: EndpointId) -> bool {
-        self.backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .is_some_and(|backoff| Instant::now() < backoff.until)
+        self.backoff.is_backed_off(&id)
     }
 
     fn clear_backoff(&self, id: EndpointId) {
-        self.backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+        self.backoff.clear(&id);
     }
 
     fn record_failure(&self, id: EndpointId) {
-        let mut peers = self
-            .backoff
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let backoff = peers.entry(id).or_insert(Backoff {
-            failures: 0,
-            until: Instant::now(),
-        });
-        backoff.failures = backoff.failures.saturating_add(1);
-        backoff.until = Instant::now() + backoff_delay(backoff.failures);
+        self.backoff.record_failure(id);
     }
 }
 
@@ -298,7 +279,7 @@ async fn lan_http_accept(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     timeout: Duration,
 ) {
-    let permits = Arc::new(tokio::sync::Semaphore::new(32));
+    let permits = Arc::new(tokio::sync::Semaphore::new(LAN_HTTP_MAX_CONNECTIONS));
     loop {
         tokio::select! {
             changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { break },
@@ -328,7 +309,7 @@ async fn lan_http_request(
             .await
             .map_err(|_| "request stalled")?
             .map_err(|e| e.to_string())?;
-        if n == 0 || request.len() + n > 8192 {
+        if n == 0 || request.len() + n > LAN_HTTP_REQUEST_LIMIT {
             return Err("invalid LAN request".into());
         }
         request.extend_from_slice(&buf[..n]);
@@ -372,7 +353,7 @@ async fn lan_http_request(
         let header =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
         wait_for(timeout, "LAN headers", stream.write_all(header.as_bytes())).await?;
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
         let worker = tokio::task::spawn_blocking(move || {
             io::copy(&mut spool, &mut ChunkWriter { chunks: sender })
         });
@@ -448,15 +429,14 @@ impl Drop for PeerEndpoint {
             let endpoint = self.endpoint.clone();
             let runtime = Arc::new(Mutex::new(Some(runtime)));
             let worker_runtime = Arc::clone(&runtime);
-            let shutdown_timeout = Duration::from_secs(2);
             if thread::Builder::new()
                 .name("narjar-peerix-shutdown".into())
                 .spawn(move || {
                     let runtime = worker_runtime.lock().unwrap().take().unwrap();
                     runtime.block_on(async {
-                        let _ = tokio::time::timeout(shutdown_timeout, endpoint.close()).await;
+                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, endpoint.close()).await;
                     });
-                    runtime.shutdown_timeout(shutdown_timeout);
+                    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
                 })
                 .is_err()
             {
@@ -469,12 +449,6 @@ impl Drop for PeerEndpoint {
             }
         }
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn backoff_delay(failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(6);
-    Duration::from_secs(1_u64 << shift).min(Duration::from_secs(60))
 }
 
 fn load_or_create_secret(state_dir: &Path) -> Result<[u8; 32], String> {
@@ -696,7 +670,7 @@ async fn serve_nar(
     )
     .await?;
 
-    let (chunks, mut incoming) = tokio::sync::mpsc::channel(4);
+    let (chunks, mut incoming) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let body = tokio::task::spawn_blocking(move || {
         let mut writer = ChunkWriter { chunks };
         io::copy(&mut spool, &mut writer).map_err(|error| error.to_string())
@@ -1218,16 +1192,6 @@ mod tests {
             }
             runtime.block_on(serve).expect("server task");
         }
-    }
-
-    #[test]
-    fn backoff_grows_and_then_caps_at_one_minute() {
-        assert_eq!(backoff_delay(1), Duration::from_secs(1));
-        assert_eq!(backoff_delay(2), Duration::from_secs(2));
-        assert_eq!(backoff_delay(3), Duration::from_secs(4));
-        assert_eq!(backoff_delay(6), Duration::from_secs(32));
-        assert_eq!(backoff_delay(7), Duration::from_secs(60));
-        assert_eq!(backoff_delay(30), Duration::from_secs(60));
     }
 
     #[test]
