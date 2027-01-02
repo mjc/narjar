@@ -843,7 +843,7 @@ impl PeerNarFetcher for Fetcher {
     fn fetch_chunks<'a>(
         &'a self,
         identity: crate::cache::object::NarIdentity,
-        tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+        tx: tokio::sync::mpsc::Sender<Vec<bytes::Bytes>>,
         _timeout: Duration,
     ) -> PeerProviderFuture<'a, ()> {
         Box::pin(async move {

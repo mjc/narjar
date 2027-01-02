@@ -54,7 +54,6 @@ const QUIC_NAR_STREAM_CHUNK: usize = 128 * 1024;
 const QUIC_NAR_WITHHOLD_BYTES: usize = 64 * 1024;
 const FETCH_NAR_CHUNK_BATCH: usize = 64;
 const FETCH_NAR_COALESCE_MIN_BYTES: usize = 128 * 1024;
-const FETCH_NAR_COALESCE_CAP_BYTES: usize = 512 * 1024;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
@@ -563,11 +562,12 @@ impl PeerEndpoint {
         addr: &EndpointAddr,
         query: &str,
         expected: NarIdentity,
-        tx: tokio::sync::mpsc::Sender<Bytes>,
+        tx: tokio::sync::mpsc::Sender<Vec<Bytes>>,
     ) -> Result<(), String> {
         let mut sink: NarOutput<'_, tokio::io::Sink> = NarOutput::Chunks {
             tx,
-            buf: BytesMut::new(),
+            batch: Vec::new(),
+            batch_bytes: 0,
         };
         let attempt = fetch_nar_pooled(
             &self.endpoint,
@@ -1871,20 +1871,21 @@ enum NarOutput<'a, W: ?Sized> {
         hasher: Sha256,
     },
     Chunks {
-        tx: tokio::sync::mpsc::Sender<Bytes>,
-        buf: BytesMut,
+        tx: tokio::sync::mpsc::Sender<Vec<Bytes>>,
+        batch: Vec<Bytes>,
+        batch_bytes: usize,
     },
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
-    async fn send_bytes_chunk(
-        tx: &tokio::sync::mpsc::Sender<Bytes>,
-        chunk: Bytes,
+    async fn send_bytes_batch(
+        tx: &tokio::sync::mpsc::Sender<Vec<Bytes>>,
+        batch: Vec<Bytes>,
         peer_id: EndpointId,
         stall_timeout: Duration,
     ) -> Result<(), FetchFailure> {
-        tokio::time::timeout(stall_timeout, tx.send(chunk))
+        tokio::time::timeout(stall_timeout, tx.send(batch))
             .await
             .map_err(|_| {
                 FetchFailure::after_response(PeerFetchError::consumer(format!(
@@ -1920,20 +1921,22 @@ impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
                         )))
                     })
             }
-            Self::Chunks { tx, buf } => {
-                // Coalesce small QUIC packet payloads up to >= 128 KiB so
-                // VerifiedNarWriter hits its zero-shift fast path and mpsc
-                // wakeups drop sharply compared to forwarding 1.4 KiB datagrams.
-                if buf.is_empty() && chunk.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
-                    return Self::send_bytes_chunk(tx, chunk, peer_id, stall_timeout).await;
-                }
-                if buf.is_empty() && buf.capacity() < FETCH_NAR_COALESCE_MIN_BYTES + 16 * 1024 {
-                    *buf = BytesMut::with_capacity(FETCH_NAR_COALESCE_CAP_BYTES.max(chunk.len()));
-                }
-                buf.extend_from_slice(&chunk);
-                if buf.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
-                    let frame = buf.split().freeze();
-                    return Self::send_bytes_chunk(tx, frame, peer_id, stall_timeout).await;
+            Self::Chunks {
+                tx,
+                batch,
+                batch_bytes,
+            } => {
+                // Batch owned QUIC payload slices zero-copy so mpsc wakeups
+                // stay amortized and VerifiedNarWriter writes via writev
+                // without copying every received byte into a scratch slab.
+                *batch_bytes += chunk.len();
+                batch.push(chunk);
+                if *batch_bytes >= FETCH_NAR_COALESCE_MIN_BYTES
+                    || batch.len() >= FETCH_NAR_CHUNK_BATCH
+                {
+                    let ready = std::mem::take(batch);
+                    *batch_bytes = 0;
+                    return Self::send_bytes_batch(tx, ready, peer_id, stall_timeout).await;
                 }
                 Ok(())
             }
@@ -1945,11 +1948,16 @@ impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
         peer_id: EndpointId,
         stall_timeout: Duration,
     ) -> Result<(), FetchFailure> {
-        if let Self::Chunks { tx, buf } = self
-            && !buf.is_empty()
+        if let Self::Chunks {
+            tx,
+            batch,
+            batch_bytes,
+        } = self
+            && !batch.is_empty()
         {
-            let frame = buf.split().freeze();
-            Self::send_bytes_chunk(tx, frame, peer_id, stall_timeout).await?;
+            let ready = std::mem::take(batch);
+            *batch_bytes = 0;
+            Self::send_bytes_batch(tx, ready, peer_id, stall_timeout).await?;
         }
         Ok(())
     }
@@ -2795,8 +2803,10 @@ mod tests {
                         client.fetch_nar_chunks(&peer_addr, HASH, expected, tx),
                         async {
                             let mut out = Vec::new();
-                            while let Some(chunk) = rx.recv().await {
-                                out.extend_from_slice(&chunk);
+                            while let Some(batch) = rx.recv().await {
+                                for chunk in batch {
+                                    out.extend_from_slice(&chunk);
+                                }
                             }
                             out
                         }

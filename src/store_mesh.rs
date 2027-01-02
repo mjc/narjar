@@ -870,7 +870,7 @@ pub(crate) trait PeerNarFetcher: Send + Sync {
     fn fetch_chunks<'a>(
         &'a self,
         _identity: NarIdentity,
-        _tx: tokio::sync::mpsc::Sender<Bytes>,
+        _tx: tokio::sync::mpsc::Sender<Vec<Bytes>>,
         _timeout: Duration,
     ) -> PeerProviderFuture<'a, ()> {
         Box::pin(async { Err("chunked peer NAR fetch is unsupported".to_owned()) })
@@ -4436,12 +4436,12 @@ async fn write_verified_provider_nar(
 ) -> Result<ProviderNarOutcome, PeerTransferFailure> {
     let mut writer = VerifiedNarWriter::new(stream, identity, timeout, keep_alive);
     let (mut transfer, result) = if fetcher.supports_chunk_fetch() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(NAR_STREAM_CHANNEL_CAPACITY);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<Bytes>>(NAR_STREAM_CHANNEL_CAPACITY);
         let transfer =
             tokio::spawn(async move { fetcher.fetch_chunks(identity, tx, timeout).await });
         let result = async {
             loop {
-                let Some(chunk) = tokio::time::timeout(timeout, rx.recv())
+                let Some(batch) = tokio::time::timeout(timeout, rx.recv())
                     .await
                     .map_err(|_| {
                         PeerTransferFailure::Peer("peer NAR transfer stalled".to_owned())
@@ -4449,8 +4449,8 @@ async fn write_verified_provider_nar(
                 else {
                     break;
                 };
-                if !chunk.is_empty() {
-                    writer.push_bytes(chunk).await?;
+                if !batch.is_empty() {
+                    writer.push_bytes_batch(batch).await?;
                 }
             }
             Ok::<(), PeerTransferFailure>(())
@@ -4504,6 +4504,10 @@ async fn write_verified_provider_nar(
 enum WithheldNarTail {
     Small(Vec<u8>),
     Bytes(Bytes),
+    Queue {
+        chunks: std::collections::VecDeque<Bytes>,
+        len: usize,
+    },
 }
 
 impl WithheldNarTail {
@@ -4511,16 +4515,62 @@ impl WithheldNarTail {
         match self {
             Self::Small(bytes) => bytes.as_slice(),
             Self::Bytes(bytes) => bytes.as_ref(),
+            Self::Queue { .. } => &[],
         }
     }
 
     fn as_mut_vec(&mut self) -> &mut Vec<u8> {
-        if let Self::Bytes(bytes) = self {
-            *self = Self::Small(bytes.to_vec());
-        }
         match self {
             Self::Small(vec) => vec,
-            Self::Bytes(_) => unreachable!(),
+            Self::Bytes(bytes) => {
+                let vec = bytes.to_vec();
+                *self = Self::Small(vec);
+                match self {
+                    Self::Small(vec) => vec,
+                    _ => unreachable!(),
+                }
+            }
+            Self::Queue { chunks, len } => {
+                let mut vec = Vec::with_capacity(*len);
+                for chunk in chunks.drain(..) {
+                    vec.extend_from_slice(&chunk);
+                }
+                *self = Self::Small(vec);
+                match self {
+                    Self::Small(vec) => vec,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn as_mut_queue(&mut self) -> (&mut std::collections::VecDeque<Bytes>, &mut usize) {
+        if !matches!(self, Self::Queue { .. }) {
+            let mut chunks = std::collections::VecDeque::new();
+            let mut len = 0usize;
+            match std::mem::replace(
+                self,
+                Self::Queue {
+                    chunks: std::collections::VecDeque::new(),
+                    len: 0,
+                },
+            ) {
+                Self::Small(vec) if !vec.is_empty() => {
+                    len = vec.len();
+                    chunks.push_back(Bytes::from(vec));
+                }
+                Self::Bytes(bytes) if !bytes.is_empty() => {
+                    len = bytes.len();
+                    chunks.push_back(bytes);
+                }
+                Self::Small(_) | Self::Bytes(_) => {}
+                Self::Queue { .. } => unreachable!(),
+            }
+            *self = Self::Queue { chunks, len };
+        }
+        match self {
+            Self::Queue { chunks, len } => (chunks, len),
+            _ => unreachable!(),
         }
     }
 
@@ -4528,8 +4578,74 @@ impl WithheldNarTail {
         match self {
             Self::Small(vec) => vec.clear(),
             Self::Bytes(_) => *self = Self::Small(Vec::new()),
+            Self::Queue { chunks, len } => {
+                chunks.clear();
+                *len = 0;
+            }
         }
     }
+}
+
+async fn write_bytes_vectored<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    timeout: Duration,
+    slices: &[Bytes],
+) -> Result<(), PeerTransferFailure> {
+    const MAX_IOVS: usize = 64;
+    if slices.is_empty() {
+        return Ok(());
+    }
+    tokio::time::timeout(timeout, async {
+        let mut idx = 0usize;
+        let mut offset = 0usize;
+        while idx < slices.len() {
+            let mut iovs = [std::io::IoSlice::new(&[]); MAX_IOVS];
+            let mut count = 0usize;
+            let mut scan = idx;
+            while scan < slices.len() && count < MAX_IOVS {
+                let slice = if scan == idx {
+                    &slices[scan][offset..]
+                } else {
+                    &slices[scan][..]
+                };
+                if !slice.is_empty() {
+                    iovs[count] = std::io::IoSlice::new(slice);
+                    count += 1;
+                }
+                scan += 1;
+            }
+            if count == 0 {
+                break;
+            }
+            let written = if count == 1 {
+                stream.write(iovs[0].as_ref()).await?
+            } else {
+                stream.write_vectored(&iovs[..count]).await?
+            };
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write zero bytes to loopback stream",
+                ));
+            }
+            let mut rem = written;
+            while idx < slices.len() && rem > 0 {
+                let avail = slices[idx].len() - offset;
+                if rem < avail {
+                    offset += rem;
+                    rem = 0;
+                } else {
+                    rem -= avail;
+                    idx += 1;
+                    offset = 0;
+                }
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
+    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))
 }
 
 /// Shared streaming verifier for peer and local NARs. It bounds bytes, hashes
@@ -4546,6 +4662,7 @@ struct VerifiedNarWriter<'a, W = TcpStream> {
     received: u64,
     hasher: Sha256,
     withheld: WithheldNarTail,
+    ready_slices: Vec<Bytes>,
 }
 
 impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
@@ -4559,6 +4676,7 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
             received: 0,
             hasher: Sha256::new(),
             withheld: WithheldNarTail::Small(Vec::new()),
+            ready_slices: Vec::new(),
         }
     }
 
@@ -4608,6 +4726,69 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
         .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))
     }
 
+    async fn push_bytes_batch(&mut self, batch: Vec<Bytes>) -> Result<(), PeerTransferFailure> {
+        let mut total_added = 0u64;
+        for chunk in &batch {
+            if chunk.is_empty() {
+                continue;
+            }
+            self.hasher.update(chunk);
+            total_added = total_added
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| PeerTransferFailure::Peer("decoded NAR size overflow".to_owned()))?;
+        }
+        if total_added == 0 {
+            return Ok(());
+        }
+        let next_received = self
+            .received
+            .checked_add(total_added)
+            .ok_or_else(|| PeerTransferFailure::Peer("decoded NAR size overflow".to_owned()))?;
+        if next_received > self.identity.size().get() {
+            return Err(PeerTransferFailure::Peer(
+                "decoded NAR exceeds NarSize".to_owned(),
+            ));
+        }
+        self.received = next_received;
+
+        let to_send = {
+            let (chunks, len) = self.withheld.as_mut_queue();
+            for chunk in batch {
+                if !chunk.is_empty() {
+                    *len += chunk.len();
+                    chunks.push_back(chunk);
+                }
+            }
+            len.saturating_sub(NAR_TAIL_BYTES)
+        };
+        if to_send == 0 {
+            return Ok(());
+        }
+        self.commit_headers().await?;
+        self.ready_slices.clear();
+        {
+            let (chunks, len) = self.withheld.as_mut_queue();
+            let mut rem = to_send;
+            while rem > 0 {
+                let mut front = chunks.pop_front().expect("queue len tracks bytes");
+                if front.len() <= rem {
+                    rem -= front.len();
+                    *len -= front.len();
+                    self.ready_slices.push(front);
+                } else {
+                    let prefix = front.split_to(rem);
+                    *len -= rem;
+                    rem = 0;
+                    chunks.push_front(front);
+                    self.ready_slices.push(prefix);
+                }
+            }
+        }
+        let result = write_bytes_vectored(self.stream, self.timeout, &self.ready_slices).await;
+        self.ready_slices.clear();
+        result
+    }
+
     async fn push_bytes(&mut self, chunk: Bytes) -> Result<(), PeerTransferFailure> {
         if chunk.len() < NAR_TAIL_BYTES {
             return self.push(&chunk).await;
@@ -4629,7 +4810,16 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
             &mut self.withheld,
             WithheldNarTail::Bytes(chunk.slice(direct_len..)),
         );
-        self.write_pair(prev.as_slice(), &chunk[..direct_len]).await
+        match prev {
+            WithheldNarTail::Queue { chunks, .. } => {
+                let mut slices: Vec<Bytes> = chunks.into_iter().collect();
+                if direct_len > 0 {
+                    slices.push(chunk.slice(..direct_len));
+                }
+                write_bytes_vectored(self.stream, self.timeout, &slices).await
+            }
+            _ => self.write_pair(prev.as_slice(), &chunk[..direct_len]).await,
+        }
     }
 
     async fn push(&mut self, chunk: &[u8]) -> Result<(), PeerTransferFailure> {
@@ -4672,7 +4862,7 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
                     withheld.clear();
                     withheld.extend_from_slice(&chunk[direct_len..]);
                 }
-                WithheldNarTail::Bytes(_) => {
+                WithheldNarTail::Bytes(_) | WithheldNarTail::Queue { .. } => {
                     self.withheld = WithheldNarTail::Small(Vec::from(&chunk[direct_len..]));
                 }
             }
@@ -4711,12 +4901,27 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
             ));
         }
         self.commit_headers().await?;
-        let withheld = self.withheld.as_slice();
-        tokio::time::timeout(self.timeout, self.stream.write_all(withheld))
-            .await
-            .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
-            .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
-        self.withheld.clear();
+        match &mut self.withheld {
+            WithheldNarTail::Queue { chunks, len } => {
+                self.ready_slices.clear();
+                self.ready_slices.extend(chunks.drain(..));
+                *len = 0;
+                let result =
+                    write_bytes_vectored(self.stream, self.timeout, &self.ready_slices).await;
+                self.ready_slices.clear();
+                result?;
+            }
+            _ => {
+                let withheld = self.withheld.as_slice();
+                tokio::time::timeout(self.timeout, self.stream.write_all(withheld))
+                    .await
+                    .map_err(|_| {
+                        PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                    })?
+                    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
+                self.withheld.clear();
+            }
+        }
         Ok(())
     }
 }
@@ -5661,13 +5866,13 @@ mod tests {
         fn fetch_chunks<'a>(
             &'a self,
             _identity: NarIdentity,
-            tx: tokio::sync::mpsc::Sender<Bytes>,
+            tx: tokio::sync::mpsc::Sender<Vec<Bytes>>,
             _timeout: Duration,
         ) -> PeerProviderFuture<'a, ()> {
             Box::pin(async move {
                 self.chunk_calls.fetch_add(1, Ordering::Relaxed);
                 for chunk in &self.chunks {
-                    if tx.send(chunk.clone()).await.is_err() {
+                    if tx.send(vec![chunk.clone()]).await.is_err() {
                         break;
                     }
                 }
@@ -6449,6 +6654,49 @@ mod tests {
         assert!(response.is_empty());
         assert_eq!(failing_fetcher.fetch_calls.load(Ordering::Relaxed), 0);
         assert_eq!(failing_fetcher.chunk_calls.load(Ordering::Relaxed), 1);
+
+        // Exercise 1,452-byte QUIC-sized fragments batched zero-copy across
+        // the NAR_TAIL_BYTES boundary (valid + corrupt tail withheld).
+        let (mut client, mut server) = loopback_stream_pair().await;
+        let reader = tokio::spawn(async move {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        });
+        let mut writer =
+            VerifiedNarWriter::new(&mut server, identity, Duration::from_secs(1), false);
+        let fragments: Vec<Bytes> = expected.chunks(1452).map(Bytes::copy_from_slice).collect();
+        for batch in fragments.chunks(32) {
+            writer.push_bytes_batch(batch.to_vec()).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+        drop(server);
+        let response = reader.await.unwrap();
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body, expected.as_slice());
+
+        let (mut client, mut server) = loopback_stream_pair().await;
+        let reader = tokio::spawn(async move {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        });
+        let mut writer =
+            VerifiedNarWriter::new(&mut server, identity, Duration::from_secs(1), false);
+        let corrupt_frags: Vec<Bytes> = corrupt.chunks(1452).map(Bytes::copy_from_slice).collect();
+        for batch in corrupt_frags.chunks(32) {
+            writer.push_bytes_batch(batch.to_vec()).await.unwrap();
+        }
+        assert!(matches!(
+            writer.finish().await,
+            Err(PeerTransferFailure::Peer(_))
+        ));
+        drop(server);
+        let response = reader.await.unwrap();
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body, &corrupt[..corrupt.len() - NAR_TAIL_BYTES]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
