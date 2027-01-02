@@ -19,7 +19,7 @@ use crate::{
         http_server::{Request, Response, ResponseHeader, StatusCode, static_header},
         storage::StoreHash,
     },
-    http_client::idle_agent_allowing_status,
+    http_client::{get_retrying_stale_reset, idle_agent_allowing_status},
     http_url::HttpUrl,
 };
 
@@ -46,7 +46,8 @@ pub(crate) struct TrackerSettings {
 pub(crate) struct Tracker {
     state: Mutex<State>,
     upstream: HttpUrl,
-    timeout: Duration,
+    find_url_prefix: String,
+    agent: ureq::Agent,
 }
 
 #[derive(Default)]
@@ -248,19 +249,25 @@ enum Outcome {
 
 impl Tracker {
     pub(crate) fn new(settings: TrackerSettings) -> Self {
+        let agent = idle_agent_allowing_status(settings.timeout);
+        let find_url_prefix = settings
+            .upstream
+            .endpoint(&["find", ""])
+            .as_str()
+            .to_owned();
         Self {
             state: Mutex::new(State::default()),
             upstream: settings.upstream,
-            timeout: settings.timeout,
+            find_url_prefix,
+            agent,
         }
     }
 
     pub(crate) fn refresh(&self) -> Result<(), String> {
         let peers_url = self.upstream.endpoint(&["peers"]);
         let iroh_url = self.upstream.endpoint(&["iroh", "peers"]);
-        let timeout = self.timeout;
         self.refresh_with(
-            |url| fetch_get(url, timeout),
+            |url| fetch_get_with_agent(&self.agent, url),
             SystemTime::now(),
             peers_url.as_str(),
             iroh_url.as_str(),
@@ -307,22 +314,36 @@ impl Tracker {
     }
 
     fn find_document(&self, hash: &str, now: SystemTime) -> String {
-        let url = self.upstream.endpoint(&["find", hash]);
-        if let Ok(bytes) = fetch_get(url.as_str(), self.timeout) {
-            self.store_learned_providers(hash, &bytes, now);
+        let parsed_hash = StoreHash::parse(hash).ok();
+        let fast_url;
+        let fallback_url;
+        let url = if parsed_hash.is_some() {
+            let mut buf = String::with_capacity(self.find_url_prefix.len() + hash.len());
+            buf.push_str(&self.find_url_prefix);
+            buf.push_str(hash);
+            fast_url = buf;
+            fast_url.as_str()
+        } else {
+            fallback_url = self.upstream.endpoint(&["find", hash]);
+            fallback_url.as_str()
+        };
+        let learned = fetch_get_with_agent(&self.agent, url)
+            .ok()
+            .and_then(|bytes| parse_providers(&bytes, now).ok());
+        let mut state = self.lock();
+        if let Some(providers) = learned {
+            store_learned_providers_locked(&mut state, hash, providers);
         }
-        self.providers_json(hash, now)
+        build_providers_json(&state, hash, parsed_hash, now)
     }
 
+    #[cfg(test)]
     fn store_learned_providers(&self, hash: &str, bytes: &[u8], now: SystemTime) {
         let Ok(providers) = parse_providers(bytes, now) else {
             return;
         };
         let mut state = self.lock();
-        let known = state.learned_providers.contains_key(hash);
-        if known || state.learned_providers.len() < MAX_TRACKED_ROWS {
-            state.learned_providers.insert(hash.to_owned(), providers);
-        }
+        store_learned_providers_locked(&mut state, hash, providers);
     }
 
     pub(crate) fn respond(&self, mut request: Request) -> Option<std::net::TcpStream> {
@@ -565,65 +586,10 @@ impl Tracker {
         body
     }
 
+    #[cfg(test)]
     fn providers_json(&self, hash: &str, now: SystemTime) -> String {
         let state = self.lock();
-        let mut providers: HashMap<&str, ProviderEntry<'_>> = HashMap::new();
-        if let Some(learned) = state.learned_providers.get(hash) {
-            for provider in learned {
-                let entry = if let Some(local) = state.local_peers.get(&provider.peer_id)
-                    && is_fresh(local.last_seen, now)
-                {
-                    ProviderEntry {
-                        addr: local.addr.as_str(),
-                        last_seen: unix_seconds(local.last_seen),
-                        libp2p_peer_id: local
-                            .libp2p_peer_id
-                            .as_deref()
-                            .or(provider.row.libp2p_peer_id.as_deref()),
-                        peer_id: provider.peer_id.as_str(),
-                        port: local.port,
-                    }
-                } else if is_fresh(provider.row.last_seen, now) {
-                    ProviderEntry {
-                        addr: provider.row.addr.as_str(),
-                        last_seen: unix_seconds(provider.row.last_seen),
-                        libp2p_peer_id: provider.row.libp2p_peer_id.as_deref(),
-                        peer_id: provider.peer_id.as_str(),
-                        port: provider.row.port,
-                    }
-                } else {
-                    continue;
-                };
-                providers.insert(provider.peer_id.as_str(), entry);
-            }
-        }
-        if let Ok(parsed_hash) = StoreHash::parse(hash) {
-            for (peer_id, hashes) in &state.local_packages {
-                if !hashes.contains(&parsed_hash) {
-                    continue;
-                }
-                let Some(row) = state.local_peers.get(peer_id) else {
-                    continue;
-                };
-                if !is_fresh(row.last_seen, now) {
-                    continue;
-                }
-                providers.insert(
-                    peer_id.as_str(),
-                    ProviderEntry {
-                        addr: row.addr.as_str(),
-                        last_seen: unix_seconds(row.last_seen),
-                        libp2p_peer_id: row.libp2p_peer_id.as_deref(),
-                        peer_id: peer_id.as_str(),
-                        port: row.port,
-                    },
-                );
-            }
-        }
-        let mut providers: Vec<ProviderEntry<'_>> = providers.into_values().collect();
-        providers.sort_unstable_by_key(|entry| entry.peer_id);
-        serde_json::to_string(&ProvidersResponse { hash, providers })
-            .expect("providers response serializes to JSON")
+        build_providers_json(&state, hash, StoreHash::parse(hash).ok(), now)
     }
 
     #[cfg(test)]
@@ -758,7 +724,12 @@ fn read_json(request: &mut Request) -> Result<Value, (StatusCode, &'static str)>
 
 pub(crate) fn fetch_get(url: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let agent = idle_agent_allowing_status(timeout);
-    let mut response = agent.get(url).call().map_err(|error| error.to_string())?;
+    fetch_get_with_agent(&agent, url)
+}
+
+fn fetch_get_with_agent(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let mut response =
+        get_retrying_stale_reset(|| agent.get(url).call()).map_err(|error| error.to_string())?;
     let status = response.status().as_u16();
     let body = response
         .body_mut()
@@ -771,6 +742,79 @@ pub(crate) fn fetch_get(url: &str, timeout: Duration) -> Result<Vec<u8>, String>
     } else {
         Err(format!("HTTP {status}"))
     }
+}
+
+fn store_learned_providers_locked(state: &mut State, hash: &str, providers: Vec<ProviderRow>) {
+    let known = state.learned_providers.contains_key(hash);
+    if known || state.learned_providers.len() < MAX_TRACKED_ROWS {
+        state.learned_providers.insert(hash.to_owned(), providers);
+    }
+}
+
+fn build_providers_json(
+    state: &State,
+    hash: &str,
+    parsed_hash: Option<StoreHash>,
+    now: SystemTime,
+) -> String {
+    let mut providers: HashMap<&str, ProviderEntry<'_>> = HashMap::new();
+    if let Some(learned) = state.learned_providers.get(hash) {
+        providers.reserve(learned.len());
+        for provider in learned {
+            let entry = if let Some(local) = state.local_peers.get(&provider.peer_id)
+                && is_fresh(local.last_seen, now)
+            {
+                ProviderEntry {
+                    addr: local.addr.as_str(),
+                    last_seen: unix_seconds(local.last_seen),
+                    libp2p_peer_id: local
+                        .libp2p_peer_id
+                        .as_deref()
+                        .or(provider.row.libp2p_peer_id.as_deref()),
+                    peer_id: provider.peer_id.as_str(),
+                    port: local.port,
+                }
+            } else if is_fresh(provider.row.last_seen, now) {
+                ProviderEntry {
+                    addr: provider.row.addr.as_str(),
+                    last_seen: unix_seconds(provider.row.last_seen),
+                    libp2p_peer_id: provider.row.libp2p_peer_id.as_deref(),
+                    peer_id: provider.peer_id.as_str(),
+                    port: provider.row.port,
+                }
+            } else {
+                continue;
+            };
+            providers.insert(provider.peer_id.as_str(), entry);
+        }
+    }
+    if let Some(parsed_hash) = parsed_hash {
+        for (peer_id, hashes) in &state.local_packages {
+            if !hashes.contains(&parsed_hash) {
+                continue;
+            }
+            let Some(row) = state.local_peers.get(peer_id) else {
+                continue;
+            };
+            if !is_fresh(row.last_seen, now) {
+                continue;
+            }
+            providers.insert(
+                peer_id.as_str(),
+                ProviderEntry {
+                    addr: row.addr.as_str(),
+                    last_seen: unix_seconds(row.last_seen),
+                    libp2p_peer_id: row.libp2p_peer_id.as_deref(),
+                    peer_id: peer_id.as_str(),
+                    port: row.port,
+                },
+            );
+        }
+    }
+    let mut providers: Vec<ProviderEntry<'_>> = providers.into_values().collect();
+    providers.sort_unstable_by_key(|entry| entry.peer_id);
+    serde_json::to_string(&ProvidersResponse { hash, providers })
+        .expect("providers response serializes to JSON")
 }
 
 fn parse_peer_list(bytes: &[u8], now: SystemTime) -> Result<HashMap<String, PeerRow>, String> {
@@ -1180,7 +1224,10 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
@@ -2440,5 +2487,106 @@ mod tests {
             tracker.lock().cached_iroh.as_ref().unwrap().expires_at,
             Some(t1 + PEER_TTL)
         );
+    }
+
+    fn read_http_head(stream: &mut TcpStream) -> Option<String> {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(count) => {
+                    bytes.extend_from_slice(&chunk[..count]);
+                    if bytes
+                        .array_windows::<4>()
+                        .any(|window| window == b"\r\n\r\n")
+                    {
+                        let text = String::from_utf8_lossy(&bytes);
+                        return Some(text.lines().next().unwrap_or("").to_owned());
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn find_document_reuses_keep_alive_connection_and_retries_stale_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_by_server = Arc::clone(&accepted);
+        let server = thread::spawn(move || {
+            let seen = unix_seconds(at(1_700_000_000));
+            let providers_body = |peer_id: &str| {
+                json!({
+                    "hash": HASH,
+                    "providers": [{
+                        "peer_id": peer_id,
+                        "addr": "198.51.100.30",
+                        "port": 5102,
+                        "last_seen": seen,
+                    }]
+                })
+                .to_string()
+            };
+
+            let (mut conn1, _) = listener.accept().unwrap();
+            accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            conn1
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            for peer_id in ["first", "second"] {
+                let line = read_http_head(&mut conn1).expect("keep-alive request");
+                assert!(line.starts_with(&format!("GET /peerix/find/{HASH} ")));
+                let body = providers_body(peer_id);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                conn1.write_all(response.as_bytes()).unwrap();
+            }
+            // Drop the pooled socket cleanly after receiving the third request so
+            // get_retrying_stale_reset exercises a single transparent retry.
+            let line = read_http_head(&mut conn1).expect("third request on pooled socket");
+            assert!(line.starts_with(&format!("GET /peerix/find/{HASH} ")));
+            drop(conn1);
+
+            let (mut conn2, _) = listener.accept().unwrap();
+            accepted_by_server.fetch_add(1, Ordering::SeqCst);
+            conn2
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let line = read_http_head(&mut conn2).expect("retried request");
+            assert!(line.starts_with(&format!("GET /peerix/find/{HASH} ")));
+            let body = providers_body("third");
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            conn2.write_all(response.as_bytes()).unwrap();
+        });
+
+        let now = at(1_700_000_000);
+        let tracker = tracker(&format!("http://{address}/peerix"));
+
+        let first = json_body(&tracker.find_document(HASH, now));
+        assert_eq!(first["providers"][0]["peer_id"], "first");
+        let second = json_body(&tracker.find_document(HASH, now));
+        assert_eq!(second["providers"][0]["peer_id"], "second");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "two consecutive find_document calls should reuse one keep-alive connection"
+        );
+
+        let third = json_body(&tracker.find_document(HASH, now));
+        assert_eq!(third["providers"][0]["peer_id"], "third");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "stale keep-alive EOF should retry once on a new connection"
+        );
+        server.join().unwrap();
     }
 }
