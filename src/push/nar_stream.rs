@@ -13,6 +13,23 @@ use narjar::object::{ContentIdentity, NarIdentity, NarRepresentation};
 
 const FILE_BUFFER_SIZE: usize = 256 * 1024;
 
+use std::cell::RefCell;
+
+thread_local! {
+    static NAR_READ_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_reusable_read_buf<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    NAR_READ_BUF.with(|cell| {
+        if let Ok(mut borrowed) = cell.try_borrow_mut() {
+            f(&mut borrowed)
+        } else {
+            let mut fallback = Vec::new();
+            f(&mut fallback)
+        }
+    })
+}
+
 pub(super) fn write_nar<W: Write>(path: &Path, output: W) -> Result<EncodeSummary, PushError> {
     write_nar_with_stop(path, output, None)
 }
@@ -21,8 +38,7 @@ pub(super) fn write_nar_unhashed<W: Write>(path: &Path, output: W) -> Result<u64
     let mut encoder =
         Encoder::new_unhashed(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
     let mut path_buf = path.to_path_buf();
-    let mut read_buf = Vec::new();
-    emit_path(&mut encoder, &mut path_buf, &mut read_buf, None)
+    with_reusable_read_buf(|read_buf| emit_path(&mut encoder, &mut path_buf, read_buf, None))
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish_unhashed()
@@ -38,8 +54,7 @@ pub(super) fn write_nar_with_stop<W: Write>(
     let mut encoder =
         Encoder::new(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
     let mut path_buf = path.to_path_buf();
-    let mut read_buf = Vec::new();
-    emit_path(&mut encoder, &mut path_buf, &mut read_buf, stopping)
+    with_reusable_read_buf(|read_buf| emit_path(&mut encoder, &mut path_buf, read_buf, stopping))
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish()
