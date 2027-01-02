@@ -1713,8 +1713,12 @@ impl StoreMesh {
         metrics: Arc<crate::cache::metrics::Metrics>,
         peer_providers: Vec<Arc<dyn PeerProvider>>,
     ) -> Result<Self, String> {
+        let workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(2, 8);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_io()
             .enable_time()
             .thread_name("narjar-mesh")
@@ -4570,6 +4574,40 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
             .map_err(PeerTransferFailure::Downstream)
     }
 
+    async fn write_pair(&mut self, first: &[u8], second: &[u8]) -> Result<(), PeerTransferFailure> {
+        let mut a = first;
+        let mut b = second;
+        tokio::time::timeout(self.timeout, async {
+            while !a.is_empty() && !b.is_empty() {
+                let bufs = [std::io::IoSlice::new(a), std::io::IoSlice::new(b)];
+                let written = self.stream.write_vectored(&bufs).await?;
+                if written == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "write zero bytes to loopback stream",
+                    ));
+                }
+                if written < a.len() {
+                    a = &a[written..];
+                } else {
+                    let rem = written - a.len();
+                    a = &[];
+                    b = &b[rem..];
+                }
+            }
+            if !a.is_empty() {
+                self.stream.write_all(a).await?;
+            }
+            if !b.is_empty() {
+                self.stream.write_all(b).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|_| PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned()))?
+        .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))
+    }
+
     async fn push_bytes(&mut self, chunk: Bytes) -> Result<(), PeerTransferFailure> {
         if chunk.len() < NAR_TAIL_BYTES {
             return self.push(&chunk).await;
@@ -4586,26 +4624,12 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
         }
         self.received = next_received;
         self.commit_headers().await?;
-        let withheld = self.withheld.as_slice();
-        if !withheld.is_empty() {
-            tokio::time::timeout(self.timeout, self.stream.write_all(withheld))
-                .await
-                .map_err(|_| {
-                    PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
-                })?
-                .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
-        }
         let direct_len = chunk.len() - NAR_TAIL_BYTES;
-        if direct_len > 0 {
-            tokio::time::timeout(self.timeout, self.stream.write_all(&chunk[..direct_len]))
-                .await
-                .map_err(|_| {
-                    PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
-                })?
-                .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
-        }
-        self.withheld = WithheldNarTail::Bytes(chunk.slice(direct_len..));
-        Ok(())
+        let prev = std::mem::replace(
+            &mut self.withheld,
+            WithheldNarTail::Bytes(chunk.slice(direct_len..)),
+        );
+        self.write_pair(prev.as_slice(), &chunk[..direct_len]).await
     }
 
     async fn push(&mut self, chunk: &[u8]) -> Result<(), PeerTransferFailure> {
