@@ -52,9 +52,9 @@ const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
 const QUIC_NAR_STREAM_CHANNEL_CAPACITY: usize = 8;
 const QUIC_NAR_STREAM_CHUNK: usize = 128 * 1024;
 const QUIC_NAR_WITHHOLD_BYTES: usize = 64 * 1024;
-const FETCH_NAR_CHUNK_BATCH: usize = 16;
+const FETCH_NAR_CHUNK_BATCH: usize = 64;
 const FETCH_NAR_COALESCE_MIN_BYTES: usize = 128 * 1024;
-const FETCH_NAR_COALESCE_CAP_BYTES: usize = 256 * 1024;
+const FETCH_NAR_COALESCE_CAP_BYTES: usize = 512 * 1024;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
@@ -77,7 +77,7 @@ const MAX_STREAMS_PER_CONNECTION: usize = 16;
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_POOLED_CONNECTIONS: usize = 128;
 #[cfg_attr(not(test), allow(dead_code))]
-const MAX_NAR_CONNS_PER_PEER: usize = 4;
+const MAX_NAR_CONNS_PER_PEER: usize = 6;
 #[cfg_attr(not(test), allow(dead_code))]
 const SINGLE_STREAM_COOLDOWN: Duration = Duration::from_secs(600);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1927,8 +1927,8 @@ impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
                 if buf.is_empty() && chunk.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
                     return Self::send_bytes_chunk(tx, chunk, peer_id, stall_timeout).await;
                 }
-                if buf.capacity() == 0 {
-                    buf.reserve(FETCH_NAR_COALESCE_CAP_BYTES.max(chunk.len()));
+                if buf.is_empty() && buf.capacity() < FETCH_NAR_COALESCE_MIN_BYTES + 16 * 1024 {
+                    *buf = BytesMut::with_capacity(FETCH_NAR_COALESCE_CAP_BYTES.max(chunk.len()));
                 }
                 buf.extend_from_slice(&chunk);
                 if buf.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
@@ -3367,63 +3367,70 @@ mod tests {
         assert_eq!(pool.active_counts(nar_key), vec![1]);
 
         // Concurrent NAR requests expand up to MAX_NAR_CONNS_PER_PEER.
-        assert!(pool.get(nar_key).is_none());
-        let nar_c2 = open(NAR_ALPN);
-        pool.insert(nar_key, nar_c2.clone());
-        let (got3, g3) = pool.get(nar_key).expect("second nar connection");
-        assert_eq!(got3.stable_id(), nar_c2.stable_id());
-
-        assert!(pool.get(nar_key).is_none());
-        let nar_c3 = open(NAR_ALPN);
-        pool.insert(nar_key, nar_c3.clone());
-        let (got4, g4) = pool.get(nar_key).expect("third nar connection");
-        assert_eq!(got4.stable_id(), nar_c3.stable_id());
-
-        assert!(pool.get(nar_key).is_none());
-        let nar_c4 = open(NAR_ALPN);
-        pool.insert(nar_key, nar_c4.clone());
-        let (got5, g5) = pool.get(nar_key).expect("fourth nar connection");
-        assert_eq!(got5.stable_id(), nar_c4.stable_id());
+        let mut conns = vec![nar_c1.clone()];
+        let mut guards = vec![Some(g2)];
+        for _ in 1..MAX_NAR_CONNS_PER_PEER {
+            assert!(pool.get(nar_key).is_none());
+            let next = open(NAR_ALPN);
+            pool.insert(nar_key, next.clone());
+            let (got, guard) = pool.get(nar_key).expect("expanded nar connection");
+            assert_eq!(got.stable_id(), next.stable_id());
+            conns.push(next);
+            guards.push(Some(guard));
+        }
         assert_eq!(pool.connection_ids(nar_key).len(), MAX_NAR_CONNS_PER_PEER);
-        assert_eq!(pool.active_counts(nar_key), vec![1, 1, 1, 1]);
+        assert_eq!(pool.active_counts(nar_key), vec![1; MAX_NAR_CONNS_PER_PEER]);
 
         // At MAX_NAR_CONNS_PER_PEER, additional concurrent requests multiplex
         // onto an existing connection instead of expanding further.
-        let (got6, g6) = pool.get(nar_key).expect("reuse at nar cap");
-        assert_eq!(got6.stable_id(), nar_c4.stable_id());
+        let (got_extra, g_extra) = pool.get(nar_key).expect("reuse at nar cap");
+        assert_eq!(
+            got_extra.stable_id(),
+            conns.last().expect("last conn").stable_id()
+        );
         assert_eq!(pool.connection_ids(nar_key).len(), MAX_NAR_CONNS_PER_PEER);
         assert!(pool.active_counts(nar_key).contains(&2));
 
         // Dropping a guard makes that connection the least-active choice.
-        drop(g3);
-        let (got7, g7) = pool.get(nar_key).expect("least-active nar choice");
-        assert_eq!(got7.stable_id(), nar_c2.stable_id());
+        guards[1].take();
+        let (got_idle, g_idle) = pool.get(nar_key).expect("least-active nar choice");
+        assert_eq!(got_idle.stable_id(), conns[1].stable_id());
 
         // Insert past MAX_NAR_CONNS_PER_PEER evicts an idle connection first.
-        drop(g7);
-        let nar_c5 = open(NAR_ALPN);
-        pool.insert(nar_key, nar_c5.clone());
+        drop(g_idle);
+        let nar_evictor = open(NAR_ALPN);
+        pool.insert(nar_key, nar_evictor.clone());
         let ids_after_evict = pool.connection_ids(nar_key);
         assert_eq!(ids_after_evict.len(), MAX_NAR_CONNS_PER_PEER);
-        assert!(!ids_after_evict.contains(&nar_c2.stable_id()));
-        assert!(ids_after_evict.contains(&nar_c1.stable_id()));
-        assert!(ids_after_evict.contains(&nar_c3.stable_id()));
-        assert!(ids_after_evict.contains(&nar_c4.stable_id()));
-        assert!(ids_after_evict.contains(&nar_c5.stable_id()));
+        assert!(!ids_after_evict.contains(&conns[1].stable_id()));
+        assert!(ids_after_evict.contains(&nar_evictor.stable_id()));
+        for (idx, conn) in conns.iter().enumerate() {
+            if idx != 1 {
+                assert!(ids_after_evict.contains(&conn.stable_id()));
+            }
+        }
 
         // remove_if_same removes only the matching connection, keeping siblings.
-        pool.remove_if_same(nar_key, &nar_c5);
+        pool.remove_if_same(nar_key, &nar_evictor);
         let ids_after_remove = pool.connection_ids(nar_key);
-        assert_eq!(ids_after_remove.len(), 3);
-        assert!(!ids_after_remove.contains(&nar_c5.stable_id()));
-        assert!(ids_after_remove.contains(&nar_c1.stable_id()));
-        assert!(ids_after_remove.contains(&nar_c3.stable_id()));
-        assert!(ids_after_remove.contains(&nar_c4.stable_id()));
-        pool.remove_if_same(nar_key, &nar_c5);
-        assert_eq!(pool.connection_ids(nar_key).len(), 3);
+        assert_eq!(ids_after_remove.len(), MAX_NAR_CONNS_PER_PEER - 1);
+        assert!(!ids_after_remove.contains(&nar_evictor.stable_id()));
+        for (idx, conn) in conns.iter().enumerate() {
+            if idx != 1 {
+                assert!(ids_after_remove.contains(&conn.stable_id()));
+            }
+        }
+        pool.remove_if_same(nar_key, &nar_evictor);
+        assert_eq!(
+            pool.connection_ids(nar_key).len(),
+            MAX_NAR_CONNS_PER_PEER - 1
+        );
 
-        drop((g2, g4, g5, g6));
-        assert_eq!(pool.active_counts(nar_key), vec![0, 0, 0]);
+        drop((guards, g_extra));
+        assert_eq!(
+            pool.active_counts(nar_key),
+            vec![0; MAX_NAR_CONNS_PER_PEER - 1]
+        );
 
         // NARINFO_ALPN stays capped at 1 connection even when active >= 1.
         let info_c1 = open(NARINFO_ALPN);
