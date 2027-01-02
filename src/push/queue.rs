@@ -317,6 +317,8 @@ impl QueueLayout {
 
         let mut queued = 0usize;
         let mut deduped = 0usize;
+        let mut dirty_dirs = BTreeSet::new();
+        let mut enqueue_err = None;
         for store_path in valid {
             let name = basename(&store_path);
             if self.has_identical_root(name, &store_path) {
@@ -324,8 +326,10 @@ impl QueueLayout {
                 continue;
             }
             let pending_link = self.pending_dir().join(name);
-            atomic_symlink(&store_path, &pending_link)
-                .map_err(|error| PushError::new(error.to_string()))?;
+            if let Err(error) = atomic_symlink(&store_path, &pending_link) {
+                enqueue_err = Some(PushError::new(error.to_string()));
+                break;
+            }
             let mut item = self.load_item(name, Some(&store_path));
             item.source = source.to_owned();
             item.store_path = store_path;
@@ -336,10 +340,17 @@ impl QueueLayout {
             {
                 item.last_status = "queued".to_owned();
             }
-            self.save_item(&item)
-                .map_err(|error| PushError::new(error.to_string()))?;
+            if let Err(error) = self.save_item_deferring_dir_sync(&item, &mut dirty_dirs) {
+                enqueue_err = Some(PushError::new(error.to_string()));
+                break;
+            }
             queued += 1;
         }
+        let sync_result = sync_dirs(dirty_dirs);
+        if let Some(err) = enqueue_err {
+            return Err(err);
+        }
+        sync_result.map_err(|error| PushError::new(error.to_string()))?;
 
         if queued > 0
             && let Some(cmd) = signal_cmd
@@ -394,6 +405,7 @@ impl QueueLayout {
 
     fn claim_items(&self, names: &[String]) -> Vec<(String, String)> {
         let mut claimed = Vec::new();
+        let mut dirty_dirs = BTreeSet::new();
         for name in names {
             let src = self.pending_dir().join(name);
             let dst = self.claimed_dir().join(name);
@@ -408,9 +420,10 @@ impl QueueLayout {
             item.last_status = "uploading".to_owned();
             item.last_attempt_at = Some(unix_now());
             item.updated_at = unix_now();
-            let _ = self.save_item(&item);
+            let _ = self.save_item_deferring_dir_sync(&item, &mut dirty_dirs);
             claimed.push((name.clone(), target_str));
         }
+        let _ = sync_dirs(dirty_dirs);
         claimed
     }
 
@@ -421,6 +434,44 @@ impl QueueLayout {
     }
 
     fn return_to_pending(&self, transition: PendingTransition<'_>) -> io::Result<()> {
+        self.return_batch_to_pending(std::slice::from_ref(&transition))
+            .map_err(|(_, error)| error)
+    }
+
+    fn return_batch_to_pending(
+        &self,
+        transitions: &[PendingTransition<'_>],
+    ) -> Result<(), (String, io::Error)> {
+        let mut dirty_dirs = BTreeSet::new();
+        for transition in transitions {
+            if let Err(error) =
+                self.persist_pending_item_deferring_dir_sync(transition, &mut dirty_dirs)
+            {
+                let _ = sync_dirs(dirty_dirs);
+                return Err((transition.name.to_owned(), error));
+            }
+        }
+        if let Err(error) = sync_dirs(dirty_dirs) {
+            let name = transitions
+                .first()
+                .map(|transition| transition.name.to_owned())
+                .unwrap_or_default();
+            return Err((name, error));
+        }
+        for transition in transitions {
+            if let Err(error) = self.move_claimed_to_pending(transition.name, transition.store_path)
+            {
+                return Err((transition.name.to_owned(), error));
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_pending_item_deferring_dir_sync(
+        &self,
+        transition: &PendingTransition<'_>,
+        dirty_dirs: &mut BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
         let PendingTransition {
             name,
             store_path,
@@ -432,9 +483,7 @@ impl QueueLayout {
             retry_after_at,
             base_backoff_secs,
             max_backoff_secs,
-        } = transition;
-        let claimed = self.claimed_dir().join(name);
-        let pending = self.pending_dir().join(name);
+        } = *transition;
 
         let mut item = self.load_item(name, Some(store_path));
         let wall_now = SystemTime::now();
@@ -464,8 +513,12 @@ impl QueueLayout {
         } else {
             item.next_retry_at = if conflict || permanent { 0 } else { now };
         }
-        self.save_item(&item)?;
+        self.save_item_deferring_dir_sync(&item, dirty_dirs)
+    }
 
+    fn move_claimed_to_pending(&self, name: &str, store_path: &str) -> io::Result<()> {
+        let claimed = self.claimed_dir().join(name);
+        let pending = self.pending_dir().join(name);
         match fs::symlink_metadata(&claimed) {
             Ok(_) => match fs::symlink_metadata(&pending) {
                 Ok(_) => fs::remove_file(&claimed)?,
@@ -590,6 +643,7 @@ impl QueueLayout {
         self.ensure_dirs()?;
         let filter: BTreeSet<&str> = names.iter().map(String::as_str).collect();
         let mut reset = 0usize;
+        let mut dirty_dirs = BTreeSet::new();
         for name in read_dir_names(&self.pending_dir())? {
             let mut item = self.load_item(&name, None);
             let explicit = filter.contains(name.as_str());
@@ -615,9 +669,13 @@ impl QueueLayout {
             }
             item.last_status = "queued".to_owned();
             item.updated_at = unix_now();
-            self.save_item(&item)?;
+            if let Err(error) = self.save_item_deferring_dir_sync(&item, &mut dirty_dirs) {
+                let _ = sync_dirs(dirty_dirs);
+                return Err(error);
+            }
             reset += 1;
         }
+        sync_dirs(dirty_dirs)?;
         if reset > 0
             && let Some(cmd) = signal_cmd
         {
@@ -655,9 +713,13 @@ impl QueueLayout {
         }
     }
 
-    fn save_item(&self, item: &QueueItem) -> io::Result<()> {
+    fn save_item_deferring_dir_sync(
+        &self,
+        item: &QueueItem,
+        dirty_dirs: &mut BTreeSet<PathBuf>,
+    ) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(item).map_err(io::Error::other)?;
-        atomic_write_private(&self.item_file(&item.name), &bytes)
+        write_atomic_deferring_dir_sync(&self.item_file(&item.name), &bytes, dirty_dirs)
     }
 
     fn save_status(&self, status: &QueueStatus) -> io::Result<()> {
@@ -707,11 +769,35 @@ impl QueueLayout {
             .and_modify(|saved| *saved = (*saved).max(deadline_at))
             .or_insert(deadline_at);
         let bytes = serde_json::to_vec_pretty(&cooldowns).map_err(io::Error::other)?;
-        let mut persisted = false;
+        let mut dirty_dirs = BTreeSet::new();
+        let mut staged = Vec::new();
         for path in write_paths {
-            match atomic_write_private(&path, &bytes) {
-                Ok(()) => persisted = true,
+            match write_atomic_deferring_dir_sync(&path, &bytes, &mut dirty_dirs) {
+                Ok(()) => staged.push(path),
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        let mut synced_dirs = BTreeSet::new();
+        let mut dir_errors = BTreeMap::new();
+        for dir in dirty_dirs {
+            match sync_dir(&dir) {
+                Ok(()) => {
+                    synced_dirs.insert(dir);
+                }
+                Err(error) => {
+                    dir_errors.insert(dir, error.to_string());
+                }
+            }
+        }
+        let mut persisted = false;
+        for path in staged {
+            let parent = path.parent();
+            if parent.is_some_and(|dir| synced_dirs.contains(dir)) {
+                persisted = true;
+            } else if let Some(dir) = parent
+                && let Some(error) = dir_errors.get(dir)
+            {
+                errors.push(format!("{}: {error}", path.display()));
             }
         }
         if persisted {
@@ -1121,26 +1207,28 @@ fn drain_batch(
                 return Ok(Some(deferral));
             }
             if !is_reachable(verify_client) {
-                for (name, path) in batch {
-                    layout
-                        .return_to_pending(PendingTransition {
-                            name,
-                            store_path: path,
-                            status: "retry_wait",
-                            reason: "destination_unreachable",
-                            conflict: false,
-                            permanent: false,
-                            backoff: true,
-                            retry_after_at: failure.retry_after_at,
-                            base_backoff_secs,
-                            max_backoff_secs,
-                        })
-                        .map_err(|error| {
-                            Error::runtime(format!(
-                                "persisting retry state for queued path {name}: {error}"
-                            ))
-                        })?;
-                }
+                let transitions = batch
+                    .iter()
+                    .map(|(name, path)| PendingTransition {
+                        name,
+                        store_path: path,
+                        status: "retry_wait",
+                        reason: "destination_unreachable",
+                        conflict: false,
+                        permanent: false,
+                        backoff: true,
+                        retry_after_at: failure.retry_after_at,
+                        base_backoff_secs,
+                        max_backoff_secs,
+                    })
+                    .collect::<Vec<_>>();
+                layout
+                    .return_batch_to_pending(&transitions)
+                    .map_err(|(name, error)| {
+                        Error::runtime(format!(
+                            "persisting retry state for queued path {name}: {error}"
+                        ))
+                    })?;
                 return Ok(None);
             }
             if batch.len() > 1 {
@@ -1224,27 +1312,28 @@ fn defer_batch_for_retry_after(
     base_backoff_secs: u64,
     max_backoff_secs: u64,
 ) -> Result<(), Error> {
-    for (name, store_path) in batch {
-        layout
-            .return_to_pending(PendingTransition {
-                name,
-                store_path,
-                status: "retry_wait",
-                reason,
-                conflict: false,
-                permanent: false,
-                backoff: true,
-                retry_after_at: Some(deadline_at),
-                base_backoff_secs,
-                max_backoff_secs,
-            })
-            .map_err(|error| {
-                Error::runtime(format!(
-                    "persisting retry state for queued path {name}: {error}"
-                ))
-            })?;
-    }
-    Ok(())
+    let transitions = batch
+        .iter()
+        .map(|(name, store_path)| PendingTransition {
+            name,
+            store_path,
+            status: "retry_wait",
+            reason,
+            conflict: false,
+            permanent: false,
+            backoff: true,
+            retry_after_at: Some(deadline_at),
+            base_backoff_secs,
+            max_backoff_secs,
+        })
+        .collect::<Vec<_>>();
+    layout
+        .return_batch_to_pending(&transitions)
+        .map_err(|(name, error)| {
+            Error::runtime(format!(
+                "persisting retry state for queued path {name}: {error}"
+            ))
+        })
 }
 
 fn check_cache_reachable(base_url: &HttpUrl, store_dir: &Path, client: &DestinationClient) -> bool {
@@ -1430,6 +1519,16 @@ fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut dirty_dirs = BTreeSet::new();
+    write_atomic_deferring_dir_sync(path, bytes, &mut dirty_dirs)?;
+    sync_dirs(dirty_dirs)
+}
+
+fn write_atomic_deferring_dir_sync(
+    path: &Path,
+    bytes: &[u8],
+    dirty_dirs: &mut BTreeSet<PathBuf>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -1451,13 +1550,25 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
-        OpenOptions::new().read(true).open(parent)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    } else {
+        dirty_dirs.insert(parent.to_path_buf());
     }
     result
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    OpenOptions::new().read(true).open(dir)?.sync_all()
+}
+
+fn sync_dirs(dirs: BTreeSet<PathBuf>) -> io::Result<()> {
+    for dir in dirs {
+        sync_dir(&dir)?;
+    }
+    Ok(())
 }
 
 fn atomic_symlink(target: &str, link_path: &Path) -> io::Result<()> {
