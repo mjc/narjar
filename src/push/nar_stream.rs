@@ -21,7 +21,8 @@ pub(super) fn write_nar_unhashed<W: Write>(path: &Path, output: W) -> Result<u64
     let mut encoder =
         Encoder::new_unhashed(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
     let mut path_buf = path.to_path_buf();
-    emit_path(&mut encoder, &mut path_buf, None)
+    let mut read_buf = Vec::new();
+    emit_path(&mut encoder, &mut path_buf, &mut read_buf, None)
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish_unhashed()
@@ -37,7 +38,8 @@ pub(super) fn write_nar_with_stop<W: Write>(
     let mut encoder =
         Encoder::new(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
     let mut path_buf = path.to_path_buf();
-    emit_path(&mut encoder, &mut path_buf, stopping)
+    let mut read_buf = Vec::new();
+    emit_path(&mut encoder, &mut path_buf, &mut read_buf, stopping)
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish()
@@ -102,15 +104,16 @@ fn check_stopping(stopping: Option<&AtomicBool>) -> io::Result<()> {
 fn emit_path<W: Write>(
     encoder: &mut Encoder<W>,
     path: &mut PathBuf,
+    read_buf: &mut Vec<u8>,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     check_stopping(stopping)?;
     let metadata = fs::symlink_metadata(path.as_path())?;
     let file_type = metadata.file_type();
     if file_type.is_dir() {
-        emit_directory(encoder, path, stopping)
+        emit_directory(encoder, path, read_buf, stopping)
     } else if file_type.is_file() {
-        emit_regular_file(encoder, path, &metadata, stopping)
+        emit_regular_file(encoder, path, &metadata, read_buf, stopping)
     } else if file_type.is_symlink() {
         emit_symlink(encoder, path)
     } else {
@@ -124,6 +127,7 @@ fn emit_path<W: Write>(
 fn emit_directory<W: Write>(
     encoder: &mut Encoder<W>,
     path: &mut PathBuf,
+    read_buf: &mut Vec<u8>,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     encoder
@@ -143,7 +147,7 @@ fn emit_directory<W: Write>(
             .push(Event::Entry(entry.nar_name().as_bytes()))
             .map_err(encode_io_error)?;
         path.push(entry.filesystem_name());
-        let result = emit_path(encoder, path, stopping);
+        let result = emit_path(encoder, path, read_buf, stopping);
         path.pop();
         result?;
     }
@@ -154,6 +158,7 @@ fn emit_regular_file<W: Write>(
     encoder: &mut Encoder<W>,
     path: &Path,
     metadata: &fs::Metadata,
+    read_buf: &mut Vec<u8>,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     #[cfg(unix)]
@@ -166,13 +171,22 @@ fn emit_regular_file<W: Write>(
         .push(Event::BeginFile { executable, size })
         .map_err(encode_io_error)?;
     let mut file = File::open(path)?;
-    let buf_len = usize::try_from(size)
+    let target_len = usize::try_from(size)
         .unwrap_or(FILE_BUFFER_SIZE)
         .clamp(1, FILE_BUFFER_SIZE);
-    let mut buffer = vec![0; buf_len];
+    if read_buf.len() < target_len {
+        let next_cap = read_buf
+            .capacity()
+            .saturating_mul(2)
+            .max(target_len)
+            .min(FILE_BUFFER_SIZE);
+        read_buf.reserve_exact(next_cap - read_buf.len());
+        read_buf.resize(target_len, 0);
+    }
+    let buffer = &mut read_buf[..target_len];
     loop {
         check_stopping(stopping)?;
-        let length = file.read(&mut buffer)?;
+        let length = file.read(buffer)?;
         if length == 0 {
             break;
         }
@@ -377,8 +391,9 @@ mod tests {
 
         let _socket = UnixListener::bind(alpha.join("sock")).expect("bind unsupported socket");
         let mut path_buf = directory.path().to_path_buf();
+        let mut read_buf = Vec::new();
         let mut encoder = Encoder::new(Vec::new()).expect("error-test encoder");
-        let io_error = super::emit_path(&mut encoder, &mut path_buf, None)
+        let io_error = super::emit_path(&mut encoder, &mut path_buf, &mut read_buf, None)
             .expect_err("unsupported socket must fail serialization");
         assert_eq!(io_error.kind(), io::ErrorKind::Unsupported);
         assert!(
@@ -427,6 +442,53 @@ mod tests {
             .push(Event::EndDirectory)
             .expect("fixture directory end");
         encoder.finish().expect("complete fixture").0
+    }
+
+    #[test]
+    fn reuses_read_buffer_across_varying_file_sizes() {
+        use narjar::nar_encode::Encoder;
+
+        let directory = tempfile::tempdir().expect("create varying-size NAR fixture");
+        let empty = Vec::new();
+        let small = vec![b's'; 10];
+        let medium = vec![b'm'; 4 * 1024];
+        let smaller = vec![b'x'; 512];
+        let entries = [
+            (b"0-empty".as_slice(), empty.as_slice()),
+            (b"1-small".as_slice(), small.as_slice()),
+            (b"2-medium".as_slice(), medium.as_slice()),
+            (b"3-smaller".as_slice(), smaller.as_slice()),
+        ];
+        for (name, contents) in entries {
+            use std::os::unix::ffi::OsStrExt;
+            fs::write(
+                directory.path().join(std::ffi::OsStr::from_bytes(name)),
+                contents,
+            )
+            .expect("write fixture file");
+        }
+        let expected = encode_directory_fixture(&entries);
+
+        let mut path_buf = directory.path().to_path_buf();
+        let mut read_buf = Vec::new();
+        let mut encoder = Encoder::new(Vec::new()).expect("create test encoder");
+        super::emit_path(&mut encoder, &mut path_buf, &mut read_buf, None)
+            .expect("serialize with shared read buffer");
+        let (actual, summary) = encoder.finish().expect("finish test encoder");
+        assert_eq!(actual, expected);
+        assert_eq!(summary.files, 4);
+        assert_eq!(read_buf.len(), medium.len());
+        assert!(read_buf.capacity() <= super::FILE_BUFFER_SIZE);
+
+        let ptr = read_buf.as_ptr();
+        let cap = read_buf.capacity();
+        let mut second_encoder = Encoder::new(Vec::new()).expect("create second test encoder");
+        super::emit_path(&mut second_encoder, &mut path_buf, &mut read_buf, None)
+            .expect("re-serialize with reused read buffer");
+        let (second_actual, _) = second_encoder.finish().expect("finish second test encoder");
+        assert_eq!(second_actual, expected);
+        assert_eq!(read_buf.as_ptr(), ptr);
+        assert_eq!(read_buf.capacity(), cap);
     }
 
     #[cfg(not(target_os = "macos"))]
