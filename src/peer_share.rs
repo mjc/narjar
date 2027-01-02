@@ -1529,6 +1529,24 @@ impl ShareIndex {
         misses.insert(*hash, now);
     }
 
+    /// Return the expected [`NarIdentity`] for an offered store-path hash
+    /// without cloning the cached narinfo document.
+    pub(crate) fn nar_identity(&self, hash: &StoreHash) -> Option<NarIdentity> {
+        let mut offered = self
+            .offered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, identity)) = offered.nar_target(hash) {
+            return Some(identity);
+        }
+        if let Some(narinfo) = offered.get(hash) {
+            return NarInfoClaims::parse_external_logical_claims(hash, &narinfo)
+                .ok()
+                .map(|claims| claims.identity());
+        }
+        None
+    }
+
     /// Stream the raw NAR for an offered store-path hash.
     ///
     /// Bytes start leaving before the store file has been read in full, and
@@ -3395,6 +3413,22 @@ mod tests {
             1,
             "the NAR is not retained beside the store path"
         );
+    }
+
+    #[test]
+    fn nar_identity_matches_streamed_nar_and_is_none_for_unknown_hash() {
+        use sha2::{Digest, Sha256};
+
+        let (_root, index, _) = offer_store_file(b"hello");
+        let hash = StoreHash::parse(HASH).unwrap();
+        let unknown = StoreHash::parse(OTHER).unwrap();
+        let mut served = Vec::new();
+        index.write_nar(&hash, &mut served).unwrap();
+        let identity = index.nar_identity(&hash).unwrap();
+        let expected_hash = NarHash::from_digest(Sha256::digest(&served).into());
+        assert_eq!(identity.hash(), expected_hash);
+        assert_eq!(identity.size().get(), served.len() as u64);
+        assert!(index.nar_identity(&unknown).is_none());
     }
 
     #[test]
