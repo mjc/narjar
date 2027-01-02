@@ -361,6 +361,7 @@ async fn lan_http_accept(
                 let Ok((stream, peer)) = accepted else { break };
                 if !crate::store_mesh::is_mesh_addr(peer.ip()) && !peer.ip().is_loopback() { continue; }
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else { continue };
+                let _ = stream.set_nodelay(true);
                 let share = share.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -413,8 +414,10 @@ async fn lan_http_request(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            wait_for(timeout, "LAN headers", stream.write_all(header.as_bytes())).await?;
-            return wait_for(timeout, "LAN narinfo", stream.write_all(&body)).await;
+            let mut response = Vec::with_capacity(header.len() + body.len());
+            response.extend_from_slice(header.as_bytes());
+            response.extend_from_slice(&body);
+            return wait_for(timeout, "LAN narinfo", stream.write_all(&response)).await;
         }
     } else if let Some(query) = path.strip_prefix("/nar/")
         && let Some(hash) = share.hash_for_nar_request(&format!("nar/{query}"))
@@ -1405,7 +1408,11 @@ mod tests {
                 client.read_to_end(&mut response).await.unwrap();
                 task.await.unwrap().unwrap();
                 let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-                assert!(response.starts_with(b"HTTP/1.1 200"));
+                let expected_header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    expected.len()
+                );
+                assert_eq!(&response[..split], expected_header.as_bytes());
                 assert_eq!(&response[split..], expected);
             }
         });
