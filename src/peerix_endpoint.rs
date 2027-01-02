@@ -28,8 +28,8 @@ use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{
-        Connection, ConnectionError, QuicTransportConfig, ReadToEndError, RecvStream, SendStream,
-        VarInt, presets,
+        Connection, ConnectionError, MtuDiscoveryConfig, QuicTransportConfig, ReadToEndError,
+        RecvStream, SendStream, VarInt, presets,
     },
 };
 use narjar::object::{NarHash, NarIdentity};
@@ -49,6 +49,8 @@ const SPOOL_CHUNK: usize = 128 * 1024;
 const QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
 const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const QUIC_MTU_UPPER_BOUND: u16 = 65_527;
+const QUIC_MTU_MINIMUM_CHANGE: u16 = 256;
 const FETCH_NAR_CHUNK_BATCH: usize = 16;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
@@ -529,13 +531,37 @@ impl PeerEndpoint {
         expected: NarIdentity,
         output: &mut W,
     ) -> Result<(), String> {
+        let mut sink = NarOutput::Writer {
+            output,
+            hasher: Sha256::new(),
+        };
         let attempt = fetch_nar_pooled(
             &self.endpoint,
             &self.pool,
             addr,
             query,
             expected,
-            output,
+            &mut sink,
+            self.stall_timeout,
+        );
+        with_peer_backoff(&self.backoff, addr.id, attempt).await
+    }
+
+    pub(crate) async fn fetch_nar_chunks(
+        &self,
+        addr: &EndpointAddr,
+        query: &str,
+        expected: NarIdentity,
+        tx: tokio::sync::mpsc::Sender<Bytes>,
+    ) -> Result<(), String> {
+        let mut sink: NarOutput<'_, tokio::io::Sink> = NarOutput::Chunks { tx };
+        let attempt = fetch_nar_pooled(
+            &self.endpoint,
+            &self.pool,
+            addr,
+            query,
+            expected,
+            &mut sink,
             self.stall_timeout,
         );
         with_peer_backoff(&self.backoff, addr.id, attempt).await
@@ -935,10 +961,17 @@ fn peerix_transport_config() -> QuicTransportConfig {
     // noq-proto 1.7.0 defaults stream_receive_window to 1.25 MB and send_window
     // to 10 MB (100 Mbps / 100 ms RTT). Size windows for 4–16 MiB NAR streams
     // while keeping per-connection receive memory bounded (default is VarInt::MAX).
+    // Raise DPLPMTUD upper_bound from 1452 B so jumbo LANs and loopback can probe
+    // up to MAX_UDP_PAYLOAD (65527 B); initial_mtu stays at its 1200 B default.
+    let mut mtu_discovery = MtuDiscoveryConfig::default();
+    mtu_discovery
+        .upper_bound(QUIC_MTU_UPPER_BOUND)
+        .minimum_change(QUIC_MTU_MINIMUM_CHANGE);
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_RECEIVE_WINDOW))
         .send_window(QUIC_SEND_WINDOW)
+        .mtu_discovery_config(Some(mtu_discovery))
         .build()
 }
 
@@ -1689,13 +1722,79 @@ async fn fetch_narinfo_on_connection(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
+enum NarOutput<'a, W: ?Sized> {
+    Writer {
+        output: &'a mut W,
+        hasher: Sha256,
+    },
+    Chunks {
+        tx: tokio::sync::mpsc::Sender<Bytes>,
+    },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
+    async fn write_chunk(
+        &mut self,
+        chunk: Bytes,
+        peer_id: EndpointId,
+        stall_timeout: Duration,
+    ) -> Result<(), FetchFailure> {
+        match self {
+            Self::Writer { output, hasher } => {
+                hasher.update(&chunk);
+                tokio::time::timeout(stall_timeout, output.write_all(&chunk))
+                    .await
+                    .map_err(|_| {
+                        FetchFailure::after_response(PeerFetchError::consumer(format!(
+                            "writing peerix NAR from {peer_id} stalled"
+                        )))
+                    })?
+                    .map_err(|error| {
+                        FetchFailure::after_response(PeerFetchError::consumer(format!(
+                            "cannot write peerix NAR: {error}"
+                        )))
+                    })
+            }
+            Self::Chunks { tx } => tokio::time::timeout(stall_timeout, tx.send(chunk))
+                .await
+                .map_err(|_| {
+                    FetchFailure::after_response(PeerFetchError::consumer(format!(
+                        "sending peerix NAR chunk from {peer_id} stalled"
+                    )))
+                })?
+                .map_err(|error| {
+                    FetchFailure::after_response(PeerFetchError::consumer(format!(
+                        "cannot deliver peerix NAR chunk: {error}"
+                    )))
+                }),
+        }
+    }
+
+    fn finish(&mut self, peer_id: EndpointId, expected: NarIdentity) -> Result<(), FetchFailure> {
+        match self {
+            Self::Writer { hasher, .. } => {
+                let digest = std::mem::replace(hasher, Sha256::new()).finalize();
+                if NarHash::from_digest(digest.into()) != expected.hash() {
+                    return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
+                        "peer {peer_id} sent a NAR with the wrong hash"
+                    ))));
+                }
+                Ok(())
+            }
+            Self::Chunks { .. } => Ok(()),
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn fetch_nar_pooled<W: AsyncWrite + Unpin + ?Sized>(
     endpoint: &Endpoint,
     pool: &Mutex<ConnectionPool>,
     addr: &EndpointAddr,
     query: &str,
     expected: NarIdentity,
-    output: &mut W,
+    output: &mut NarOutput<'_, W>,
     stall_timeout: Duration,
 ) -> Result<(), PeerFetchError> {
     let key = (addr.id, NAR_ALPN);
@@ -1762,7 +1861,7 @@ async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
     peer_id: EndpointId,
     query: &str,
     expected: NarIdentity,
-    output: &mut W,
+    output: &mut NarOutput<'_, W>,
     stall_timeout: Duration,
 ) -> Result<(), FetchFailure> {
     let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
@@ -1804,7 +1903,6 @@ async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
         ))));
     }
     let mut chunks = std::array::from_fn::<_, FETCH_NAR_CHUNK_BATCH, _>(|_| Bytes::new());
-    let mut hasher = Sha256::new();
     while remaining > 0 {
         let count = tokio::time::timeout(stall_timeout, recv.read_many_chunks(&mut chunks))
             .await
@@ -1828,25 +1926,14 @@ async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
             if chunk.is_empty() {
                 continue;
             }
-            if chunk.len() as u64 > remaining {
+            let chunk_len = chunk.len() as u64;
+            if chunk_len > remaining {
                 return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
                     "peer {peer_id} sent bytes after its NAR"
                 ))));
             }
-            hasher.update(&chunk);
-            tokio::time::timeout(stall_timeout, output.write_all(&chunk))
-                .await
-                .map_err(|_| {
-                    FetchFailure::after_response(PeerFetchError::consumer(format!(
-                        "writing peerix NAR from {peer_id} stalled"
-                    )))
-                })?
-                .map_err(|error| {
-                    FetchFailure::after_response(PeerFetchError::consumer(format!(
-                        "cannot write peerix NAR: {error}"
-                    )))
-                })?;
-            remaining -= chunk.len() as u64;
+            output.write_chunk(chunk, peer_id, stall_timeout).await?;
+            remaining -= chunk_len;
         }
     }
     let trailing_count = tokio::time::timeout(stall_timeout, recv.read_chunk(1))
@@ -1866,12 +1953,7 @@ async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
             "peer {peer_id} sent bytes after its NAR"
         ))));
     }
-    if NarHash::from_digest(hasher.finalize().into()) != expected.hash() {
-        return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
-            "peer {peer_id} sent a NAR with the wrong hash"
-        ))));
-    }
-    Ok(())
+    output.finish(peer_id, expected)
 }
 
 #[cfg(test)]
@@ -2388,6 +2470,104 @@ mod tests {
                     .expect_err("invalid peer frame")
             });
             assert!(error.contains(expected_error), "{error}");
+            runtime.block_on(serve).expect("server task");
+        }
+    }
+
+    #[test]
+    fn fetch_nar_chunks_streams_bytes_rejects_framing_and_skips_backoff_on_drop() {
+        let runtime = runtime();
+        let body: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&body).into()),
+            NarSize::new(body.len() as u64),
+        );
+
+        let cases = [
+            (body.len() as u64, body.clone(), false, None),
+            (
+                body.len() as u64 + 1,
+                body.clone(),
+                false,
+                Some("declared NAR size"),
+            ),
+            (
+                body.len() as u64,
+                [body.as_slice(), b"x"].concat(),
+                false,
+                Some("sent bytes after its NAR"),
+            ),
+            (
+                body.len() as u64,
+                body.clone(),
+                true,
+                Some("cannot deliver peerix NAR chunk"),
+            ),
+        ];
+
+        for (declared_size, payload, drop_rx, expected_error) in cases {
+            let peer = runtime
+                .block_on(bind_endpoint(SecretKey::generate(), true))
+                .expect("chunk peer");
+            let peer_addr = peer.addr();
+            let serving = peer.clone();
+            let serve = runtime.spawn(async move {
+                let incoming = serving.accept().await.expect("incoming");
+                let connection = incoming.await.expect("connection");
+                let (mut send, mut recv) = connection.accept_bi().await.expect("streams");
+                let _query = recv.read_to_end(NAR_QUERY_LIMIT).await.expect("query");
+                let _ = send.write_all(&declared_size.to_be_bytes()).await;
+                let _ = send.write_all(&payload).await;
+                let _ = send.finish();
+                connection.closed().await;
+            });
+            let client_state = tempfile::tempdir().expect("client state");
+            let client = PeerEndpoint::start_local(
+                &settings(client_state.path(), Duration::from_secs(2)),
+                None,
+            )
+            .expect("client");
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            if drop_rx {
+                drop(rx);
+                let error = runtime
+                    .block_on(client.fetch_nar_chunks(&peer_addr, HASH, expected, tx))
+                    .expect_err("dropped receiver should fail");
+                assert!(
+                    error.contains(expected_error.expect("error substring")),
+                    "{error}"
+                );
+                assert!(
+                    !client.is_backed_off(peer_addr.id),
+                    "dropped receiver must not poison peer backoff"
+                );
+            } else {
+                let (result, received) = runtime.block_on(async {
+                    tokio::join!(
+                        client.fetch_nar_chunks(&peer_addr, HASH, expected, tx),
+                        async {
+                            let mut out = Vec::new();
+                            while let Some(chunk) = rx.recv().await {
+                                out.extend_from_slice(&chunk);
+                            }
+                            out
+                        }
+                    )
+                });
+                match expected_error {
+                    None => {
+                        result.expect("valid chunk stream");
+                        assert_eq!(received, body);
+                    }
+                    Some(needle) => {
+                        let error = result.expect_err("invalid framing should fail");
+                        assert!(error.contains(needle), "{error}");
+                    }
+                }
+            }
+
+            drop(client);
             runtime.block_on(serve).expect("server task");
         }
     }
