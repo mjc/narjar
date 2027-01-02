@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use narjar::object::{NarRepresentation, WireEncoding};
+use narjar::object::{NarIdentity, NarRepresentation, WireEncoding};
 use ureq::{Agent, http::StatusCode};
 
 use crate::{
@@ -69,7 +69,7 @@ pub(crate) fn hash_store_nar_cancellable(
 ) -> Result<([u8; 32], u64), String> {
     write_store_nar_cancellable(path, std::io::sink(), stopping)
 }
-use payload::measure_encoded_nar;
+use payload::{PreparedNarPayload, prepare_encoded_nar};
 use plan::dependency_waves;
 use root::StoreRoots;
 use signing::sign_metadata;
@@ -595,21 +595,29 @@ impl DestinationClient {
         info: &NarInfoMetadata,
     ) -> Result<PushOutcome, PushError> {
         let narinfo_url = narinfo_url(&self.base_url, info);
-        let payload = prepare_nar_upload(info, compression)?;
-        let nar_name = payload.file_name().to_string();
+        let prepared = prepare_nar_upload(info, compression)?;
+        let representation = prepared.representation();
+        let nar_name = representation.file_name().to_string();
         let nar_url = self.base_url.endpoint(&["nar", &nar_name]);
         let nar_status = put_with_retry_after(
             &self.agent,
             &nar_url,
-            payload.encoded_size().get(),
+            representation.encoded_size().get(),
             "application/x-nix-nar",
             self.authorization.as_deref(),
             self.response_timeout,
-            || open_upload_reader(payload, info).map(ureq::SendBody::from_owned_reader),
+            || {
+                prepared
+                    .open_reader(info)
+                    .map(ureq::SendBody::from_owned_reader)
+            },
         )?;
         self.accept_upload_response(UploadArtifact::Nar, info, nar_status)?;
+        drop(prepared);
 
-        let narinfo = info.serialize(payload).map_err(|error| error.to_string())?;
+        let narinfo = info
+            .serialize(representation)
+            .map_err(|error| error.to_string())?;
         let narinfo_status = put_with_retry_after(
             &self.agent,
             &narinfo_url,
@@ -781,14 +789,39 @@ fn copy_path(
     }
 }
 
+enum PreparedUpload {
+    Raw(NarIdentity),
+    Compressed(PreparedNarPayload),
+}
+
+impl PreparedUpload {
+    const fn representation(&self) -> NarRepresentation {
+        match self {
+            Self::Raw(identity) => NarRepresentation::Raw(*identity),
+            Self::Compressed(payload) => payload.representation(),
+        }
+    }
+
+    fn open_reader(
+        &self,
+        info: &NarInfoMetadata,
+    ) -> Result<Box<dyn std::io::Read + Send>, PushError> {
+        match self {
+            Self::Raw(identity) => open_upload_reader(*identity, info),
+            Self::Compressed(payload) => payload.open_reader(),
+        }
+    }
+}
+
 fn prepare_nar_upload(
     info: &NarInfoMetadata,
     encoding: WireEncoding,
-) -> Result<NarRepresentation, PushError> {
+) -> Result<PreparedUpload, PushError> {
     match encoding {
-        WireEncoding::Raw => Ok(NarRepresentation::Raw(info.claims().identity())),
-        WireEncoding::Compressed(codec) => measure_encoded_nar(info, codec)
-            .map(|encoded| NarRepresentation::compressed(encoded, info.claims().identity())),
+        WireEncoding::Raw => Ok(PreparedUpload::Raw(info.claims().identity())),
+        WireEncoding::Compressed(codec) => {
+            prepare_encoded_nar(info, codec).map(PreparedUpload::Compressed)
+        }
     }
 }
 

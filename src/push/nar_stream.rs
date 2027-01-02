@@ -6,10 +6,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use super::{NarInfoMetadata, PushError, payload::write_encoded_nar};
+use super::{NarInfoMetadata, PushError};
 use crate::{native_store::directory_entry::NativeDirectoryEntry, verified_stream::VerifiedStream};
 use narjar::nar_encode::{EncodeSummary, Encoder, Event};
-use narjar::object::{ContentIdentity, NarRepresentation};
+use narjar::object::{ContentIdentity, NarIdentity, NarRepresentation};
 
 const FILE_BUFFER_SIZE: usize = 64 * 1024;
 
@@ -45,29 +45,25 @@ pub(super) fn local_store_path(store_path: &str) -> Result<PathBuf, PushError> {
 }
 
 pub(super) fn open_upload_reader(
-    representation: NarRepresentation,
+    identity: NarIdentity,
     info: &NarInfoMetadata,
 ) -> Result<Box<dyn Read + Send>, PushError> {
-    open_upload_reader_at(
-        representation,
-        local_store_path(info.claims().store_path())?,
-    )
+    open_upload_reader_at(identity, local_store_path(info.claims().store_path())?)
 }
 
 fn open_upload_reader_at(
-    representation: NarRepresentation,
+    identity: NarIdentity,
     path: PathBuf,
 ) -> Result<Box<dyn Read + Send>, PushError> {
+    let representation = NarRepresentation::Raw(identity);
     let expected = ContentIdentity::new(
         representation.file_name().file_hash(),
         representation.encoded_size(),
     );
     let reader = VerifiedStream::spawn(expected, "narjar-nar-stream", move |writer| {
-        match representation {
-            NarRepresentation::Raw(_) => write_nar(&path, writer).map(|_| ()),
-            NarRepresentation::Compressed(identity) => write_encoded_nar(&path, identity, writer),
-        }
-        .map_err(nar_producer_error)
+        write_nar(&path, writer)
+            .map(|_| ())
+            .map_err(nar_producer_error)
     })
     .map_err(|error| PushError::new(format!("starting NAR serializer: {error}")))?;
     Ok(Box::new(reader))
@@ -196,8 +192,7 @@ mod tests {
     use crate::verified_stream::VerifiedStream;
     use narjar::nar::{Decoder, Event};
     use narjar::object::{
-        ContentIdentity, EncodedFile, EncodedSize, FileHash, NarHash, NarIdentity,
-        NarRepresentation, NarSize,
+        ContentIdentity, EncodedFile, EncodedSize, FileHash, NarHash, NarIdentity, NarSize,
     };
     use sha2::{Digest, Sha256};
 
@@ -295,7 +290,7 @@ mod tests {
     #[test]
     fn darwin_push_projects_and_sorts_nar_names_but_opens_original_paths_for_every_encoding() {
         use crate::cache::nar_compression::encode_and_measure_nar;
-        use narjar::object::{CompressedNarIdentity, CompressionCodec};
+        use narjar::object::{CompressedNarIdentity, CompressionCodec, NarRepresentation};
         let directory = tempfile::tempdir().expect("create case-hacked Nix store fixture");
         for (name, contents) in [
             ("README", b"upper".as_slice()),
@@ -328,28 +323,40 @@ mod tests {
             Some(CompressionCodec::Xz),
             Some(CompressionCodec::Zstd),
         ] {
-            let (representation, expected) = match codec {
-                None => (NarRepresentation::Raw(decoded), expected_raw.clone()),
+            let mut actual = Vec::new();
+            match codec {
+                None => {
+                    open_upload_reader_at(decoded, directory.path().to_owned())
+                        .expect("start verified producer")
+                        .read_to_end(&mut actual)
+                        .expect("raw upload encoding must match the canonical NAR identity");
+                    assert_eq!(actual, expected_raw);
+                }
                 Some(codec) => {
-                    let mut encoded = Vec::new();
-                    let identity = encode_and_measure_nar(codec, &mut encoded, |output| {
+                    let mut expected = Vec::new();
+                    let identity = encode_and_measure_nar(codec, &mut expected, |output| {
                         output.write_all(&expected_raw)
                     })
                     .expect("encode independently constructed canonical NAR");
-                    (
-                        NarRepresentation::Compressed(CompressedNarIdentity::new(
-                            identity, decoded,
-                        )),
-                        encoded,
+                    let expected_representation = NarRepresentation::Compressed(
+                        CompressedNarIdentity::new(identity, decoded),
+                    );
+                    let prepared = super::super::payload::prepare_encoded_nar_with_limit(
+                        directory.path(),
+                        decoded,
+                        codec,
+                        super::super::payload::MAX_IN_MEMORY_ENCODED_NAR,
                     )
+                    .expect("prepare compressed NAR payload");
+                    assert_eq!(prepared.representation(), expected_representation);
+                    prepared
+                        .open_reader()
+                        .expect("open prepared compressed NAR reader")
+                        .read_to_end(&mut actual)
+                        .expect("compressed upload encoding must match the canonical NAR identity");
+                    assert_eq!(actual, expected);
                 }
-            };
-            let mut actual = Vec::new();
-            open_upload_reader_at(representation, directory.path().to_owned())
-                .expect("start verified producer")
-                .read_to_end(&mut actual)
-                .expect("every upload encoding must match the canonical NAR identity");
-            assert_eq!(actual, expected);
+            }
         }
     }
 
@@ -388,11 +395,9 @@ mod tests {
         )
         .expect("valid fixture metadata");
 
-        let mut reader = open_upload_reader_at(
-            NarRepresentation::Raw(info.claims().identity()),
-            directory.path().to_owned(),
-        )
-        .expect("open NAR stream");
+        let mut reader =
+            open_upload_reader_at(info.claims().identity(), directory.path().to_owned())
+                .expect("open NAR stream");
         let mut actual = Vec::new();
         reader
             .read_to_end(&mut actual)
