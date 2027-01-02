@@ -24,12 +24,12 @@ use std::{
 };
 
 use crate::{cache::storage::StoreHash, peer_backoff::PeerBackoff, peer_share::ShareIndex};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{
-        Connection, ConnectionError, MtuDiscoveryConfig, QuicTransportConfig, ReadToEndError,
-        RecvStream, SendStream, VarInt, presets,
+        Connection, ConnectionError, QuicTransportConfig, ReadToEndError, RecvStream, SendStream,
+        VarInt, presets,
     },
 };
 use narjar::object::{NarHash, NarIdentity};
@@ -49,9 +49,9 @@ const SPOOL_CHUNK: usize = 128 * 1024;
 const QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
 const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
-const QUIC_MTU_UPPER_BOUND: u16 = 65_527;
-const QUIC_MTU_MINIMUM_CHANGE: u16 = 256;
 const FETCH_NAR_CHUNK_BATCH: usize = 16;
+const FETCH_NAR_COALESCE_MIN_BYTES: usize = 64 * 1024;
+const FETCH_NAR_COALESCE_CAP_BYTES: usize = 128 * 1024;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
@@ -554,7 +554,10 @@ impl PeerEndpoint {
         expected: NarIdentity,
         tx: tokio::sync::mpsc::Sender<Bytes>,
     ) -> Result<(), String> {
-        let mut sink: NarOutput<'_, tokio::io::Sink> = NarOutput::Chunks { tx };
+        let mut sink: NarOutput<'_, tokio::io::Sink> = NarOutput::Chunks {
+            tx,
+            buf: BytesMut::new(),
+        };
         let attempt = fetch_nar_pooled(
             &self.endpoint,
             &self.pool,
@@ -961,17 +964,10 @@ fn peerix_transport_config() -> QuicTransportConfig {
     // noq-proto 1.7.0 defaults stream_receive_window to 1.25 MB and send_window
     // to 10 MB (100 Mbps / 100 ms RTT). Size windows for 4–16 MiB NAR streams
     // while keeping per-connection receive memory bounded (default is VarInt::MAX).
-    // Raise DPLPMTUD upper_bound from 1452 B so jumbo LANs and loopback can probe
-    // up to MAX_UDP_PAYLOAD (65527 B); initial_mtu stays at its 1200 B default.
-    let mut mtu_discovery = MtuDiscoveryConfig::default();
-    mtu_discovery
-        .upper_bound(QUIC_MTU_UPPER_BOUND)
-        .minimum_change(QUIC_MTU_MINIMUM_CHANGE);
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_RECEIVE_WINDOW))
         .send_window(QUIC_SEND_WINDOW)
-        .mtu_discovery_config(Some(mtu_discovery))
         .build()
 }
 
@@ -1729,11 +1725,32 @@ enum NarOutput<'a, W: ?Sized> {
     },
     Chunks {
         tx: tokio::sync::mpsc::Sender<Bytes>,
+        buf: BytesMut,
     },
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
+    async fn send_bytes_chunk(
+        tx: &tokio::sync::mpsc::Sender<Bytes>,
+        chunk: Bytes,
+        peer_id: EndpointId,
+        stall_timeout: Duration,
+    ) -> Result<(), FetchFailure> {
+        tokio::time::timeout(stall_timeout, tx.send(chunk))
+            .await
+            .map_err(|_| {
+                FetchFailure::after_response(PeerFetchError::consumer(format!(
+                    "sending peerix NAR chunk from {peer_id} stalled"
+                )))
+            })?
+            .map_err(|error| {
+                FetchFailure::after_response(PeerFetchError::consumer(format!(
+                    "cannot deliver peerix NAR chunk: {error}"
+                )))
+            })
+    }
+
     async fn write_chunk(
         &mut self,
         chunk: Bytes,
@@ -1756,19 +1773,38 @@ impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
                         )))
                     })
             }
-            Self::Chunks { tx } => tokio::time::timeout(stall_timeout, tx.send(chunk))
-                .await
-                .map_err(|_| {
-                    FetchFailure::after_response(PeerFetchError::consumer(format!(
-                        "sending peerix NAR chunk from {peer_id} stalled"
-                    )))
-                })?
-                .map_err(|error| {
-                    FetchFailure::after_response(PeerFetchError::consumer(format!(
-                        "cannot deliver peerix NAR chunk: {error}"
-                    )))
-                }),
+            Self::Chunks { tx, buf } => {
+                // Coalesce small QUIC packet payloads up to >= 64 KiB so
+                // VerifiedNarWriter hits its zero-shift fast path and mpsc
+                // wakeups drop ~45x compared to forwarding 1.4 KiB datagrams.
+                if buf.is_empty() && chunk.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
+                    return Self::send_bytes_chunk(tx, chunk, peer_id, stall_timeout).await;
+                }
+                if buf.capacity() == 0 {
+                    buf.reserve(FETCH_NAR_COALESCE_CAP_BYTES.max(chunk.len()));
+                }
+                buf.extend_from_slice(&chunk);
+                if buf.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
+                    let frame = buf.split().freeze();
+                    return Self::send_bytes_chunk(tx, frame, peer_id, stall_timeout).await;
+                }
+                Ok(())
+            }
         }
+    }
+
+    async fn flush(
+        &mut self,
+        peer_id: EndpointId,
+        stall_timeout: Duration,
+    ) -> Result<(), FetchFailure> {
+        if let Self::Chunks { tx, buf } = self
+            && !buf.is_empty()
+        {
+            let frame = buf.split().freeze();
+            Self::send_bytes_chunk(tx, frame, peer_id, stall_timeout).await?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, peer_id: EndpointId, expected: NarIdentity) -> Result<(), FetchFailure> {
@@ -1936,6 +1972,7 @@ async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
             remaining -= chunk_len;
         }
     }
+    output.flush(peer_id, stall_timeout).await?;
     let trailing_count = tokio::time::timeout(stall_timeout, recv.read_chunk(1))
         .await
         .map_err(|_| {
