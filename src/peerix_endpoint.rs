@@ -7,6 +7,7 @@
 //! a fallback, and tests bind loopback with that fallback removed.
 
 use std::{
+    collections::BTreeMap,
     fmt::Display,
     fs::{self, OpenOptions},
     future::Future,
@@ -23,7 +24,10 @@ use crate::{cache::storage::StoreHash, peer_backoff::PeerBackoff, peer_share::Sh
 use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
-    endpoint::{Connection, QuicTransportConfig, SendStream, VarInt, presets},
+    endpoint::{
+        Connection, ConnectionError, QuicTransportConfig, ReadToEndError, RecvStream, SendStream,
+        VarInt, presets,
+    },
 };
 use narjar::object::{NarHash, NarIdentity};
 use sha2::{Digest, Sha256};
@@ -53,8 +57,145 @@ const MAX_CONCURRENT_LAN_UDP_RESOLVES: usize = 16;
 const LAN_UDP_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_IN_MEMORY_NAR_SPOOL: usize = 1024 * 1024;
 const SPOOL_READ_BUFFERS: usize = 2;
+const MAX_STREAMS_PER_CONNECTION: usize = 16;
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_POOLED_CONNECTIONS: usize = 128;
+#[cfg_attr(not(test), allow(dead_code))]
+const SINGLE_STREAM_COOLDOWN: Duration = Duration::from_secs(600);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+type PoolKey = (EndpointId, &'static [u8]);
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct PooledConnection {
+    connection: Connection,
+    last_used: u64,
+}
+
+#[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ConnectionPool {
+    entries: BTreeMap<PoolKey, PooledConnection>,
+    single_stream: BTreeMap<PoolKey, Instant>,
+    next_seq: u64,
+}
+
+impl ConnectionPool {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.single_stream.clear();
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn get(&mut self, key: PoolKey) -> Option<Connection> {
+        if self.is_single_stream(key, Instant::now()) {
+            return None;
+        }
+        let next_seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        if entry.connection.close_reason().is_some() {
+            self.entries.remove(&key);
+            return None;
+        }
+        entry.last_used = next_seq;
+        Some(entry.connection.clone())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn insert(&mut self, key: PoolKey, connection: Connection) {
+        if connection.close_reason().is_some() || self.is_single_stream(key, Instant::now()) {
+            return;
+        }
+        let next_seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_POOLED_CONNECTIONS {
+            self.entries
+                .retain(|_, entry| entry.connection.close_reason().is_none());
+        }
+        while !self.entries.contains_key(&key) && self.entries.len() >= MAX_POOLED_CONNECTIONS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            PooledConnection {
+                connection,
+                last_used: next_seq,
+            },
+        );
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn remove_if_same(&mut self, key: PoolKey, connection: &Connection) {
+        let matches = self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.connection.stable_id() == connection.stable_id());
+        if matches {
+            self.entries.remove(&key);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn mark_single_stream(&mut self, key: PoolKey) {
+        let now = Instant::now();
+        self.entries.remove(&key);
+        if !self.single_stream.contains_key(&key)
+            && self.single_stream.len() >= MAX_POOLED_CONNECTIONS
+        {
+            self.single_stream.retain(|_, until| *until > now);
+        }
+        while !self.single_stream.contains_key(&key)
+            && self.single_stream.len() >= MAX_POOLED_CONNECTIONS
+        {
+            let Some(oldest) = self
+                .single_stream
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.single_stream.remove(&oldest);
+        }
+        if let Some(until) = now.checked_add(SINGLE_STREAM_COOLDOWN) {
+            self.single_stream.insert(key, until);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn is_single_stream(&mut self, key: PoolKey, now: Instant) -> bool {
+        let Some(&until) = self.single_stream.get(&key) else {
+            return false;
+        };
+        if now >= until {
+            self.single_stream.remove(&key);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn connection_id(&self, key: PoolKey) -> Option<usize> {
+        self.entries
+            .get(&key)
+            .map(|entry| entry.connection.stable_id())
+    }
+}
+
+fn lock_pool(pool: &Mutex<ConnectionPool>) -> std::sync::MutexGuard<'_, ConnectionPool> {
+    pool.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[derive(Debug)]
 enum PeerFetchError {
@@ -109,6 +250,7 @@ pub(crate) struct PeerEndpoint {
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
     shutdown_deadline: Mutex<Option<Instant>>,
     backoff: PeerBackoff<EndpointId>,
+    pool: Mutex<ConnectionPool>,
     #[cfg_attr(not(test), allow(dead_code))]
     stall_timeout: Duration,
 }
@@ -150,6 +292,7 @@ impl PeerEndpoint {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(true);
         }
+        lock_pool(&self.pool).clear();
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
@@ -196,11 +339,8 @@ impl PeerEndpoint {
         addr: &EndpointAddr,
         hash: &str,
     ) -> Result<Option<Vec<u8>>, String> {
-        let attempt = async {
-            fetch_narinfo(&self.endpoint, addr, hash, self.stall_timeout)
-                .await
-                .map_err(PeerFetchError::Peer)
-        };
+        let attempt =
+            fetch_narinfo_pooled(&self.endpoint, &self.pool, addr, hash, self.stall_timeout);
         with_peer_backoff(&self.backoff, addr.id, attempt).await
     }
 
@@ -257,8 +397,9 @@ impl PeerEndpoint {
         expected: NarIdentity,
         output: &mut W,
     ) -> Result<(), String> {
-        let attempt = fetch_nar(
+        let attempt = fetch_nar_pooled(
             &self.endpoint,
+            &self.pool,
             addr,
             query,
             expected,
@@ -338,6 +479,7 @@ impl PeerEndpoint {
             shutdown: Some(shutdown),
             shutdown_deadline: Mutex::new(None),
             backoff: PeerBackoff::default(),
+            pool: Mutex::new(ConnectionPool::default()),
             stall_timeout,
         })
     }
@@ -540,6 +682,7 @@ impl Drop for PeerEndpoint {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(true);
         }
+        lock_pool(&self.pool).clear();
         if let Some(runtime) = self.runtime.take() {
             let endpoint = self.endpoint.clone();
             let deadline = {
@@ -708,32 +851,87 @@ async fn accept_loop(
                     break;
                 };
                 let share = share.clone();
+                let connection_shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
                     };
-                    serve_connection(connection, share, stall_timeout).await;
+                    serve_connection(connection, share, stall_timeout, connection_shutdown).await;
                 });
             }
         }
     }
 }
 
+fn is_clean_connection_close(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::ApplicationClosed(_)
+            | ConnectionError::LocallyClosed
+            | ConnectionError::TimedOut
+    )
+}
+
 async fn serve_connection(
     connection: Connection,
     share: Option<Arc<ShareIndex>>,
     stall_timeout: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let alpn = connection.alpn().to_vec();
-    let served = if alpn.as_slice() == NARINFO_ALPN {
-        serve_narinfo(connection, share, stall_timeout).await
+    let is_narinfo = if alpn.as_slice() == NARINFO_ALPN {
+        true
     } else if alpn.as_slice() == NAR_ALPN {
-        serve_nar(connection, share, stall_timeout).await
+        false
     } else {
-        Err("peerix connection used an unknown protocol".to_owned())
+        eprintln!("narjar: peerix request failed: peerix connection used an unknown protocol");
+        return;
     };
-    if let Err(error) = served {
-        eprintln!("narjar: peerix request failed: {error}");
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONNECTION));
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|shutting_down| *shutting_down) => break,
+            permit = Arc::clone(&permits).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|shutting_down| *shutting_down) => break,
+            accepted = tokio::time::timeout(stall_timeout, connection.accept_bi()) => accepted,
+        };
+        let (send, recv) = match accepted {
+            Ok(Ok(streams)) => streams,
+            Ok(Err(error)) => {
+                if !is_clean_connection_close(&error) {
+                    eprintln!("narjar: peerix request failed: {error}");
+                }
+                break;
+            }
+            Err(_elapsed) => {
+                if permits.available_permits() < MAX_STREAMS_PER_CONNECTION {
+                    continue;
+                }
+                break;
+            }
+        };
+        let share = share.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let served = if is_narinfo {
+                serve_narinfo_stream(send, recv, share, stall_timeout).await
+            } else {
+                serve_nar_stream(send, recv, share, stall_timeout).await
+            };
+            if let Err(error) = served {
+                eprintln!("narjar: peerix request failed: {error}");
+            }
+        });
     }
 }
 
@@ -749,68 +947,80 @@ async fn wait_for<T, E: std::fmt::Display>(
     }
 }
 
-async fn serve_narinfo(
-    connection: Connection,
+async fn serve_narinfo_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
     share: Option<Arc<ShareIndex>>,
     stall_timeout: Duration,
 ) -> Result<(), String> {
-    let (mut send, mut recv) =
-        wait_for(stall_timeout, "narinfo accept", connection.accept_bi()).await?;
-    let query = wait_for(
-        stall_timeout,
-        "narinfo read",
-        recv.read_to_end(NARINFO_QUERY_LIMIT),
-    )
-    .await?;
-    let hash = std::str::from_utf8(&query)
-        .map_err(|_| "peerix narinfo query is not UTF-8".to_owned())?
-        .trim();
-    let body = match (StoreHash::parse(hash).ok(), share.as_ref()) {
-        (Some(hash), Some(share)) => {
-            ShareIndex::resolve_narinfo_async(share, hash, stall_timeout).await
-        }
-        _ => None,
-    };
-    let response = body.as_deref().unwrap_or(NOT_FOUND);
-    wait_for(stall_timeout, "narinfo write", send.write_all(response)).await?;
-    finish_response(&mut send, &connection, stall_timeout).await
+    let result = async {
+        let query = wait_for(
+            stall_timeout,
+            "narinfo read",
+            recv.read_to_end(NARINFO_QUERY_LIMIT),
+        )
+        .await?;
+        let hash = std::str::from_utf8(&query)
+            .map_err(|_| "peerix narinfo query is not UTF-8".to_owned())?
+            .trim();
+        let body = match (StoreHash::parse(hash).ok(), share.as_ref()) {
+            (Some(hash), Some(share)) => {
+                ShareIndex::resolve_narinfo_async(share, hash, stall_timeout).await
+            }
+            _ => None,
+        };
+        let response = body.as_deref().unwrap_or(NOT_FOUND);
+        wait_for(stall_timeout, "narinfo write", send.write_all(response)).await?;
+        send.finish().map_err(|error| error.to_string())
+    }
+    .await;
+    if result.is_err() {
+        let _ = send.reset(VarInt::from_u32(1));
+    }
+    result
 }
 
-async fn serve_nar(
-    connection: Connection,
+async fn serve_nar_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
     share: Option<Arc<ShareIndex>>,
     stall_timeout: Duration,
 ) -> Result<(), String> {
-    let (mut send, mut recv) =
-        wait_for(stall_timeout, "NAR accept", connection.accept_bi()).await?;
-    let query = wait_for(stall_timeout, "NAR read", recv.read_to_end(NAR_QUERY_LIMIT)).await?;
-    let query = std::str::from_utf8(&query)
-        .map_err(|_| "peerix NAR query is not UTF-8".to_owned())?
-        .trim()
-        .to_owned();
-    let Some(share) = share else {
-        return Err("peerix NAR request has no share index".to_owned());
-    };
-    let Some(hash) = share.hash_for_nar_request(&query) else {
-        return Err("peerix NAR request is not offered".to_owned());
-    };
-    let share_for_body = Arc::clone(&share);
-    let prepared = tokio::task::spawn_blocking(move || checked_nar(&share_for_body, &hash))
-        .await
-        .map_err(|error| format!("peerix NAR measurement task failed: {error}"))?;
-    let spool = prepared?;
-    let size = spool
-        .len()
-        .map_err(|error| format!("cannot read the peerix NAR: {error}"))?;
-    wait_for(
-        stall_timeout,
-        "NAR length",
-        send.write_all(&size.to_be_bytes()),
-    )
-    .await?;
+    let result = async {
+        let query = wait_for(stall_timeout, "NAR read", recv.read_to_end(NAR_QUERY_LIMIT)).await?;
+        let query = std::str::from_utf8(&query)
+            .map_err(|_| "peerix NAR query is not UTF-8".to_owned())?
+            .trim()
+            .to_owned();
+        let Some(share) = share else {
+            return Err("peerix NAR request has no share index".to_owned());
+        };
+        let Some(hash) = share.hash_for_nar_request(&query) else {
+            return Err("peerix NAR request is not offered".to_owned());
+        };
+        let share_for_body = Arc::clone(&share);
+        let prepared = tokio::task::spawn_blocking(move || checked_nar(&share_for_body, &hash))
+            .await
+            .map_err(|error| format!("peerix NAR measurement task failed: {error}"))?;
+        let spool = prepared?;
+        let size = spool
+            .len()
+            .map_err(|error| format!("cannot read the peerix NAR: {error}"))?;
+        wait_for(
+            stall_timeout,
+            "NAR length",
+            send.write_all(&size.to_be_bytes()),
+        )
+        .await?;
 
-    stream_checked_nar(&mut send, spool, stall_timeout, "NAR").await?;
-    finish_response(&mut send, &connection, stall_timeout).await
+        stream_checked_nar(&mut send, spool, stall_timeout, "NAR").await?;
+        send.finish().map_err(|error| error.to_string())
+    }
+    .await;
+    if result.is_err() {
+        let _ = send.reset(VarInt::from_u32(1));
+    }
+    result
 }
 
 enum CheckedNar {
@@ -851,6 +1061,29 @@ impl NarSpoolWriter {
         }
     }
 
+    fn new_spilled() -> io::Result<Self> {
+        let file = tempfile::NamedTempFile::new()?;
+        Ok(Self::Spool(io::BufWriter::with_capacity(SPOOL_CHUNK, file)))
+    }
+
+    fn try_write_in_memory(&mut self, buf: &[u8]) -> bool {
+        let Self::InMemory { bytes, limit } = self else {
+            return false;
+        };
+        let Some(target) = bytes.len().checked_add(buf.len()) else {
+            return false;
+        };
+        if target > *limit {
+            return false;
+        }
+        if target > bytes.capacity() {
+            let next_cap = bytes.capacity().saturating_mul(2).max(target).min(*limit);
+            bytes.reserve_exact(next_cap - bytes.len());
+        }
+        bytes.extend_from_slice(buf);
+        true
+    }
+
     fn spill(&mut self) -> io::Result<&mut io::BufWriter<tempfile::NamedTempFile>> {
         if let Self::InMemory { bytes, .. } = self {
             let file = tempfile::NamedTempFile::new()?;
@@ -882,26 +1115,14 @@ impl NarSpoolWriter {
 
 impl Write for NarSpoolWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Self::InMemory { bytes, limit } = self
-            && bytes
-                .len()
-                .checked_add(buf.len())
-                .is_some_and(|n| n <= *limit)
-        {
-            bytes.extend_from_slice(buf);
+        if self.try_write_in_memory(buf) {
             return Ok(buf.len());
         }
         self.spill()?.write(buf)
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if let Self::InMemory { bytes, limit } = self
-            && bytes
-                .len()
-                .checked_add(buf.len())
-                .is_some_and(|n| n <= *limit)
-        {
-            bytes.extend_from_slice(buf);
+        if self.try_write_in_memory(buf) {
             return Ok(());
         }
         self.spill()?.write_all(buf)
@@ -915,32 +1136,34 @@ impl Write for NarSpoolWriter {
     }
 }
 
+fn offered_nar_size_hint(share: &ShareIndex, hash: &StoreHash) -> Option<u64> {
+    let narinfo = share.narinfo(hash)?;
+    std::str::from_utf8(&narinfo)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("NarSize:")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+        })
+}
+
 /// Serialize the NAR once, check it, and keep those bytes for the frame.
 ///
 /// The length prefix cannot be taken back. A second read of the store path
 /// could send different bytes after the hash had already passed.
 fn checked_nar(share: &ShareIndex, hash: &StoreHash) -> Result<CheckedNar, String> {
-    let mut spool = NarSpoolWriter::new(MAX_IN_MEMORY_NAR_SPOOL);
+    let mut spool = if offered_nar_size_hint(share, hash)
+        .is_some_and(|size| size > MAX_IN_MEMORY_NAR_SPOOL as u64)
+    {
+        NarSpoolWriter::new_spilled()
+            .map_err(|error| format!("cannot create the peerix NAR spool: {error}"))?
+    } else {
+        NarSpoolWriter::new(MAX_IN_MEMORY_NAR_SPOOL)
+    };
     share
         .write_nar(hash, &mut spool)
         .map_err(|error| error.to_string())?;
     spool.finish()
-}
-
-/// Finish the response and keep the connection until the peer has read it.
-///
-/// Dropping the connection sends CONNECTION_CLOSE, and the peer may discard
-/// stream bytes it has not delivered to the application yet.
-async fn finish_response(
-    send: &mut SendStream,
-    connection: &Connection,
-    stall_timeout: Duration,
-) -> Result<(), String> {
-    send.finish().map_err(|error| error.to_string())?;
-    match tokio::time::timeout(stall_timeout, connection.closed()).await {
-        Ok(_reason) => Ok(()),
-        Err(_elapsed) => Err("peerix peer did not finish reading the response".to_owned()),
-    }
 }
 
 trait NarSink {
@@ -1136,32 +1359,193 @@ async fn stream_checked_nar<S: NarSink>(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-async fn fetch_narinfo(
+struct FetchFailure {
+    error: PeerFetchError,
+    before_response: bool,
+    stalled: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl FetchFailure {
+    fn pre_response(error: PeerFetchError) -> Self {
+        Self {
+            error,
+            before_response: true,
+            stalled: false,
+        }
+    }
+
+    fn pre_response_stalled(error: PeerFetchError) -> Self {
+        Self {
+            error,
+            before_response: true,
+            stalled: true,
+        }
+    }
+
+    fn after_response(error: PeerFetchError) -> Self {
+        Self {
+            error,
+            before_response: false,
+            stalled: false,
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn connect_fresh(
     endpoint: &Endpoint,
+    addr: &EndpointAddr,
+    alpn: &'static [u8],
+    stall_timeout: Duration,
+    stall_label: &str,
+    connect_label: &str,
+) -> Result<Connection, PeerFetchError> {
+    tokio::time::timeout(stall_timeout, endpoint.connect(addr.clone(), alpn))
+        .await
+        .map_err(|_| {
+            PeerFetchError::peer(format!(
+                "peerix {stall_label} connection to {} stalled",
+                addr.id
+            ))
+        })?
+        .map_err(|error| {
+            PeerFetchError::peer(format!(
+                "cannot connect to {} for {connect_label}: {error}",
+                addr.id
+            ))
+        })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn connect_pooled(
+    endpoint: &Endpoint,
+    pool: &Mutex<ConnectionPool>,
+    addr: &EndpointAddr,
+    alpn: &'static [u8],
+    stall_timeout: Duration,
+    stall_label: &str,
+    connect_label: &str,
+) -> Result<(Connection, bool), PeerFetchError> {
+    let key = (addr.id, alpn);
+    if let Some(connection) = lock_pool(pool).get(key) {
+        return Ok((connection, true));
+    }
+    let connection = connect_fresh(
+        endpoint,
+        addr,
+        alpn,
+        stall_timeout,
+        stall_label,
+        connect_label,
+    )
+    .await?;
+    Ok((connection, false))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn fetch_narinfo_pooled(
+    endpoint: &Endpoint,
+    pool: &Mutex<ConnectionPool>,
     addr: &EndpointAddr,
     hash: &str,
     stall_timeout: Duration,
-) -> Result<Option<Vec<u8>>, String> {
-    let connection =
-        tokio::time::timeout(stall_timeout, endpoint.connect(addr.clone(), NARINFO_ALPN))
-            .await
-            .map_err(|_| format!("peerix narinfo connection to {} stalled", addr.id))?
-            .map_err(|error| format!("cannot connect to {} for narinfo: {error}", addr.id))?;
+) -> Result<Option<Vec<u8>>, PeerFetchError> {
+    let key = (addr.id, NARINFO_ALPN);
+    let (connection, reused) = connect_pooled(
+        endpoint,
+        pool,
+        addr,
+        NARINFO_ALPN,
+        stall_timeout,
+        "narinfo",
+        "narinfo",
+    )
+    .await?;
+    match fetch_narinfo_on_connection(&connection, addr.id, hash, stall_timeout).await {
+        Ok(response) => {
+            if !reused {
+                lock_pool(pool).insert(key, connection);
+            }
+            Ok(response)
+        }
+        Err(failure) => {
+            if reused {
+                lock_pool(pool).remove_if_same(key, &connection);
+                drop(connection);
+            }
+            if reused && failure.before_response {
+                let fresh = connect_fresh(
+                    endpoint,
+                    addr,
+                    NARINFO_ALPN,
+                    stall_timeout,
+                    "narinfo",
+                    "narinfo",
+                )
+                .await?;
+                match fetch_narinfo_on_connection(&fresh, addr.id, hash, stall_timeout).await {
+                    Ok(response) => {
+                        if failure.stalled {
+                            lock_pool(pool).mark_single_stream(key);
+                        } else {
+                            lock_pool(pool).insert(key, fresh);
+                        }
+                        Ok(response)
+                    }
+                    Err(retry_failure) => Err(retry_failure.error),
+                }
+            } else {
+                Err(failure.error)
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn fetch_narinfo_on_connection(
+    connection: &Connection,
+    peer_id: EndpointId,
+    hash: &str,
+    stall_timeout: Duration,
+) -> Result<Option<Vec<u8>>, FetchFailure> {
     let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
-        .map_err(|_| format!("opening a narinfo stream to {} stalled", addr.id))?
-        .map_err(|error| error.to_string())?;
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "opening a narinfo stream to {peer_id} stalled"
+            )))
+        })?
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
     tokio::time::timeout(stall_timeout, send.write_all(hash.trim().as_bytes()))
         .await
-        .map_err(|_| format!("writing a narinfo request to {} stalled", addr.id))?
-        .map_err(|error| error.to_string())?;
-    send.finish().map_err(|error| error.to_string())?;
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "writing a narinfo request to {peer_id} stalled"
+            )))
+        })?
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
+    send.finish()
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
     let response = tokio::time::timeout(stall_timeout, recv.read_to_end(NARINFO_RESPONSE_LIMIT))
         .await
-        .map_err(|_| format!("peerix narinfo read from {} stalled", addr.id))?
-        .map_err(|error| format!("cannot read narinfo from {}: {error}", addr.id))?;
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "peerix narinfo read from {peer_id} stalled"
+            )))
+        })?
+        .map_err(|error| {
+            let failure =
+                PeerFetchError::peer(format!("cannot read narinfo from {peer_id}: {error}"));
+            match error {
+                ReadToEndError::TooLong => FetchFailure::after_response(failure),
+                ReadToEndError::Read(_) => FetchFailure::pre_response(failure),
+            }
+        })?;
     if response.is_empty() {
-        return Err(format!("peer {} closed narinfo without a body", addr.id));
+        return Err(FetchFailure::pre_response(PeerFetchError::peer(format!(
+            "peer {peer_id} closed narinfo without a body"
+        ))));
     }
     if response.as_slice() == NOT_FOUND {
         return Ok(None);
@@ -1170,58 +1554,136 @@ async fn fetch_narinfo(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
+async fn fetch_nar_pooled<W: AsyncWrite + Unpin + ?Sized>(
     endpoint: &Endpoint,
+    pool: &Mutex<ConnectionPool>,
     addr: &EndpointAddr,
     query: &str,
     expected: NarIdentity,
     output: &mut W,
     stall_timeout: Duration,
 ) -> Result<(), PeerFetchError> {
-    let connection = tokio::time::timeout(stall_timeout, endpoint.connect(addr.clone(), NAR_ALPN))
+    let key = (addr.id, NAR_ALPN);
+    let (connection, reused) = connect_pooled(
+        endpoint,
+        pool,
+        addr,
+        NAR_ALPN,
+        stall_timeout,
+        "NAR",
+        "a NAR",
+    )
+    .await?;
+    match fetch_nar_on_connection(&connection, addr.id, query, expected, output, stall_timeout)
         .await
-        .map_err(|_| PeerFetchError::peer(format!("peerix NAR connection to {} stalled", addr.id)))?
-        .map_err(|error| {
-            PeerFetchError::peer(format!("cannot connect to {} for a NAR: {error}", addr.id))
-        })?;
+    {
+        Ok(()) => {
+            if !reused {
+                lock_pool(pool).insert(key, connection);
+            }
+            Ok(())
+        }
+        Err(failure) => {
+            if reused {
+                lock_pool(pool).remove_if_same(key, &connection);
+                drop(connection);
+            }
+            if reused && failure.before_response {
+                let fresh =
+                    connect_fresh(endpoint, addr, NAR_ALPN, stall_timeout, "NAR", "a NAR").await?;
+                match fetch_nar_on_connection(
+                    &fresh,
+                    addr.id,
+                    query,
+                    expected,
+                    output,
+                    stall_timeout,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        if failure.stalled {
+                            lock_pool(pool).mark_single_stream(key);
+                        } else {
+                            lock_pool(pool).insert(key, fresh);
+                        }
+                        Ok(())
+                    }
+                    Err(retry_failure) => Err(retry_failure.error),
+                }
+            } else {
+                Err(failure.error)
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+async fn fetch_nar_on_connection<W: AsyncWrite + Unpin + ?Sized>(
+    connection: &Connection,
+    peer_id: EndpointId,
+    query: &str,
+    expected: NarIdentity,
+    output: &mut W,
+    stall_timeout: Duration,
+) -> Result<(), FetchFailure> {
     let (mut send, mut recv) = tokio::time::timeout(stall_timeout, connection.open_bi())
         .await
-        .map_err(|_| PeerFetchError::peer(format!("opening a NAR stream to {} stalled", addr.id)))?
-        .map_err(PeerFetchError::peer)?;
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "opening a NAR stream to {peer_id} stalled"
+            )))
+        })?
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
     tokio::time::timeout(stall_timeout, send.write_all(query.trim().as_bytes()))
         .await
-        .map_err(|_| PeerFetchError::peer(format!("writing a NAR request to {} stalled", addr.id)))?
-        .map_err(PeerFetchError::peer)?;
-    send.finish().map_err(PeerFetchError::peer)?;
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "writing a NAR request to {peer_id} stalled"
+            )))
+        })?
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
+    send.finish()
+        .map_err(|error| FetchFailure::pre_response(PeerFetchError::peer(error)))?;
     let mut length = [0_u8; 8];
     tokio::time::timeout(stall_timeout, recv.read_exact(&mut length))
         .await
-        .map_err(|_| PeerFetchError::peer(format!("peerix NAR length from {} stalled", addr.id)))?
+        .map_err(|_| {
+            FetchFailure::pre_response_stalled(PeerFetchError::peer(format!(
+                "peerix NAR length from {peer_id} stalled"
+            )))
+        })?
         .map_err(|error| {
-            PeerFetchError::peer(format!("peer {} closed the NAR stream: {error}", addr.id))
+            FetchFailure::pre_response(PeerFetchError::peer(format!(
+                "peer {peer_id} closed the NAR stream: {error}"
+            )))
         })?;
     let mut remaining = u64::from_be_bytes(length);
     if remaining != expected.size().get() {
-        return Err(PeerFetchError::peer(format!(
-            "peer {} declared NAR size {remaining}, expected {}",
-            addr.id,
+        return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
+            "peer {peer_id} declared NAR size {remaining}, expected {}",
             expected.size().get()
-        )));
+        ))));
     }
     let mut chunks = std::array::from_fn::<_, FETCH_NAR_CHUNK_BATCH, _>(|_| Bytes::new());
     let mut hasher = Sha256::new();
     while remaining > 0 {
         let count = tokio::time::timeout(stall_timeout, recv.read_many_chunks(&mut chunks))
             .await
-            .map_err(|_| PeerFetchError::peer(format!("peerix NAR body from {} stalled", addr.id)))?
+            .map_err(|_| {
+                FetchFailure::after_response(PeerFetchError::peer(format!(
+                    "peerix NAR body from {peer_id} stalled"
+                )))
+            })?
             .map_err(|error| {
-                PeerFetchError::peer(format!("peer {} ended the NAR early: {error}", addr.id))
+                FetchFailure::after_response(PeerFetchError::peer(format!(
+                    "peer {peer_id} ended the NAR early: {error}"
+                )))
             })?
             .ok_or_else(|| {
-                PeerFetchError::peer(format!(
-                    "peer {} ended the NAR early: unexpected EOF",
-                    addr.id
-                ))
+                FetchFailure::after_response(PeerFetchError::peer(format!(
+                    "peer {peer_id} ended the NAR early: unexpected EOF"
+                )))
             })?;
         for chunk in &mut chunks[..count] {
             let chunk = std::mem::take(chunk);
@@ -1229,19 +1691,22 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
                 continue;
             }
             if chunk.len() as u64 > remaining {
-                return Err(PeerFetchError::peer(format!(
-                    "peer {} sent bytes after its NAR",
-                    addr.id
-                )));
+                return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
+                    "peer {peer_id} sent bytes after its NAR"
+                ))));
             }
             hasher.update(&chunk);
             tokio::time::timeout(stall_timeout, output.write_all(&chunk))
                 .await
                 .map_err(|_| {
-                    PeerFetchError::consumer(format!("writing peerix NAR from {} stalled", addr.id))
+                    FetchFailure::after_response(PeerFetchError::consumer(format!(
+                        "writing peerix NAR from {peer_id} stalled"
+                    )))
                 })?
                 .map_err(|error| {
-                    PeerFetchError::consumer(format!("cannot write peerix NAR: {error}"))
+                    FetchFailure::after_response(PeerFetchError::consumer(format!(
+                        "cannot write peerix NAR: {error}"
+                    )))
                 })?;
             remaining -= chunk.len() as u64;
         }
@@ -1249,25 +1714,24 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
     let trailing_count = tokio::time::timeout(stall_timeout, recv.read_chunk(1))
         .await
         .map_err(|_| {
-            PeerFetchError::peer(format!("peerix NAR completion from {} stalled", addr.id))
+            FetchFailure::after_response(PeerFetchError::peer(format!(
+                "peerix NAR completion from {peer_id} stalled"
+            )))
         })?
         .map_err(|error| {
-            PeerFetchError::peer(format!(
-                "cannot finish peerix NAR from {}: {error}",
-                addr.id
-            ))
+            FetchFailure::after_response(PeerFetchError::peer(format!(
+                "cannot finish peerix NAR from {peer_id}: {error}"
+            )))
         })?;
     if trailing_count.is_some_and(|chunk| !chunk.is_empty()) {
-        return Err(PeerFetchError::peer(format!(
-            "peer {} sent bytes after its NAR",
-            addr.id
-        )));
+        return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
+            "peer {peer_id} sent bytes after its NAR"
+        ))));
     }
     if NarHash::from_digest(hasher.finalize().into()) != expected.hash() {
-        return Err(PeerFetchError::peer(format!(
-            "peer {} sent a NAR with the wrong hash",
-            addr.id
-        )));
+        return Err(FetchFailure::after_response(PeerFetchError::peer(format!(
+            "peer {peer_id} sent a NAR with the wrong hash"
+        ))));
     }
     Ok(())
 }
@@ -1824,6 +2288,7 @@ mod tests {
             } else {
                 assert!(fetched.is_err(), "oversize narinfo response was accepted");
             }
+            drop(client);
             runtime.block_on(serve).expect("server task");
         }
     }
@@ -2037,5 +2502,259 @@ mod tests {
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(started.elapsed() < stall);
+    }
+
+    #[test]
+    fn pooled_connections_reuse_across_requests_and_recover_after_server_close() {
+        let (_root, share, narinfo) = offered_share(b"pooled peerix payload");
+        let mut body = Vec::new();
+        share
+            .write_nar(&StoreHash::parse(HASH).expect("hash"), &mut body)
+            .expect("nar body");
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&body).into()),
+            NarSize::new(body.len() as u64),
+        );
+
+        let runtime = runtime();
+        let server = runtime
+            .block_on(bind_endpoint(SecretKey::generate(), true))
+            .expect("pooled server");
+        let server_addr = server.addr();
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let active_connections: Arc<Mutex<Vec<Connection>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_connections = Arc::clone(&accepted_connections);
+        let tracked = Arc::clone(&active_connections);
+        let answer = narinfo.clone();
+        let server_body = body.clone();
+        runtime.spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                seen_connections.fetch_add(1, Ordering::SeqCst);
+                tracked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(connection.clone());
+                let answer = answer.clone();
+                let server_body = server_body.clone();
+                tokio::spawn(async move {
+                    let alpn = connection.alpn().to_vec();
+                    loop {
+                        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                            break;
+                        };
+                        let Ok(_query) = recv.read_to_end(NAR_QUERY_LIMIT).await else {
+                            break;
+                        };
+                        if alpn.as_slice() == NARINFO_ALPN {
+                            if send.write_all(&answer).await.is_err() || send.finish().is_err() {
+                                break;
+                            }
+                        } else if alpn.as_slice() == NAR_ALPN {
+                            if send
+                                .write_all(&server_body.len().to_be_bytes())
+                                .await
+                                .is_err()
+                                || send.write_all(&server_body).await.is_err()
+                                || send.finish().is_err()
+                            {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client_state = tempfile::tempdir().expect("client state");
+        let client =
+            PeerEndpoint::start_local(&settings(client_state.path(), Duration::from_secs(2)), None)
+                .expect("client");
+
+        // Two sequential narinfo requests reuse one QUIC connection.
+        let first_info = runtime
+            .block_on(client.fetch_narinfo(&server_addr, HASH))
+            .expect("first narinfo");
+        assert_eq!(first_info.as_deref(), Some(narinfo.as_slice()));
+        let info_conn_1 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NARINFO_ALPN))
+            .expect("pooled narinfo connection");
+        let second_info = runtime
+            .block_on(client.fetch_narinfo(&server_addr, HASH))
+            .expect("second narinfo");
+        assert_eq!(second_info.as_deref(), Some(narinfo.as_slice()));
+        let info_conn_2 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NARINFO_ALPN))
+            .expect("reused narinfo connection");
+        assert_eq!(info_conn_1, info_conn_2);
+        assert_eq!(accepted_connections.load(Ordering::SeqCst), 1);
+
+        // Two sequential NAR requests reuse one QUIC connection.
+        let mut first_nar = Vec::new();
+        runtime
+            .block_on(client.fetch_nar(&server_addr, HASH, expected, &mut first_nar))
+            .expect("first nar");
+        assert_eq!(first_nar, body);
+        let nar_conn_1 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NAR_ALPN))
+            .expect("pooled nar connection");
+        let mut second_nar = Vec::new();
+        runtime
+            .block_on(client.fetch_nar(&server_addr, HASH, expected, &mut second_nar))
+            .expect("second nar");
+        assert_eq!(second_nar, body);
+        let nar_conn_2 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NAR_ALPN))
+            .expect("reused nar connection");
+        assert_eq!(nar_conn_1, nar_conn_2);
+        assert_eq!(accepted_connections.load(Ordering::SeqCst), 2);
+
+        // Closing the pooled server connections recovers transparently on the next calls.
+        let to_close: Vec<Connection> = active_connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for conn in to_close {
+            conn.close(VarInt::from_u32(0), b"restart");
+        }
+        let recovered_info = runtime
+            .block_on(client.fetch_narinfo(&server_addr, HASH))
+            .expect("recovered narinfo");
+        assert_eq!(recovered_info.as_deref(), Some(narinfo.as_slice()));
+        let info_conn_3 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NARINFO_ALPN))
+            .expect("reconnected narinfo connection");
+        assert_ne!(info_conn_1, info_conn_3);
+
+        let mut recovered_nar = Vec::new();
+        runtime
+            .block_on(client.fetch_nar(&server_addr, HASH, expected, &mut recovered_nar))
+            .expect("recovered nar");
+        assert_eq!(recovered_nar, body);
+        let nar_conn_3 = lock_pool(&client.pool)
+            .connection_id((server_addr.id, NAR_ALPN))
+            .expect("reconnected nar connection");
+        assert_ne!(nar_conn_1, nar_conn_3);
+        assert_eq!(accepted_connections.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn single_stream_clients_closing_immediately_and_idle_pool_shutdown_cleanly() {
+        let (_root, share, narinfo) = offered_share(b"single-stream payload");
+        let mut body = Vec::new();
+        share
+            .write_nar(&StoreHash::parse(HASH).expect("hash"), &mut body)
+            .expect("nar body");
+        let url = std::str::from_utf8(&narinfo)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL:"))
+            .expect("url")
+            .trim()
+            .to_owned();
+
+        let server_state = tempfile::tempdir().expect("server state");
+        let server = Arc::new(
+            PeerEndpoint::start_local(
+                &settings(server_state.path(), Duration::from_secs(2)),
+                Some(share),
+            )
+            .expect("server"),
+        );
+        let server_addr = server.addr();
+
+        let runtime = runtime();
+        let raw_client = runtime
+            .block_on(bind_endpoint(SecretKey::generate(), true))
+            .expect("raw client");
+        runtime.block_on(async {
+            let conn = raw_client
+                .connect(server_addr.clone(), NARINFO_ALPN)
+                .await
+                .expect("connect narinfo");
+            let (mut send, mut recv) = conn.open_bi().await.expect("open narinfo");
+            send.write_all(HASH.as_bytes()).await.expect("write hash");
+            send.finish().expect("finish hash");
+            let got = recv
+                .read_to_end(NARINFO_RESPONSE_LIMIT)
+                .await
+                .expect("read narinfo");
+            assert_eq!(got, narinfo);
+            conn.close(VarInt::from_u32(0), b"");
+            drop(conn);
+
+            let conn = raw_client
+                .connect(server_addr.clone(), NAR_ALPN)
+                .await
+                .expect("connect nar");
+            let (mut send, mut recv) = conn.open_bi().await.expect("open nar");
+            send.write_all(url.as_bytes()).await.expect("write url");
+            send.finish().expect("finish url");
+            let mut length = [0_u8; 8];
+            recv.read_exact(&mut length).await.expect("read length");
+            let size = u64::from_be_bytes(length) as usize;
+            let mut got = vec![0_u8; size];
+            recv.read_exact(&mut got).await.expect("read nar");
+            assert_eq!(got, body);
+            conn.close(VarInt::from_u32(0), b"");
+            drop(conn);
+        });
+
+        // Leave an idle pooled connection open and verify explicit server shutdown exits promptly.
+        let pooled_state = tempfile::tempdir().expect("pooled client state");
+        let pooled_client =
+            PeerEndpoint::start_local(&settings(pooled_state.path(), Duration::from_secs(5)), None)
+                .expect("pooled client");
+        let fetched = runtime
+            .block_on(pooled_client.fetch_narinfo(&server_addr, HASH))
+            .expect("pooled fetch");
+        assert_eq!(fetched.as_deref(), Some(narinfo.as_slice()));
+
+        server
+            .shutdown_until(Instant::now() + Duration::from_secs(2))
+            .expect("server shutdown should not hang on idle pooled connection");
+        drop(pooled_client);
+    }
+
+    #[test]
+    fn nar_spool_writer_caps_in_memory_growth_and_supports_direct_spill() {
+        let mut writer = NarSpoolWriter::new(1024);
+        writer.write_all(&vec![0x11_u8; 600]).expect("first chunk");
+        if let NarSpoolWriter::InMemory { bytes, limit } = &writer {
+            assert_eq!(*limit, 1024);
+            assert!(bytes.capacity() <= 1024);
+        } else {
+            panic!("expected in-memory writer");
+        }
+        writer.write_all(&vec![0x22_u8; 424]).expect("second chunk");
+        if let NarSpoolWriter::InMemory { bytes, limit } = &writer {
+            assert_eq!(bytes.len(), 1024);
+            assert!(bytes.capacity() <= *limit);
+        } else {
+            panic!("expected in-memory writer at exact limit");
+        }
+        writer.write_all(b"!").expect("overflow spills");
+        assert!(matches!(writer, NarSpoolWriter::Spool(_)));
+        let mut checked = writer.finish().expect("finish spilled");
+        assert_eq!(checked.len().expect("len"), 1025);
+        let mut out = Vec::new();
+        checked.read_to_end(&mut out).expect("read");
+        assert_eq!(out.last(), Some(&b'!'));
+
+        let mut direct = NarSpoolWriter::new_spilled().expect("direct spill");
+        assert!(matches!(direct, NarSpoolWriter::Spool(_)));
+        direct.write_all(b"direct").expect("write direct");
+        let mut checked_direct = direct.finish().expect("finish direct");
+        assert!(matches!(checked_direct, CheckedNar::Spool(_)));
+        let mut direct_out = Vec::new();
+        checked_direct
+            .read_to_end(&mut direct_out)
+            .expect("read direct");
+        assert_eq!(direct_out, b"direct");
     }
 }
