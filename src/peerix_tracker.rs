@@ -4,7 +4,7 @@
 //! from upstream GETs. Local announcements stay here and are not posted back.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     io::{Cursor, Read},
     net::IpAddr,
     sync::{Arc, Mutex, MutexGuard},
@@ -55,6 +55,7 @@ struct State {
     local_peers: HashMap<String, PeerRow>,
     learned_peers: HashMap<String, PeerRow>,
     local_packages: HashMap<String, HashSet<StoreHash>>,
+    local_providers: HashMap<StoreHash, HashSet<String>>,
     pending_packages: HashMap<String, SystemTime>,
     total_packages: usize,
     learned_providers: HashMap<String, Vec<ProviderRow>>,
@@ -85,6 +86,31 @@ impl AsRef<[u8]> for SharedBody {
 }
 
 impl State {
+    fn insert_provider(&mut self, hash: StoreHash, peer_id: &str) {
+        let providers = self.local_providers.entry(hash).or_default();
+        if !providers.contains(peer_id) {
+            providers.insert(peer_id.to_owned());
+        }
+    }
+
+    fn remove_provider(&mut self, hash: StoreHash, peer_id: &str) {
+        if let Entry::Occupied(mut entry) = self.local_providers.entry(hash) {
+            entry.get_mut().remove(peer_id);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn remove_peer_packages(&mut self, peer_id: &str) {
+        if let Some(removed) = self.local_packages.remove(peer_id) {
+            self.total_packages = self.total_packages.saturating_sub(removed.len());
+            for hash in removed {
+                self.remove_provider(hash, peer_id);
+            }
+        }
+    }
+
     fn prune_expired_local_peers(&mut self, now: SystemTime) {
         let expired_pending: Vec<_> = self
             .pending_packages
@@ -94,9 +120,7 @@ impl State {
             .collect();
         for id in expired_pending {
             self.pending_packages.remove(&id);
-            if let Some(removed) = self.local_packages.remove(&id) {
-                self.total_packages = self.total_packages.saturating_sub(removed.len());
-            }
+            self.remove_peer_packages(&id);
         }
         let expired: Vec<String> = self
             .local_peers
@@ -109,9 +133,7 @@ impl State {
         }
         for peer_id in expired {
             self.local_peers.remove(&peer_id);
-            if let Some(removed) = self.local_packages.remove(&peer_id) {
-                self.total_packages = self.total_packages.saturating_sub(removed.len());
-            }
+            self.remove_peer_packages(&peer_id);
         }
     }
 
@@ -126,24 +148,33 @@ impl State {
         if next.len() > max_hashes {
             return Err((StatusCode::BAD_REQUEST, "too many hashes"));
         }
-        let existing_len = self.local_packages.get(&peer_id).map_or(0, HashSet::len);
         if next.is_empty() {
-            if self.local_packages.remove(&peer_id).is_some() {
-                self.total_packages = self.total_packages.saturating_sub(existing_len);
-            }
+            self.remove_peer_packages(&peer_id);
             return Ok(());
         }
-        if !self.local_packages.contains_key(&peer_id)
-            && self.local_packages.len() >= MAX_TRACKED_ROWS
-        {
+        let existing_len = self.local_packages.get(&peer_id).map(HashSet::len);
+        if existing_len.is_none() && self.local_packages.len() >= MAX_TRACKED_ROWS {
             return Err((StatusCode::BAD_REQUEST, "tracker is full"));
         }
+        let existing_len = existing_len.unwrap_or(0);
         let projected_total = self
             .total_packages
             .saturating_sub(existing_len)
             .saturating_add(next.len());
         if projected_total > max_total {
             return Err((StatusCode::BAD_REQUEST, "tracker is full"));
+        }
+        if let Some(old) = self.local_packages.remove(&peer_id) {
+            for hash in old.difference(&next) {
+                self.remove_provider(*hash, &peer_id);
+            }
+            for hash in next.difference(&old) {
+                self.insert_provider(*hash, &peer_id);
+            }
+        } else {
+            for hash in &next {
+                self.insert_provider(*hash, &peer_id);
+            }
         }
         self.total_packages = projected_total;
         self.local_packages.insert(peer_id, next);
@@ -177,9 +208,7 @@ impl State {
             return Err((StatusCode::BAD_REQUEST, "tracker is full"));
         }
         if next_len == 0 {
-            if self.local_packages.remove(&peer_id).is_some() {
-                self.total_packages = self.total_packages.saturating_sub(existing_len);
-            }
+            self.remove_peer_packages(&peer_id);
             return Ok(());
         }
         if existing.is_none() && self.local_packages.len() >= MAX_TRACKED_ROWS {
@@ -192,13 +221,18 @@ impl State {
         if projected_total > max_total {
             return Err((StatusCode::BAD_REQUEST, "tracker is full"));
         }
-        let packages = self.local_packages.entry(peer_id).or_default();
+        let mut packages = self.local_packages.remove(&peer_id).unwrap_or_default();
         for hash in removing {
-            packages.remove(&hash);
+            if !adding.contains(&hash) && packages.remove(&hash) {
+                self.remove_provider(hash, &peer_id);
+            }
         }
         for hash in adding {
-            packages.insert(hash);
+            if packages.insert(hash) {
+                self.insert_provider(hash, &peer_id);
+            }
         }
+        self.local_packages.insert(peer_id, packages);
         self.total_packages = projected_total;
         Ok(())
     }
@@ -788,11 +822,11 @@ fn build_providers_json(
             providers.insert(provider.peer_id.as_str(), entry);
         }
     }
-    if let Some(parsed_hash) = parsed_hash {
-        for (peer_id, hashes) in &state.local_packages {
-            if !hashes.contains(&parsed_hash) {
-                continue;
-            }
+    if let Some(parsed_hash) = parsed_hash
+        && let Some(peer_ids) = state.local_providers.get(&parsed_hash)
+    {
+        providers.reserve(peer_ids.len());
+        for peer_id in peer_ids {
             let Some(row) = state.local_peers.get(peer_id) else {
                 continue;
             };
@@ -2588,5 +2622,282 @@ mod tests {
             "stale keep-alive EOF should retry once on a new connection"
         );
         server.join().unwrap();
+    }
+
+    fn assert_provider_index_consistent(state: &super::State) {
+        let mut expected: std::collections::HashMap<
+            super::StoreHash,
+            std::collections::HashSet<String>,
+        > = std::collections::HashMap::new();
+        let mut total = 0;
+        for (peer_id, hashes) in &state.local_packages {
+            assert!(
+                !hashes.is_empty(),
+                "local_packages leaked empty set for {peer_id}"
+            );
+            total += hashes.len();
+            for hash in hashes {
+                expected.entry(*hash).or_default().insert(peer_id.clone());
+            }
+        }
+        assert_eq!(state.total_packages, total);
+        assert_eq!(state.local_providers, expected);
+        assert!(
+            state
+                .local_providers
+                .values()
+                .all(|peers| !peers.is_empty()),
+            "local_providers leaked empty bucket"
+        );
+    }
+
+    fn provider_ids(doc: &Value) -> Vec<&str> {
+        doc["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["peer_id"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn local_providers_index_stays_consistent_across_mutations_and_expiry() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let t0 = at(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+        let h1 = "00000000000000000000000000000001";
+        let h2 = "00000000000000000000000000000002";
+        let h3 = "00000000000000000000000000000003";
+        let h4 = "00000000000000000000000000000004";
+        let sh1 = super::StoreHash::parse(h1).unwrap();
+        let sh2 = super::StoreHash::parse(h2).unwrap();
+        let sh3 = super::StoreHash::parse(h3).unwrap();
+        let sh4 = super::StoreHash::parse(h4).unwrap();
+
+        // Announce with packages and verify reverse index + sorted provider lookup.
+        tracker
+            .record_announce(
+                "p2".to_owned(),
+                "203.0.113.2".to_owned(),
+                5002,
+                Some(vec![sh2, sh3]),
+                Some("12D3KooWp2".to_owned()),
+                t0,
+            )
+            .unwrap();
+        tracker
+            .record_announce(
+                "p1".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                Some(vec![sh1, sh2]),
+                None,
+                t0,
+            )
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, t0)),
+            vec!["p1", "p2"]
+        );
+
+        // Re-announce with None keeps existing packages; replacing drops removed hash from index.
+        tracker
+            .record_announce(
+                "p1".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        tracker
+            .record_announce(
+                "p1".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                Some(vec![sh1, sh3]),
+                None,
+                t0,
+            )
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, t0)),
+            vec!["p2"]
+        );
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h3, t0)),
+            vec!["p1", "p2"]
+        );
+
+        // Batch replacement drops old hashes and removes empty buckets.
+        tracker
+            .batch(&json!({"peer_id": "p1", "hashes": [h2]}), t0)
+            .unwrap();
+        {
+            let state = tracker.lock();
+            assert_provider_index_consistent(&state);
+            assert!(!state.local_providers.contains_key(&sh1));
+        }
+
+        // Pending (unannounced) peer is indexed but hidden from providers_document.
+        tracker
+            .batch(&json!({"peer_id": "orphan", "hashes": [h1, h4]}), t0)
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        assert!(provider_ids(&tracker.providers_document(h1, t0)).is_empty());
+
+        // Rejected over-cap batch updates must not mutate local_providers.
+        let err = tracker
+            .batch_with_limits(&json!({"peer_id": "p1", "hashes": [h1, h2, h3]}), t0, 2, 10)
+            .unwrap_err();
+        assert_eq!(err.1, "too many hashes");
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, t0)),
+            vec!["p1", "p2"]
+        );
+        let err = tracker
+            .batch_with_limits(&json!({"peer_id": "p1", "hashes": [h1, h2, h3]}), t0, 10, 5)
+            .unwrap_err();
+        assert_eq!(err.1, "tracker is full");
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, t0)),
+            vec!["p1", "p2"]
+        );
+
+        // Empty batch removes peer completely.
+        tracker
+            .batch(&json!({"peer_id": "p1", "hashes": []}), t0)
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, t0)),
+            vec!["p2"]
+        );
+
+        // Delta add, idempotent re-add, overlapping add+remove, remove nonexistent.
+        tracker
+            .delta(&json!({"peer_id": "p2", "added": [h1]}), t0)
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        tracker
+            .delta(&json!({"peer_id": "p2", "added": [h1]}), t0)
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        tracker
+            .delta(
+                &json!({"peer_id": "p2", "added": [h1, h3], "removed": [h1]}),
+                t0,
+            )
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h1, t0)),
+            vec!["p2"]
+        );
+
+        // Rejected over-cap delta (per-peer and aggregate) must not mutate local_providers.
+        let err = tracker
+            .delta_with_limits(
+                &json!({"peer_id": "p2", "added": [h4], "removed": [h1]}),
+                t0,
+                2,
+                10,
+            )
+            .unwrap_err();
+        assert_eq!(err.1, "tracker is full");
+        assert_provider_index_consistent(&tracker.lock());
+        let err = tracker
+            .delta_with_limits(&json!({"peer_id": "p2", "added": [h4]}), t0, 10, 5)
+            .unwrap_err();
+        assert_eq!(err.1, "tracker is full");
+        assert_provider_index_consistent(&tracker.lock());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h1, t0)),
+            vec!["p2"]
+        );
+        assert!(provider_ids(&tracker.providers_document(h4, t0)).is_empty());
+
+        // Removing a hash shared with orphan leaves orphan in the bucket; removing nonexistent is a no-op.
+        tracker
+            .delta(&json!({"peer_id": "p2", "removed": [h1, h4]}), t0)
+            .unwrap();
+        {
+            let state = tracker.lock();
+            assert_provider_index_consistent(&state);
+            assert_eq!(state.local_providers[&sh1].len(), 1);
+            assert!(state.local_providers[&sh1].contains("orphan"));
+        }
+
+        // Removing remaining hashes drops peer and cleans up empty buckets.
+        tracker
+            .delta(&json!({"peer_id": "p2", "removed": [h2, h3]}), t0)
+            .unwrap();
+        {
+            let state = tracker.lock();
+            assert_provider_index_consistent(&state);
+            assert!(!state.local_packages.contains_key("p2"));
+            assert!(!state.local_providers.contains_key(&sh2));
+            assert!(!state.local_providers.contains_key(&sh3));
+        }
+
+        // TTL expiry cleans up both expired_pending (orphan) and expired local_peers (p1).
+        tracker
+            .record_announce(
+                "p1".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                Some(vec![sh1, sh2]),
+                None,
+                t0,
+            )
+            .unwrap();
+        tracker
+            .record_announce(
+                "p2".to_owned(),
+                "203.0.113.2".to_owned(),
+                5002,
+                Some(vec![sh2, sh3]),
+                None,
+                t1,
+            )
+            .unwrap();
+        assert_provider_index_consistent(&tracker.lock());
+
+        let after_t0 = t0 + PEER_TTL + Duration::from_secs(1);
+        tracker.lock().prune_expired_local_peers(after_t0);
+        {
+            let state = tracker.lock();
+            assert_provider_index_consistent(&state);
+            assert!(!state.local_packages.contains_key("orphan"));
+            assert!(!state.local_packages.contains_key("p1"));
+            assert!(!state.local_providers.contains_key(&sh1));
+            assert!(!state.local_providers.contains_key(&sh4));
+            assert_eq!(state.local_providers[&sh2].len(), 1);
+            assert!(state.local_providers[&sh2].contains("p2"));
+        }
+        assert!(provider_ids(&tracker.providers_document(h1, after_t0)).is_empty());
+        assert_eq!(
+            provider_ids(&tracker.providers_document(h2, after_t0)),
+            vec!["p2"]
+        );
+
+        // Freshness filtering still hides stale local rows prior to pruning.
+        let after_t1 = t1 + PEER_TTL + Duration::from_secs(1);
+        assert!(provider_ids(&tracker.providers_document(h2, after_t1)).is_empty());
+
+        tracker.lock().prune_expired_local_peers(after_t1);
+        {
+            let state = tracker.lock();
+            assert_provider_index_consistent(&state);
+            assert!(state.local_packages.is_empty());
+            assert!(state.local_providers.is_empty());
+            assert_eq!(state.total_packages, 0);
+        }
     }
 }
