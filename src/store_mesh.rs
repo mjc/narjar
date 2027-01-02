@@ -70,6 +70,9 @@ const MESH_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 // (even with up to 64 concurrent streams, connection buffering stays capped at 4 MiB).
 const MESH_H2_INITIAL_WINDOW_SIZE: u32 = 1024 * 1024;
 const MESH_H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+const MAX_H2_CONNS_PER_HOST: usize = 2;
+// 8 * 64 KiB = 512 KiB max buffered per active NAR stream for encoder/h2 overlap.
+const NAR_STREAM_CHANNEL_CAPACITY: usize = 8;
 const SUBSTITUTER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 35\n";
 const MESH_LISTENER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
 const NAR_TAIL_BYTES: usize = 64 * 1024;
@@ -471,38 +474,216 @@ struct NameAllow {
 struct PooledH2Client {
     id: u64,
     sender: h2::client::SendRequest<Bytes>,
+    active: Arc<AtomicUsize>,
+}
+
+struct ActiveStreamGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct ConnectGuard {
+    pool: Option<Arc<Mutex<Http2Pool>>>,
+    host: String,
+}
+
+impl ConnectGuard {
+    fn commit(mut self, sender: h2::client::SendRequest<Bytes>) -> (u64, ActiveStreamGuard) {
+        let pool = self.pool.take().expect("connect guard already consumed");
+        locked(&pool).finish_connect(&self.host, sender)
+    }
+}
+
+impl Drop for ConnectGuard {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            locked(&pool).cancel_connect(&self.host);
+        }
+    }
+}
+
+enum PoolAction {
+    Reuse {
+        id: u64,
+        sender: h2::client::SendRequest<Bytes>,
+        active: ActiveStreamGuard,
+    },
+    Connect(ConnectGuard),
+    Wait(watch::Receiver<u64>),
+}
+
+struct HostH2Pool {
+    conns: Vec<PooledH2Client>,
+    connecting: usize,
+    notify: watch::Sender<u64>,
+}
+
+impl Default for HostH2Pool {
+    fn default() -> Self {
+        let (notify, _) = watch::channel(0);
+        Self {
+            conns: Vec::new(),
+            connecting: 0,
+            notify,
+        }
+    }
+}
+
+impl HostH2Pool {
+    fn wake_waiters(&self) {
+        self.notify
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
 }
 
 #[derive(Default)]
 struct Http2Pool {
     next_id: u64,
-    clients: BTreeMap<String, PooledH2Client>,
+    hosts: BTreeMap<String, HostH2Pool>,
 }
 
 impl Http2Pool {
-    fn get(&self, host: &str) -> Option<PooledH2Client> {
-        self.clients.get(host).cloned()
+    fn select_or_reserve(
+        &mut self,
+        host: &str,
+        allow_expand: bool,
+        pool: &Arc<Mutex<Http2Pool>>,
+    ) -> PoolAction {
+        let entry = self.hosts.entry(host.to_owned()).or_default();
+        let least_active = entry
+            .conns
+            .iter()
+            .map(|conn| (conn, conn.active.load(Ordering::Acquire)))
+            .min_by_key(|(_, active)| *active);
+        match least_active {
+            Some((conn, min_active)) => {
+                let should_expand = allow_expand
+                    && min_active >= 1
+                    && entry.conns.len() + entry.connecting < MAX_H2_CONNS_PER_HOST;
+                if should_expand {
+                    entry.connecting += 1;
+                    PoolAction::Connect(ConnectGuard {
+                        pool: Some(Arc::clone(pool)),
+                        host: host.to_owned(),
+                    })
+                } else {
+                    conn.active.fetch_add(1, Ordering::AcqRel);
+                    PoolAction::Reuse {
+                        id: conn.id,
+                        sender: conn.sender.clone(),
+                        active: ActiveStreamGuard {
+                            active: Arc::clone(&conn.active),
+                        },
+                    }
+                }
+            }
+            None => {
+                let can_connect = if allow_expand {
+                    entry.connecting < MAX_H2_CONNS_PER_HOST
+                } else {
+                    entry.connecting == 0
+                };
+                if can_connect {
+                    entry.connecting += 1;
+                    PoolAction::Connect(ConnectGuard {
+                        pool: Some(Arc::clone(pool)),
+                        host: host.to_owned(),
+                    })
+                } else {
+                    PoolAction::Wait(entry.notify.subscribe())
+                }
+            }
+        }
     }
 
+    fn finish_connect(
+        &mut self,
+        host: &str,
+        sender: h2::client::SendRequest<Bytes>,
+    ) -> (u64, ActiveStreamGuard) {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let active = Arc::new(AtomicUsize::new(1));
+        let entry = self.hosts.entry(host.to_owned()).or_default();
+        entry.connecting = entry.connecting.saturating_sub(1);
+        if entry.conns.len() >= MAX_H2_CONNS_PER_HOST
+            && let Some(pos) = entry
+                .conns
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, conn)| conn.active.load(Ordering::Acquire))
+                .map(|(pos, _)| pos)
+        {
+            entry.conns.remove(pos);
+        }
+        entry.conns.push(PooledH2Client {
+            id,
+            sender,
+            active: Arc::clone(&active),
+        });
+        entry.wake_waiters();
+        (id, ActiveStreamGuard { active })
+    }
+
+    fn cancel_connect(&mut self, host: &str) {
+        if let Some(entry) = self.hosts.get_mut(host) {
+            entry.connecting = entry.connecting.saturating_sub(1);
+            entry.wake_waiters();
+            if entry.conns.is_empty() && entry.connecting == 0 {
+                self.hosts.remove(host);
+            }
+        }
+    }
+
+    fn has_conns(&self, host: &str) -> bool {
+        self.hosts
+            .get(host)
+            .is_some_and(|entry| !entry.conns.is_empty())
+    }
+
+    #[cfg(test)]
     fn insert(&mut self, host: String, sender: h2::client::SendRequest<Bytes>) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
-        self.clients.insert(host, PooledH2Client { id, sender });
+        let entry = self.hosts.entry(host).or_default();
+        if entry.conns.len() >= MAX_H2_CONNS_PER_HOST {
+            entry.conns.remove(0);
+        }
+        entry.conns.push(PooledH2Client {
+            id,
+            sender,
+            active: Arc::new(AtomicUsize::new(0)),
+        });
+        entry.wake_waiters();
         id
     }
 
     fn evict_if_id(&mut self, host: &str, id: u64) {
-        if self
-            .clients
-            .get(host)
-            .is_some_and(|existing| existing.id == id)
-        {
-            self.clients.remove(host);
+        if let Some(entry) = self.hosts.get_mut(host) {
+            let before = entry.conns.len();
+            entry.conns.retain(|existing| existing.id != id);
+            if entry.conns.len() != before {
+                entry.wake_waiters();
+            }
+            if entry.conns.is_empty() && entry.connecting == 0 {
+                self.hosts.remove(host);
+            }
         }
     }
 
     fn remove(&mut self, host: &str) {
-        self.clients.remove(host);
+        if let Some(entry) = self.hosts.get_mut(host) {
+            entry.conns.clear();
+            entry.wake_waiters();
+            if entry.connecting == 0 {
+                self.hosts.remove(host);
+            }
+        }
     }
 }
 
@@ -2205,7 +2386,7 @@ async fn serve_nar(
     let mut stream = respond
         .send_response(response, false)
         .map_err(|error| error.to_string())?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(NAR_STREAM_CHANNEL_CAPACITY);
     let writing = Arc::clone(&index);
     let joined = tokio::task::spawn_blocking(move || {
         let _stream_permit = stream_permit;
@@ -4909,6 +5090,11 @@ struct H2Response {
     content_length: Option<u64>,
     body: h2::RecvStream,
     flow: h2::FlowControl,
+    _active: Option<ActiveStreamGuard>,
+}
+
+fn is_nar_path(path: &str) -> bool {
+    path.starts_with("/nar/")
 }
 
 async fn http2_open(
@@ -4939,19 +5125,39 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<TcpStream, MeshFetchError>>,
 {
-    let pooled = locked(pool).get(host_name);
-    if let Some(PooledH2Client { id, sender: client }) = pooled {
-        match http2_send(client, path, deadline).await {
-            Ok(response) => return Ok(response),
-            Err(MeshFetchError::Deadline) => {
-                locked(pool).evict_if_id(host_name, id);
-                return Err(MeshFetchError::Deadline);
+    let allow_expand = is_nar_path(path);
+    let mut pooled_retries = 0;
+    let reservation = loop {
+        let action = locked(pool).select_or_reserve(host_name, allow_expand, pool);
+        match action {
+            PoolAction::Reuse { id, sender, active } => {
+                match http2_send(sender, path, deadline, Some(active)).await {
+                    Ok(response) => return Ok(response),
+                    Err(MeshFetchError::Deadline) => {
+                        locked(pool).evict_if_id(host_name, id);
+                        return Err(MeshFetchError::Deadline);
+                    }
+                    Err(error) => {
+                        let still_has_conns = {
+                            let mut locked_pool = locked(pool);
+                            locked_pool.evict_if_id(host_name, id);
+                            locked_pool.has_conns(host_name)
+                        };
+                        pooled_retries += 1;
+                        if still_has_conns && pooled_retries >= MAX_H2_CONNS_PER_HOST {
+                            return Err(error);
+                        }
+                    }
+                }
             }
-            Err(_) => {
-                locked(pool).evict_if_id(host_name, id);
+            PoolAction::Connect(reservation) => break reservation,
+            PoolAction::Wait(mut rx) => {
+                let _ = tokio::time::timeout_at(deadline, rx.changed())
+                    .await
+                    .map_err(|_| MeshFetchError::Deadline)?;
             }
         }
-    }
+    };
     let stream = connect().await?;
     let (client, connection) = tokio::time::timeout_at(
         deadline,
@@ -4965,13 +5171,13 @@ where
     .map_err(|_| MeshFetchError::Deadline)?
     .map_err(|error| MeshFetchError::Peer(error.to_string()))?;
     let owned_host = host_name.to_owned();
-    let id = locked(pool).insert(owned_host.clone(), client.clone());
+    let (id, active) = reservation.commit(client.clone());
     let pool_clone = Arc::clone(pool);
     tokio::spawn(async move {
         let _ = connection.await;
         locked(&pool_clone).evict_if_id(&owned_host, id);
     });
-    let result = http2_send(client, path, deadline).await;
+    let result = http2_send(client, path, deadline, Some(active)).await;
     if result.is_err() {
         locked(pool).evict_if_id(host_name, id);
     }
@@ -4982,6 +5188,7 @@ async fn http2_send(
     client: h2::client::SendRequest<Bytes>,
     path: &str,
     deadline: tokio::time::Instant,
+    active: Option<ActiveStreamGuard>,
 ) -> Result<H2Response, MeshFetchError> {
     let mut client = tokio::time::timeout_at(deadline, client.ready())
         .await
@@ -5008,6 +5215,7 @@ async fn http2_send(
         content_length,
         body,
         flow,
+        _active: active,
     })
 }
 
@@ -5024,7 +5232,7 @@ async fn http2_exchange(
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    http2_send(client, path, deadline).await
+    http2_send(client, path, deadline, None).await
 }
 
 fn mesh_uri(path: &str) -> Result<http::Uri, String> {
@@ -8872,6 +9080,7 @@ mod tests {
             content_length: None,
             body,
             flow,
+            _active: None,
         };
         let body = read_limited(&mut opened, 1024 * 1024, deadline)
             .await
@@ -9363,6 +9572,156 @@ mod tests {
         let body = read_limited(&mut resp, 4096, deadline).await.expect("body");
         assert_eq!(body, MESH_LISTENER_CACHE_INFO);
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http2_pool_expands_for_concurrent_nar_requests_and_tracks_active_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = watch::channel(false);
+        let server_accepts = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                server_accepts.fetch_add(1, Ordering::SeqCst);
+                let conn_release = release_rx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut connection) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((request, mut respond))) = connection.accept().await {
+                        let hold = request.uri().path().starts_with("/nar/hold-");
+                        let mut wait_release = conn_release.clone();
+                        tokio::spawn(async move {
+                            if !hold {
+                                let _ = send_bytes(
+                                    &mut respond,
+                                    http::StatusCode::OK,
+                                    "application/x-nix-nar",
+                                    b"ok",
+                                    Duration::from_secs(2),
+                                )
+                                .await;
+                                return;
+                            }
+                            let response = http::Response::builder()
+                                .status(http::StatusCode::OK)
+                                .header(http::header::CONTENT_TYPE, "application/x-nix-nar")
+                                .body(())
+                                .expect("response");
+                            let Ok(mut send_stream) = respond.send_response(response, false) else {
+                                return;
+                            };
+                            while !*wait_release.borrow() {
+                                if wait_release.changed().await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = send_stream.send_data(Bytes::from_static(b"done"), true);
+                        });
+                    }
+                });
+            }
+        });
+
+        let pool = Arc::new(Mutex::new(Http2Pool::default()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let active_counts = |pool: &Arc<Mutex<Http2Pool>>, host: &str| -> Vec<usize> {
+            let mut counts: Vec<usize> = locked(pool)
+                .hosts
+                .get(host)
+                .map(|entry| {
+                    entry
+                        .conns
+                        .iter()
+                        .map(|conn| conn.active.load(Ordering::Acquire))
+                        .collect()
+                })
+                .unwrap_or_default();
+            counts.sort_unstable();
+            counts
+        };
+
+        // Sequential NAR requests reuse a single connection and return active count to 0.
+        for path in ["/nar/seq-1", "/nar/seq-2"] {
+            let mut resp = http2_open_with(&pool, "peer-nar", path, deadline, || async {
+                TcpStream::connect(addr)
+                    .await
+                    .map_err(|error| MeshFetchError::Peer(error.to_string()))
+            })
+            .await
+            .expect("sequential nar response");
+            assert_eq!(resp.status, 200);
+            assert_eq!(active_counts(&pool, "peer-nar"), vec![1]);
+            let body = read_limited(&mut resp, 4096, deadline).await.expect("body");
+            assert_eq!(body, b"ok");
+            drop(resp);
+            assert_eq!(active_counts(&pool, "peer-nar"), vec![0]);
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Overlapping NAR requests open a second connection up to MAX_H2_CONNS_PER_HOST
+        // and balance across both connections by fewest active streams.
+        let resp1 = http2_open_with(&pool, "peer-nar", "/nar/hold-1", deadline, || async {
+            TcpStream::connect(addr)
+                .await
+                .map_err(|error| MeshFetchError::Peer(error.to_string()))
+        })
+        .await
+        .expect("hold-1");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(active_counts(&pool, "peer-nar"), vec![1]);
+
+        let resp2 = http2_open_with(&pool, "peer-nar", "/nar/hold-2", deadline, || async {
+            TcpStream::connect(addr)
+                .await
+                .map_err(|error| MeshFetchError::Peer(error.to_string()))
+        })
+        .await
+        .expect("hold-2");
+        assert_eq!(accepts.load(Ordering::SeqCst), MAX_H2_CONNS_PER_HOST);
+        assert_eq!(active_counts(&pool, "peer-nar"), vec![1, 1]);
+
+        let resp3 = http2_open_with(&pool, "peer-nar", "/nar/hold-3", deadline, || async {
+            TcpStream::connect(addr)
+                .await
+                .map_err(|error| MeshFetchError::Peer(error.to_string()))
+        })
+        .await
+        .expect("hold-3");
+        let resp4 = http2_open_with(&pool, "peer-nar", "/nar/hold-4", deadline, || async {
+            TcpStream::connect(addr)
+                .await
+                .map_err(|error| MeshFetchError::Peer(error.to_string()))
+        })
+        .await
+        .expect("hold-4");
+        assert_eq!(accepts.load(Ordering::SeqCst), MAX_H2_CONNS_PER_HOST);
+        assert_eq!(active_counts(&pool, "peer-nar"), vec![2, 2]);
+
+        // Dropping responses decrements active counts immediately without leaking.
+        drop(resp3);
+        drop(resp1);
+        let mid = active_counts(&pool, "peer-nar");
+        assert_eq!(mid.len(), MAX_H2_CONNS_PER_HOST);
+        assert_eq!(mid.iter().sum::<usize>(), 2);
+        drop(resp2);
+        drop(resp4);
+        assert_eq!(active_counts(&pool, "peer-nar"), vec![0, 0]);
+
+        // Failed connect cleans up reservation without leaving an empty host entry behind.
+        let err = http2_open_with(&pool, "peer-err", "/nar/fail", deadline, || async {
+            Err(MeshFetchError::Peer("connect failed".to_owned()))
+        })
+        .await;
+        assert!(err.is_err());
+        assert!(!locked(&pool).hosts.contains_key("peer-err"));
+
+        let _ = release_tx.send(true);
         server.abort();
     }
 
