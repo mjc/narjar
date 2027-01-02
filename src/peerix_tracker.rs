@@ -5,12 +5,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    io::Read,
+    io::{Cursor, Read},
     net::IpAddr,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -58,6 +59,28 @@ struct State {
     learned_providers: HashMap<String, Vec<ProviderRow>>,
     local_iroh: HashMap<String, IrohRow>,
     learned_iroh: HashMap<String, IrohRow>,
+    cached_peers: Option<CachedJson>,
+    cached_iroh: Option<CachedJson>,
+}
+
+struct CachedJson {
+    body: Arc<str>,
+    built_at: SystemTime,
+    expires_at: Option<SystemTime>,
+}
+
+impl CachedJson {
+    fn is_valid(&self, now: SystemTime) -> bool {
+        now >= self.built_at && self.expires_at.is_none_or(|t| now < t)
+    }
+}
+
+struct SharedBody(Arc<str>);
+
+impl AsRef<[u8]> for SharedBody {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
 }
 
 impl State {
@@ -80,6 +103,9 @@ impl State {
             .filter(|(_, row)| !is_fresh(row.last_seen, now))
             .map(|(peer_id, _)| peer_id.clone())
             .collect();
+        if !expired.is_empty() {
+            self.cached_peers = None;
+        }
         for peer_id in expired {
             self.local_peers.remove(&peer_id);
             if let Some(removed) = self.local_packages.remove(&peer_id) {
@@ -215,6 +241,8 @@ enum Action {
 
 enum Outcome {
     Json(StatusCode, Value),
+    JsonString(StatusCode, String),
+    SharedJson(StatusCode, Arc<str>),
     Method(&'static str),
 }
 
@@ -253,14 +281,20 @@ impl Tracker {
         state.prune_expired_local_peers(now);
         match peers {
             Ok(bytes) => match parse_peer_list(&bytes, now) {
-                Ok(rows) => state.learned_peers = rows,
+                Ok(rows) => {
+                    state.learned_peers = rows;
+                    state.cached_peers = None;
+                }
                 Err(error) => errors.push(error),
             },
             Err(error) => errors.push(error),
         }
         match iroh {
             Ok(bytes) => match parse_iroh_list(&bytes, now) {
-                Ok(rows) => state.learned_iroh = rows,
+                Ok(rows) => {
+                    state.learned_iroh = rows;
+                    state.cached_iroh = None;
+                }
                 Err(error) => errors.push(error),
             },
             Err(error) => errors.push(error),
@@ -272,12 +306,12 @@ impl Tracker {
         }
     }
 
-    fn find_document(&self, hash: &str, now: SystemTime) -> Value {
+    fn find_document(&self, hash: &str, now: SystemTime) -> String {
         let url = self.upstream.endpoint(&["find", hash]);
         if let Ok(bytes) = fetch_get(url.as_str(), self.timeout) {
             self.store_learned_providers(hash, &bytes, now);
         }
-        self.providers_document(hash, now)
+        self.providers_json(hash, now)
     }
 
     fn store_learned_providers(&self, hash: &str, bytes: &[u8], now: SystemTime) {
@@ -306,15 +340,20 @@ impl Tracker {
             Action::Delta => self.post_json(&mut request, |tracker, _, body| {
                 tracker.delta(&body, SystemTime::now())
             }),
-            Action::Peers => Outcome::Json(StatusCode::OK, self.peers_document(SystemTime::now())),
+            Action::Peers => {
+                Outcome::SharedJson(StatusCode::OK, self.peers_json(SystemTime::now()))
+            }
             Action::IrohPeers => {
-                Outcome::Json(StatusCode::OK, self.iroh_document(SystemTime::now()))
+                Outcome::SharedJson(StatusCode::OK, self.iroh_json(SystemTime::now()))
             }
             Action::Find(hash) => {
                 if StoreHash::parse(&hash).is_err() {
                     Outcome::Json(StatusCode::BAD_REQUEST, error_json("invalid store hash"))
                 } else {
-                    Outcome::Json(StatusCode::OK, self.find_document(&hash, SystemTime::now()))
+                    Outcome::JsonString(
+                        StatusCode::OK,
+                        self.find_document(&hash, SystemTime::now()),
+                    )
                 }
             }
             Action::Method(allow) => Outcome::Method(allow),
@@ -389,6 +428,7 @@ impl Tracker {
                 libp2p_peer_id,
             },
         );
+        state.cached_peers = None;
         Ok(())
     }
 
@@ -420,6 +460,7 @@ impl Tracker {
                 last_seen: now,
             },
         );
+        state.cached_iroh = None;
         Ok(json!({"status": "ok"}))
     }
 
@@ -492,76 +533,68 @@ impl Tracker {
         }))
     }
 
-    fn peers_document(&self, now: SystemTime) -> Value {
-        let state = self.lock();
-        let mut peers = Vec::new();
-        let mut local_ids = HashSet::new();
-        for (peer_id, row) in &state.local_peers {
-            if !is_fresh(row.last_seen, now) {
-                continue;
-            }
-            local_ids.insert(peer_id.clone());
-            peers.push(peer_json(peer_id, row));
+    fn peers_json(&self, now: SystemTime) -> Arc<str> {
+        let mut state = self.lock();
+        if let Some(cached) = &state.cached_peers
+            && cached.is_valid(now)
+        {
+            return Arc::clone(&cached.body);
         }
-        for (peer_id, row) in &state.learned_peers {
-            if local_ids.contains(peer_id) || !is_fresh(row.last_seen, now) {
-                continue;
-            }
-            peers.push(peer_json(peer_id, row));
-        }
-        peers.sort_by(|left, right| peer_field(left).cmp(peer_field(right)));
-        json!({"peers": peers})
+        let (body, expires_at) = build_peers_json(&state, now);
+        state.cached_peers = Some(CachedJson {
+            body: Arc::clone(&body),
+            built_at: now,
+            expires_at,
+        });
+        body
     }
 
-    fn iroh_document(&self, now: SystemTime) -> Value {
-        let state = self.lock();
-        let mut peers = Vec::new();
-        let mut local_nodes = HashSet::new();
-        let mut local_peers = HashSet::new();
-        for (node_id, row) in &state.local_iroh {
-            if !is_fresh(row.last_seen, now) {
-                continue;
-            }
-            local_nodes.insert(node_id.clone());
-            local_peers.insert(row.peer_id.clone());
-            peers.push(iroh_json(node_id, row));
+    fn iroh_json(&self, now: SystemTime) -> Arc<str> {
+        let mut state = self.lock();
+        if let Some(cached) = &state.cached_iroh
+            && cached.is_valid(now)
+        {
+            return Arc::clone(&cached.body);
         }
-        for (node_id, row) in &state.learned_iroh {
-            if local_nodes.contains(node_id)
-                || local_peers.contains(&row.peer_id)
-                || !is_fresh(row.last_seen, now)
-            {
-                continue;
-            }
-            peers.push(iroh_json(node_id, row));
-        }
-        peers.sort_by(|left, right| node_field(left).cmp(node_field(right)));
-        let count = peers.len();
-        json!({"peers": peers, "count": count})
+        let (body, expires_at) = build_iroh_json(&state, now);
+        state.cached_iroh = Some(CachedJson {
+            body: Arc::clone(&body),
+            built_at: now,
+            expires_at,
+        });
+        body
     }
 
-    fn providers_document(&self, hash: &str, now: SystemTime) -> Value {
+    fn providers_json(&self, hash: &str, now: SystemTime) -> String {
         let state = self.lock();
-        let mut providers = HashMap::new();
+        let mut providers: HashMap<&str, ProviderEntry<'_>> = HashMap::new();
         if let Some(learned) = state.learned_providers.get(hash) {
             for provider in learned {
-                let mut row = provider.row.clone();
-                if let Some(local) = state.local_peers.get(&provider.peer_id)
+                let entry = if let Some(local) = state.local_peers.get(&provider.peer_id)
                     && is_fresh(local.last_seen, now)
                 {
-                    row.addr.clone_from(&local.addr);
-                    row.port = local.port;
-                    row.last_seen = local.last_seen;
-                    if let Some(libp2p) = &local.libp2p_peer_id {
-                        row.libp2p_peer_id = Some(libp2p.clone());
+                    ProviderEntry {
+                        addr: local.addr.as_str(),
+                        last_seen: unix_seconds(local.last_seen),
+                        libp2p_peer_id: local
+                            .libp2p_peer_id
+                            .as_deref()
+                            .or(provider.row.libp2p_peer_id.as_deref()),
+                        peer_id: provider.peer_id.as_str(),
+                        port: local.port,
                     }
-                }
-                if is_fresh(row.last_seen, now) {
-                    providers.insert(
-                        provider.peer_id.clone(),
-                        provider_json(&provider.peer_id, &row),
-                    );
-                }
+                } else if is_fresh(provider.row.last_seen, now) {
+                    ProviderEntry {
+                        addr: provider.row.addr.as_str(),
+                        last_seen: unix_seconds(provider.row.last_seen),
+                        libp2p_peer_id: provider.row.libp2p_peer_id.as_deref(),
+                        peer_id: provider.peer_id.as_str(),
+                        port: provider.row.port,
+                    }
+                } else {
+                    continue;
+                };
+                providers.insert(provider.peer_id.as_str(), entry);
             }
         }
         if let Ok(parsed_hash) = StoreHash::parse(hash) {
@@ -575,12 +608,37 @@ impl Tracker {
                 if !is_fresh(row.last_seen, now) {
                     continue;
                 }
-                providers.insert(peer_id.clone(), provider_json(peer_id, row));
+                providers.insert(
+                    peer_id.as_str(),
+                    ProviderEntry {
+                        addr: row.addr.as_str(),
+                        last_seen: unix_seconds(row.last_seen),
+                        libp2p_peer_id: row.libp2p_peer_id.as_deref(),
+                        peer_id: peer_id.as_str(),
+                        port: row.port,
+                    },
+                );
             }
         }
-        let mut providers: Vec<_> = providers.into_values().collect();
-        providers.sort_by(|left, right| peer_field(left).cmp(peer_field(right)));
-        json!({"hash": hash, "providers": providers})
+        let mut providers: Vec<ProviderEntry<'_>> = providers.into_values().collect();
+        providers.sort_unstable_by_key(|entry| entry.peer_id);
+        serde_json::to_string(&ProvidersResponse { hash, providers })
+            .expect("providers response serializes to JSON")
+    }
+
+    #[cfg(test)]
+    fn peers_document(&self, now: SystemTime) -> Value {
+        serde_json::from_str(&self.peers_json(now)).unwrap()
+    }
+
+    #[cfg(test)]
+    fn iroh_document(&self, now: SystemTime) -> Value {
+        serde_json::from_str(&self.iroh_json(now)).unwrap()
+    }
+
+    #[cfg(test)]
+    fn providers_document(&self, hash: &str, now: SystemTime) -> Value {
+        serde_json::from_str(&self.providers_json(hash, now)).unwrap()
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -634,21 +692,37 @@ fn classify(method: &str, url: &str) -> Action {
 }
 
 fn finish(request: Request, outcome: Outcome) -> Option<std::net::TcpStream> {
-    let (status, body, allow) = match outcome {
-        Outcome::Json(status, body) => (status, body, None),
-        Outcome::Method(allow) => (
-            StatusCode::METHOD_NOT_ALLOWED,
-            error_json("method not allowed"),
-            Some(allow),
-        ),
-    };
-    let mut response = Response::from_string(body.to_string())
+    match outcome {
+        Outcome::Json(status, body) => {
+            send_response(request, json_response(status, body.to_string()))
+        }
+        Outcome::JsonString(status, body) => send_response(request, json_response(status, body)),
+        Outcome::SharedJson(status, body) => {
+            let len = body.len();
+            let response = Response::new(status, Cursor::new(SharedBody(body)), len)
+                .with_header(json_header("Content-Type", "application/json"))
+                .with_header(json_header("Cache-Control", "no-store"));
+            send_response(request, response)
+        }
+        Outcome::Method(allow) => {
+            let response = json_response(
+                StatusCode::METHOD_NOT_ALLOWED,
+                error_json("method not allowed").to_string(),
+            )
+            .with_header(json_header("Allow", allow));
+            send_response(request, response)
+        }
+    }
+}
+
+fn json_response(status: StatusCode, body: String) -> Response<Cursor<Vec<u8>>> {
+    Response::from_string(body)
         .with_status_code(status)
         .with_header(json_header("Content-Type", "application/json"))
-        .with_header(json_header("Cache-Control", "no-store"));
-    if let Some(allow) = allow {
-        response = response.with_header(json_header("Allow", allow));
-    }
+        .with_header(json_header("Cache-Control", "no-store"))
+}
+
+fn send_response<R: Read>(request: Request, response: Response<R>) -> Option<std::net::TcpStream> {
     match request.respond(response) {
         Ok(transfer) => transfer.connection,
         Err(_) => None,
@@ -955,43 +1029,150 @@ fn parse_ip_token(value: &str) -> Option<String> {
     Some(addr.to_string())
 }
 
-fn peer_json(peer_id: &str, row: &PeerRow) -> Value {
-    json!({
-        "peer_id": peer_id,
-        "addr": row.addr,
-        "port": row.port,
-        "last_seen": unix_seconds(row.last_seen),
-    })
+#[derive(Serialize)]
+struct PeerEntry<'a> {
+    addr: &'a str,
+    last_seen: f64,
+    peer_id: &'a str,
+    port: u16,
 }
 
-fn provider_json(peer_id: &str, row: &PeerRow) -> Value {
-    let mut value = peer_json(peer_id, row);
-    if let Some(libp2p) = &row.libp2p_peer_id {
-        value
-            .as_object_mut()
-            .expect("provider object")
-            .insert("libp2p_peer_id".to_owned(), json!(libp2p));
+#[derive(Serialize)]
+struct PeersResponse<'a> {
+    peers: Vec<PeerEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct ProviderEntry<'a> {
+    addr: &'a str,
+    last_seen: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    libp2p_peer_id: Option<&'a str>,
+    peer_id: &'a str,
+    port: u16,
+}
+
+#[derive(Serialize)]
+struct ProvidersResponse<'a> {
+    hash: &'a str,
+    providers: Vec<ProviderEntry<'a>>,
+}
+
+#[derive(Serialize)]
+struct IrohEntry<'a> {
+    addr: &'a str,
+    direct_addrs: &'a [String],
+    last_seen: f64,
+    node_id: &'a str,
+    peer_id: &'a str,
+    relay_url: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct IrohResponse<'a> {
+    count: usize,
+    peers: Vec<IrohEntry<'a>>,
+}
+
+fn earliest_expiry(
+    current: Option<SystemTime>,
+    candidate: Option<SystemTime>,
+) -> Option<SystemTime> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
-    value
 }
 
-fn iroh_json(node_id: &str, row: &IrohRow) -> Value {
-    json!({
-        "node_id": node_id,
-        "peer_id": row.peer_id,
-        "relay_url": row.relay_url,
-        "direct_addrs": row.direct_addrs,
-        "addr": row.addr,
-        "last_seen": unix_seconds(row.last_seen),
-    })
+fn build_peers_json(state: &State, now: SystemTime) -> (Arc<str>, Option<SystemTime>) {
+    let mut rows: Vec<(&str, &PeerRow)> =
+        Vec::with_capacity(state.local_peers.len() + state.learned_peers.len());
+    let mut expires_at = None;
+    for (peer_id, row) in &state.local_peers {
+        if !is_fresh(row.last_seen, now) {
+            continue;
+        }
+        expires_at = earliest_expiry(expires_at, row.last_seen.checked_add(PEER_TTL));
+        rows.push((peer_id.as_str(), row));
+    }
+    for (peer_id, row) in &state.learned_peers {
+        if state
+            .local_peers
+            .get(peer_id)
+            .is_some_and(|local| is_fresh(local.last_seen, now))
+            || !is_fresh(row.last_seen, now)
+        {
+            continue;
+        }
+        expires_at = earliest_expiry(expires_at, row.last_seen.checked_add(PEER_TTL));
+        rows.push((peer_id.as_str(), row));
+    }
+    rows.sort_unstable_by_key(|(peer_id, _)| *peer_id);
+    let peers = rows
+        .into_iter()
+        .map(|(peer_id, row)| PeerEntry {
+            addr: row.addr.as_str(),
+            last_seen: unix_seconds(row.last_seen),
+            peer_id,
+            port: row.port,
+        })
+        .collect();
+    let json =
+        serde_json::to_string(&PeersResponse { peers }).expect("peers response serializes to JSON");
+    (Arc::from(json), expires_at)
 }
 
-fn peer_field(value: &Value) -> &str {
-    value.get("peer_id").and_then(Value::as_str).unwrap_or("")
-}
-
-fn node_field(value: &Value) -> &str {
-    value.get("node_id").and_then(Value::as_str).unwrap_or("")
+fn build_iroh_json(state: &State, now: SystemTime) -> (Arc<str>, Option<SystemTime>) {
+    let has_learned = !state.learned_iroh.is_empty();
+    let mut rows: Vec<(&str, &IrohRow)> =
+        Vec::with_capacity(state.local_iroh.len() + state.learned_iroh.len());
+    let mut local_peers = if has_learned {
+        HashSet::with_capacity(state.local_iroh.len())
+    } else {
+        HashSet::new()
+    };
+    let mut expires_at = None;
+    for (node_id, row) in &state.local_iroh {
+        if !is_fresh(row.last_seen, now) {
+            continue;
+        }
+        if has_learned {
+            local_peers.insert(row.peer_id.as_str());
+        }
+        expires_at = earliest_expiry(expires_at, row.last_seen.checked_add(PEER_TTL));
+        rows.push((node_id.as_str(), row));
+    }
+    for (node_id, row) in &state.learned_iroh {
+        if state
+            .local_iroh
+            .get(node_id)
+            .is_some_and(|local| is_fresh(local.last_seen, now))
+            || local_peers.contains(row.peer_id.as_str())
+            || !is_fresh(row.last_seen, now)
+        {
+            continue;
+        }
+        expires_at = earliest_expiry(expires_at, row.last_seen.checked_add(PEER_TTL));
+        rows.push((node_id.as_str(), row));
+    }
+    rows.sort_unstable_by_key(|(node_id, _)| *node_id);
+    let peers: Vec<IrohEntry<'_>> = rows
+        .into_iter()
+        .map(|(node_id, row)| IrohEntry {
+            addr: row.addr.as_str(),
+            direct_addrs: &row.direct_addrs,
+            last_seen: unix_seconds(row.last_seen),
+            node_id,
+            peer_id: row.peer_id.as_str(),
+            relay_url: row.relay_url.as_deref(),
+        })
+        .collect();
+    let count = peers.len();
+    let json = serde_json::to_string(&IrohResponse { count, peers })
+        .expect("iroh response serializes to JSON");
+    (Arc::from(json), expires_at)
 }
 
 #[cfg(test)]
@@ -1889,5 +2070,375 @@ mod tests {
         assert!(!state.local_packages.contains_key("p1"));
         assert_eq!(state.total_packages, 2);
         assert!(!state.local_packages["p2"].contains(&super::StoreHash::parse(h3).unwrap()));
+    }
+
+    #[test]
+    fn cached_peers_and_iroh_match_fresh_serialization_byte_for_byte() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let seen = at(1_700_000_000);
+        let peers_upstream = serde_json::to_vec(&json!({
+            "peers": [
+                {
+                    "peer_id": "zeta",
+                    "addr": "198.51.100.3",
+                    "port": 5003,
+                    "last_seen": unix_seconds(seen),
+                },
+                {
+                    "peer_id": "alpha",
+                    "addr": "198.51.100.1",
+                    "port": 5001,
+                    "last_seen": unix_seconds(seen),
+                },
+                {
+                    "peer_id": "expired-shadow",
+                    "addr": "198.51.100.4",
+                    "port": 5004,
+                    "last_seen": unix_seconds(seen),
+                },
+            ]
+        }))
+        .unwrap();
+        let iroh_upstream = serde_json::to_vec(&json!({
+            "peers": [
+                {
+                    "node_id": "node-b",
+                    "peer_id": "zeta",
+                    "addr": "198.51.100.3",
+                    "direct_addrs": [],
+                    "last_seen": unix_seconds(seen),
+                },
+                {
+                    "node_id": "node-shadowed",
+                    "peer_id": "alpha",
+                    "relay_url": "https://relay.example/old",
+                    "direct_addrs": ["198.51.100.1:5001"],
+                    "addr": "198.51.100.1",
+                    "last_seen": unix_seconds(seen),
+                },
+            ]
+        }))
+        .unwrap();
+        tracker
+            .refresh_with(
+                |url| {
+                    if url == "iroh" {
+                        Ok(iroh_upstream.clone())
+                    } else {
+                        Ok(peers_upstream.clone())
+                    }
+                },
+                seen,
+                "peers",
+                "iroh",
+            )
+            .unwrap();
+        tracker
+            .record_announce(
+                "alpha".to_owned(),
+                "203.0.113.1".to_owned(),
+                6001,
+                Some(vec![super::StoreHash::parse(HASH).unwrap()]),
+                Some("12D3KooWlocal".to_owned()),
+                seen,
+            )
+            .unwrap();
+        // Insert an expired local peer directly so learned row with the same ID stays visible.
+        tracker.lock().local_peers.insert(
+            "expired-shadow".to_owned(),
+            super::PeerRow {
+                addr: "203.0.113.4".to_owned(),
+                port: 6004,
+                last_seen: seen - PEER_TTL - Duration::from_secs(1),
+                libp2p_peer_id: None,
+            },
+        );
+        tracker
+            .announce_iroh(
+                &exchange_request(&post(
+                    "/peerix/iroh/announce",
+                    "X-Real-IP: 203.0.113.1\r\nContent-Type: application/json\r\n",
+                    &json!({
+                        "node_id": "node-a",
+                        "peer_id": "alpha",
+                        "relay_url": "https://relay.example/new",
+                        "direct_addrs": ["203.0.113.1:6001"],
+                    })
+                    .to_string(),
+                )),
+                &json!({
+                    "node_id": "node-a",
+                    "peer_id": "alpha",
+                    "relay_url": "https://relay.example/new",
+                    "direct_addrs": ["203.0.113.1:6001"],
+                }),
+                seen,
+            )
+            .unwrap();
+
+        let expected_peers = json!({
+            "peers": [
+                {
+                    "addr": "203.0.113.1",
+                    "last_seen": unix_seconds(seen),
+                    "peer_id": "alpha",
+                    "port": 6001,
+                },
+                {
+                    "addr": "198.51.100.4",
+                    "last_seen": unix_seconds(seen),
+                    "peer_id": "expired-shadow",
+                    "port": 5004,
+                },
+                {
+                    "addr": "198.51.100.3",
+                    "last_seen": unix_seconds(seen),
+                    "peer_id": "zeta",
+                    "port": 5003,
+                },
+            ]
+        })
+        .to_string();
+        let expected_iroh = json!({
+            "count": 2,
+            "peers": [
+                {
+                    "addr": "203.0.113.1",
+                    "direct_addrs": ["203.0.113.1:6001"],
+                    "last_seen": unix_seconds(seen),
+                    "node_id": "node-a",
+                    "peer_id": "alpha",
+                    "relay_url": "https://relay.example/new",
+                },
+                {
+                    "addr": "198.51.100.3",
+                    "direct_addrs": [],
+                    "last_seen": unix_seconds(seen),
+                    "node_id": "node-b",
+                    "peer_id": "zeta",
+                    "relay_url": Value::Null,
+                },
+            ]
+        })
+        .to_string();
+        let expected_providers = json!({
+            "hash": HASH,
+            "providers": [
+                {
+                    "addr": "203.0.113.1",
+                    "last_seen": unix_seconds(seen),
+                    "libp2p_peer_id": "12D3KooWlocal",
+                    "peer_id": "alpha",
+                    "port": 6001,
+                }
+            ]
+        })
+        .to_string();
+
+        let peers_first = tracker.peers_json(seen);
+        let peers_second = tracker.peers_json(seen);
+        assert!(Arc::ptr_eq(&peers_first, &peers_second));
+        assert_eq!(&*peers_first, expected_peers);
+        let fresh_peers = super::build_peers_json(&tracker.lock(), seen).0;
+        assert_eq!(&*peers_first, &*fresh_peers);
+
+        let iroh_first = tracker.iroh_json(seen);
+        let iroh_second = tracker.iroh_json(seen);
+        assert!(Arc::ptr_eq(&iroh_first, &iroh_second));
+        assert_eq!(&*iroh_first, expected_iroh);
+        let fresh_iroh = super::build_iroh_json(&tracker.lock(), seen).0;
+        assert_eq!(&*iroh_first, &*fresh_iroh);
+
+        assert_eq!(tracker.providers_json(HASH, seen), expected_providers);
+    }
+
+    #[test]
+    fn announce_and_refresh_invalidate_cached_documents() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let seen = at(1_700_000_000);
+
+        let peers_empty = tracker.peers_json(seen);
+        let iroh_empty = tracker.iroh_json(seen);
+        assert!(Arc::ptr_eq(&peers_empty, &tracker.peers_json(seen)));
+        assert!(Arc::ptr_eq(&iroh_empty, &tracker.iroh_json(seen)));
+
+        tracker
+            .record_announce(
+                "local-1".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                None,
+                None,
+                seen,
+            )
+            .unwrap();
+        assert!(tracker.lock().cached_peers.is_none());
+        assert!(tracker.lock().cached_iroh.is_some());
+        let peers_after_announce = tracker.peers_json(seen);
+        assert!(!Arc::ptr_eq(&peers_empty, &peers_after_announce));
+        assert_eq!(
+            json_body(&peers_after_announce)["peers"][0]["peer_id"],
+            "local-1"
+        );
+        assert!(Arc::ptr_eq(&iroh_empty, &tracker.iroh_json(seen)));
+
+        let iroh_body = json!({"node_id":"node-1","peer_id":"local-1","direct_addrs":[]});
+        tracker
+            .announce_iroh(
+                &exchange_request(&post(
+                    "/peerix/iroh/announce",
+                    "X-Real-IP: 203.0.113.1\r\nContent-Type: application/json\r\n",
+                    &iroh_body.to_string(),
+                )),
+                &iroh_body,
+                seen,
+            )
+            .unwrap();
+        assert!(tracker.lock().cached_iroh.is_none());
+        assert!(tracker.lock().cached_peers.is_some());
+        let iroh_after_announce = tracker.iroh_json(seen);
+        assert!(!Arc::ptr_eq(&iroh_empty, &iroh_after_announce));
+        assert_eq!(json_body(&iroh_after_announce)["count"], 1);
+
+        let peers_upstream = serde_json::to_vec(&json!({
+            "peers": [{
+                "peer_id": "learned-1",
+                "addr": "198.51.100.1",
+                "port": 9,
+                "last_seen": unix_seconds(seen),
+            }]
+        }))
+        .unwrap();
+        let iroh_upstream = serde_json::to_vec(&json!({
+            "peers": [{
+                "node_id": "node-learned",
+                "peer_id": "learned-2",
+                "addr": "198.51.100.2",
+                "direct_addrs": [],
+                "last_seen": unix_seconds(seen),
+            }]
+        }))
+        .unwrap();
+        tracker
+            .refresh_with(
+                |url| {
+                    if url == "iroh" {
+                        Ok(iroh_upstream.clone())
+                    } else {
+                        Ok(peers_upstream.clone())
+                    }
+                },
+                seen,
+                "peers",
+                "iroh",
+            )
+            .unwrap();
+        assert!(tracker.lock().cached_peers.is_none());
+        assert!(tracker.lock().cached_iroh.is_none());
+        let refreshed_peers = tracker.peers_json(seen);
+        let refreshed_iroh = tracker.iroh_json(seen);
+        assert_eq!(
+            json_body(&refreshed_peers)["peers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(json_body(&refreshed_iroh)["count"], 2);
+
+        // Pruning expired local peers invalidates cached_peers.
+        tracker
+            .lock()
+            .prune_expired_local_peers(seen + PEER_TTL + Duration::from_secs(1));
+        assert!(tracker.lock().cached_peers.is_none());
+    }
+
+    #[test]
+    fn cached_documents_expire_at_earliest_peer_ttl() {
+        let tracker = tracker("http://127.0.0.1:9/peerix");
+        let t0 = at(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(60);
+
+        tracker
+            .record_announce(
+                "early".to_owned(),
+                "203.0.113.1".to_owned(),
+                5001,
+                None,
+                None,
+                t0,
+            )
+            .unwrap();
+        tracker
+            .record_announce(
+                "late".to_owned(),
+                "203.0.113.2".to_owned(),
+                5002,
+                None,
+                None,
+                t1,
+            )
+            .unwrap();
+        let early_iroh = json!({"node_id":"node-early","peer_id":"early","direct_addrs":[]});
+        let late_iroh = json!({"node_id":"node-late","peer_id":"late","direct_addrs":[]});
+        tracker
+            .announce_iroh(
+                &exchange_request(&post(
+                    "/peerix/iroh/announce",
+                    "X-Real-IP: 203.0.113.1\r\nContent-Type: application/json\r\n",
+                    &early_iroh.to_string(),
+                )),
+                &early_iroh,
+                t0,
+            )
+            .unwrap();
+        tracker
+            .announce_iroh(
+                &exchange_request(&post(
+                    "/peerix/iroh/announce",
+                    "X-Real-IP: 203.0.113.2\r\nContent-Type: application/json\r\n",
+                    &late_iroh.to_string(),
+                )),
+                &late_iroh,
+                t1,
+            )
+            .unwrap();
+
+        let peers_t1 = tracker.peers_json(t1);
+        let iroh_t1 = tracker.iroh_json(t1);
+        assert_eq!(
+            tracker.lock().cached_peers.as_ref().unwrap().expires_at,
+            Some(t0 + PEER_TTL)
+        );
+        assert_eq!(
+            tracker.lock().cached_iroh.as_ref().unwrap().expires_at,
+            Some(t0 + PEER_TTL)
+        );
+
+        let before_expiry = t0 + PEER_TTL - Duration::from_secs(1);
+        assert!(Arc::ptr_eq(&peers_t1, &tracker.peers_json(before_expiry)));
+        assert!(Arc::ptr_eq(&iroh_t1, &tracker.iroh_json(before_expiry)));
+
+        let after_expiry = t0 + PEER_TTL + Duration::from_secs(1);
+        let peers_after = tracker.peers_json(after_expiry);
+        let iroh_after = tracker.iroh_json(after_expiry);
+        assert!(!Arc::ptr_eq(&peers_t1, &peers_after));
+        assert!(!Arc::ptr_eq(&iroh_t1, &iroh_after));
+
+        let peers_val = json_body(&peers_after);
+        assert_eq!(peers_val["peers"].as_array().unwrap().len(), 1);
+        assert_eq!(peers_val["peers"][0]["peer_id"], "late");
+        assert_eq!(
+            tracker.lock().cached_peers.as_ref().unwrap().expires_at,
+            Some(t1 + PEER_TTL)
+        );
+
+        let iroh_val = json_body(&iroh_after);
+        assert_eq!(iroh_val["count"], 1);
+        assert_eq!(iroh_val["peers"][0]["node_id"], "node-late");
+        assert_eq!(
+            tracker.lock().cached_iroh.as_ref().unwrap().expires_at,
+            Some(t1 + PEER_TTL)
+        );
     }
 }
