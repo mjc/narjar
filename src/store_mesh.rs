@@ -61,8 +61,15 @@ pub(crate) use fill::{LocalCache, PeerFill};
 
 pub(crate) const DEFAULT_PORT: u16 = 9722;
 pub(crate) const SUBSTITUTER_PORT: u16 = 9740;
-const NAR_CHUNK: usize = 16 * 1024;
-const NAR_SLAB_BYTES: usize = NAR_CHUNK * 8;
+const NAR_CHUNK: usize = 64 * 1024;
+const NAR_SLAB_BYTES: usize = NAR_CHUNK * 4;
+// RFC 9113-compliant frame limit; h2 automatically caps outgoing DATA frames
+// to whatever SETTINGS_MAX_FRAME_SIZE the remote peer advertises (16 KiB default).
+const MESH_H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
+// Flow-control windows bound unread buffered data per stream and per connection
+// (even with up to 64 concurrent streams, connection buffering stays capped at 4 MiB).
+const MESH_H2_INITIAL_WINDOW_SIZE: u32 = 1024 * 1024;
+const MESH_H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 const SUBSTITUTER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 35\n";
 const MESH_LISTENER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
 const NAR_TAIL_BYTES: usize = 64 * 1024;
@@ -1896,8 +1903,9 @@ async fn serve_connection(
     let mut connection = match tokio::time::timeout(
         stall,
         h2::server::Builder::new()
-            .initial_window_size(256 * 1024)
-            .initial_connection_window_size(1024 * 1024)
+            .max_frame_size(MESH_H2_MAX_FRAME_SIZE)
+            .initial_window_size(MESH_H2_INITIAL_WINDOW_SIZE)
+            .initial_connection_window_size(MESH_H2_INITIAL_CONNECTION_WINDOW_SIZE)
             .max_concurrent_streams(64)
             .handshake::<_, Bytes>(io),
     )
@@ -2357,7 +2365,8 @@ async fn write_data(
 ) -> Result<(), String> {
     // A peer may grant a stream window smaller than this buffer. Send the
     // granted prefix now; waiting for the rest leaves the peer nothing to read,
-    // so the window never grows.
+    // so the window never grows. h2 splits each sent slice to the peer's
+    // negotiated SETTINGS_MAX_FRAME_SIZE.
     if data.is_empty() {
         return stream
             .send_data(data, end)
@@ -4909,8 +4918,9 @@ where
     let (client, connection) = tokio::time::timeout_at(
         deadline,
         h2::client::Builder::new()
-            .initial_window_size(256 * 1024)
-            .initial_connection_window_size(1024 * 1024)
+            .max_frame_size(MESH_H2_MAX_FRAME_SIZE)
+            .initial_window_size(MESH_H2_INITIAL_WINDOW_SIZE)
+            .initial_connection_window_size(MESH_H2_INITIAL_CONNECTION_WINDOW_SIZE)
             .handshake::<_, Bytes>(stream),
     )
     .await
