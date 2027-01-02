@@ -15,7 +15,10 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -61,6 +64,8 @@ const MAX_STREAMS_PER_CONNECTION: usize = 16;
 #[cfg_attr(not(test), allow(dead_code))]
 const MAX_POOLED_CONNECTIONS: usize = 128;
 #[cfg_attr(not(test), allow(dead_code))]
+const MAX_NAR_CONNS_PER_PEER: usize = 4;
+#[cfg_attr(not(test), allow(dead_code))]
 const SINGLE_STREAM_COOLDOWN: Duration = Duration::from_secs(600);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -68,15 +73,36 @@ const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 type PoolKey = (EndpointId, &'static [u8]);
 
 #[cfg_attr(not(test), allow(dead_code))]
+fn max_conns_for_alpn(alpn: &'static [u8]) -> usize {
+    if alpn == NAR_ALPN {
+        MAX_NAR_CONNS_PER_PEER
+    } else {
+        1
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct ActiveStreamGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 struct PooledConnection {
     connection: Connection,
+    active: Arc<AtomicUsize>,
     last_used: u64,
 }
 
 #[derive(Default)]
 #[cfg_attr(not(test), allow(dead_code))]
 struct ConnectionPool {
-    entries: BTreeMap<PoolKey, PooledConnection>,
+    entries: BTreeMap<PoolKey, Vec<PooledConnection>>,
     single_stream: BTreeMap<PoolKey, Instant>,
     next_seq: u64,
 }
@@ -88,19 +114,87 @@ impl ConnectionPool {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    fn get(&mut self, key: PoolKey) -> Option<Connection> {
+    fn total_connections(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn prune_closed(&mut self) {
+        self.entries.retain(|_, conns| {
+            conns.retain(|entry| entry.connection.close_reason().is_none());
+            !conns.is_empty()
+        });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn eviction_index(conns: &[PooledConnection]) -> Option<usize> {
+        conns
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| (entry.active.load(Ordering::Acquire) > 0, entry.last_used))
+            .map(|(index, _)| index)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn evict_one_global(&mut self) -> bool {
+        let Some((key, index)) = self
+            .entries
+            .iter()
+            .flat_map(|(key, conns)| {
+                conns.iter().enumerate().map(move |(index, entry)| {
+                    (
+                        *key,
+                        index,
+                        (entry.active.load(Ordering::Acquire) > 0, entry.last_used),
+                    )
+                })
+            })
+            .min_by_key(|(_, _, priority)| *priority)
+            .map(|(key, index, _)| (key, index))
+        else {
+            return false;
+        };
+        if let Some(conns) = self.entries.get_mut(&key) {
+            conns.swap_remove(index);
+            if conns.is_empty() {
+                self.entries.remove(&key);
+            }
+        }
+        true
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn get(&mut self, key: PoolKey) -> Option<(Connection, ActiveStreamGuard)> {
         if self.is_single_stream(key, Instant::now()) {
+            return None;
+        }
+        let max_conns = max_conns_for_alpn(key.1);
+        let conns = self.entries.get_mut(&key)?;
+        conns.retain(|entry| entry.connection.close_reason().is_none());
+        if conns.is_empty() {
+            self.entries.remove(&key);
+            return None;
+        }
+        let (index, min_active) = conns
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (index, entry.active.load(Ordering::Acquire), entry.last_used))
+            .min_by_key(|&(_, active, last_used)| (active, std::cmp::Reverse(last_used)))
+            .map(|(index, active, _)| (index, active))?;
+        if min_active >= 1 && conns.len() < max_conns {
             return None;
         }
         let next_seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        let entry = self.entries.get_mut(&key)?;
-        if entry.connection.close_reason().is_some() {
-            self.entries.remove(&key);
-            return None;
-        }
+        let entry = &mut conns[index];
         entry.last_used = next_seq;
-        Some(entry.connection.clone())
+        entry.active.fetch_add(1, Ordering::AcqRel);
+        Some((
+            entry.connection.clone(),
+            ActiveStreamGuard {
+                active: Arc::clone(&entry.active),
+            },
+        ))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -110,37 +204,48 @@ impl ConnectionPool {
         }
         let next_seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_POOLED_CONNECTIONS {
-            self.entries
-                .retain(|_, entry| entry.connection.close_reason().is_none());
+        let max_conns = max_conns_for_alpn(key.1);
+        let conn_id = connection.stable_id();
+        if let Some(conns) = self.entries.get_mut(&key) {
+            conns.retain(|entry| entry.connection.close_reason().is_none());
+            if let Some(existing) = conns
+                .iter_mut()
+                .find(|entry| entry.connection.stable_id() == conn_id)
+            {
+                existing.last_used = next_seq;
+                return;
+            }
+            if conns.is_empty() {
+                self.entries.remove(&key);
+            } else if conns.len() >= max_conns
+                && let Some(index) = Self::eviction_index(conns)
+            {
+                conns.swap_remove(index);
+            }
         }
-        while !self.entries.contains_key(&key) && self.entries.len() >= MAX_POOLED_CONNECTIONS {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| *k)
-            else {
+        if self.total_connections() >= MAX_POOLED_CONNECTIONS {
+            self.prune_closed();
+        }
+        while self.total_connections() >= MAX_POOLED_CONNECTIONS {
+            if !self.evict_one_global() {
                 break;
-            };
-            self.entries.remove(&oldest);
+            }
         }
-        self.entries.insert(
-            key,
-            PooledConnection {
-                connection,
-                last_used: next_seq,
-            },
-        );
+        self.entries.entry(key).or_default().push(PooledConnection {
+            connection,
+            active: Arc::new(AtomicUsize::new(0)),
+            last_used: next_seq,
+        });
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn remove_if_same(&mut self, key: PoolKey, connection: &Connection) {
-        let matches = self
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.connection.stable_id() == connection.stable_id());
-        if matches {
+        let conn_id = connection.stable_id();
+        let Some(conns) = self.entries.get_mut(&key) else {
+            return;
+        };
+        conns.retain(|entry| entry.connection.stable_id() != conn_id);
+        if conns.is_empty() {
             self.entries.remove(&key);
         }
     }
@@ -188,7 +293,34 @@ impl ConnectionPool {
     fn connection_id(&self, key: PoolKey) -> Option<usize> {
         self.entries
             .get(&key)
+            .and_then(|conns| conns.first())
             .map(|entry| entry.connection.stable_id())
+    }
+
+    #[cfg(test)]
+    fn connection_ids(&self, key: PoolKey) -> Vec<usize> {
+        self.entries
+            .get(&key)
+            .map(|conns| {
+                conns
+                    .iter()
+                    .map(|entry| entry.connection.stable_id())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn active_counts(&self, key: PoolKey) -> Vec<usize> {
+        self.entries
+            .get(&key)
+            .map(|conns| {
+                conns
+                    .iter()
+                    .map(|entry| entry.active.load(Ordering::Acquire))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1426,10 +1558,10 @@ async fn connect_pooled(
     stall_timeout: Duration,
     stall_label: &str,
     connect_label: &str,
-) -> Result<(Connection, bool), PeerFetchError> {
+) -> Result<(Connection, Option<ActiveStreamGuard>), PeerFetchError> {
     let key = (addr.id, alpn);
-    if let Some(connection) = lock_pool(pool).get(key) {
-        return Ok((connection, true));
+    if let Some((connection, guard)) = lock_pool(pool).get(key) {
+        return Ok((connection, Some(guard)));
     }
     let connection = connect_fresh(
         endpoint,
@@ -1440,7 +1572,7 @@ async fn connect_pooled(
         connect_label,
     )
     .await?;
-    Ok((connection, false))
+    Ok((connection, None))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1452,7 +1584,7 @@ async fn fetch_narinfo_pooled(
     stall_timeout: Duration,
 ) -> Result<Option<Vec<u8>>, PeerFetchError> {
     let key = (addr.id, NARINFO_ALPN);
-    let (connection, reused) = connect_pooled(
+    let (connection, guard) = connect_pooled(
         endpoint,
         pool,
         addr,
@@ -1462,14 +1594,17 @@ async fn fetch_narinfo_pooled(
         "narinfo",
     )
     .await?;
+    let reused = guard.is_some();
     match fetch_narinfo_on_connection(&connection, addr.id, hash, stall_timeout).await {
         Ok(response) => {
+            drop(guard);
             if !reused {
                 lock_pool(pool).insert(key, connection);
             }
             Ok(response)
         }
         Err(failure) => {
+            drop(guard);
             if reused {
                 lock_pool(pool).remove_if_same(key, &connection);
                 drop(connection);
@@ -1564,7 +1699,7 @@ async fn fetch_nar_pooled<W: AsyncWrite + Unpin + ?Sized>(
     stall_timeout: Duration,
 ) -> Result<(), PeerFetchError> {
     let key = (addr.id, NAR_ALPN);
-    let (connection, reused) = connect_pooled(
+    let (connection, guard) = connect_pooled(
         endpoint,
         pool,
         addr,
@@ -1574,16 +1709,19 @@ async fn fetch_nar_pooled<W: AsyncWrite + Unpin + ?Sized>(
         "a NAR",
     )
     .await?;
+    let reused = guard.is_some();
     match fetch_nar_on_connection(&connection, addr.id, query, expected, output, stall_timeout)
         .await
     {
         Ok(()) => {
+            drop(guard);
             if !reused {
                 lock_pool(pool).insert(key, connection);
             }
             Ok(())
         }
         Err(failure) => {
+            drop(guard);
             if reused {
                 lock_pool(pool).remove_if_same(key, &connection);
                 drop(connection);
@@ -2756,5 +2894,132 @@ mod tests {
             .read_to_end(&mut direct_out)
             .expect("read direct");
         assert_eq!(direct_out, b"direct");
+    }
+
+    #[test]
+    fn connection_pool_stripes_concurrent_nar_and_caps_narinfo() {
+        let runtime = runtime();
+        let server = runtime
+            .block_on(bind_endpoint(SecretKey::generate(), true))
+            .expect("server endpoint");
+        let server_addr = server.addr();
+        let client = runtime
+            .block_on(bind_endpoint(SecretKey::generate(), true))
+            .expect("client endpoint");
+        let server_task = runtime.spawn(async move {
+            let mut accepted = Vec::new();
+            while let Some(incoming) = server.accept().await {
+                if let Ok(conn) = incoming.await {
+                    accepted.push(conn);
+                }
+            }
+            drop(accepted);
+        });
+
+        let open = |alpn: &'static [u8]| {
+            runtime
+                .block_on(client.connect(server_addr.clone(), alpn))
+                .expect("connect")
+        };
+
+        let mut pool = ConnectionPool::default();
+        let nar_key = (server_addr.id, NAR_ALPN);
+        let info_key = (server_addr.id, NARINFO_ALPN);
+
+        // Sequential NAR requests reuse one connection and active returns to zero.
+        let nar_c1 = open(NAR_ALPN);
+        pool.insert(nar_key, nar_c1.clone());
+        let (got1, g1) = pool.get(nar_key).expect("first nar acquire");
+        assert_eq!(got1.stable_id(), nar_c1.stable_id());
+        assert_eq!(pool.active_counts(nar_key), vec![1]);
+        drop(g1);
+        assert_eq!(pool.active_counts(nar_key), vec![0]);
+
+        let (got2, g2) = pool.get(nar_key).expect("sequential nar reuse");
+        assert_eq!(got2.stable_id(), nar_c1.stable_id());
+        assert_eq!(pool.active_counts(nar_key), vec![1]);
+
+        // Concurrent NAR requests expand up to MAX_NAR_CONNS_PER_PEER.
+        assert!(pool.get(nar_key).is_none());
+        let nar_c2 = open(NAR_ALPN);
+        pool.insert(nar_key, nar_c2.clone());
+        let (got3, g3) = pool.get(nar_key).expect("second nar connection");
+        assert_eq!(got3.stable_id(), nar_c2.stable_id());
+
+        assert!(pool.get(nar_key).is_none());
+        let nar_c3 = open(NAR_ALPN);
+        pool.insert(nar_key, nar_c3.clone());
+        let (got4, g4) = pool.get(nar_key).expect("third nar connection");
+        assert_eq!(got4.stable_id(), nar_c3.stable_id());
+
+        assert!(pool.get(nar_key).is_none());
+        let nar_c4 = open(NAR_ALPN);
+        pool.insert(nar_key, nar_c4.clone());
+        let (got5, g5) = pool.get(nar_key).expect("fourth nar connection");
+        assert_eq!(got5.stable_id(), nar_c4.stable_id());
+        assert_eq!(pool.connection_ids(nar_key).len(), MAX_NAR_CONNS_PER_PEER);
+        assert_eq!(pool.active_counts(nar_key), vec![1, 1, 1, 1]);
+
+        // At MAX_NAR_CONNS_PER_PEER, additional concurrent requests multiplex
+        // onto an existing connection instead of expanding further.
+        let (got6, g6) = pool.get(nar_key).expect("reuse at nar cap");
+        assert_eq!(got6.stable_id(), nar_c4.stable_id());
+        assert_eq!(pool.connection_ids(nar_key).len(), MAX_NAR_CONNS_PER_PEER);
+        assert!(pool.active_counts(nar_key).contains(&2));
+
+        // Dropping a guard makes that connection the least-active choice.
+        drop(g3);
+        let (got7, g7) = pool.get(nar_key).expect("least-active nar choice");
+        assert_eq!(got7.stable_id(), nar_c2.stable_id());
+
+        // Insert past MAX_NAR_CONNS_PER_PEER evicts an idle connection first.
+        drop(g7);
+        let nar_c5 = open(NAR_ALPN);
+        pool.insert(nar_key, nar_c5.clone());
+        let ids_after_evict = pool.connection_ids(nar_key);
+        assert_eq!(ids_after_evict.len(), MAX_NAR_CONNS_PER_PEER);
+        assert!(!ids_after_evict.contains(&nar_c2.stable_id()));
+        assert!(ids_after_evict.contains(&nar_c1.stable_id()));
+        assert!(ids_after_evict.contains(&nar_c3.stable_id()));
+        assert!(ids_after_evict.contains(&nar_c4.stable_id()));
+        assert!(ids_after_evict.contains(&nar_c5.stable_id()));
+
+        // remove_if_same removes only the matching connection, keeping siblings.
+        pool.remove_if_same(nar_key, &nar_c5);
+        let ids_after_remove = pool.connection_ids(nar_key);
+        assert_eq!(ids_after_remove.len(), 3);
+        assert!(!ids_after_remove.contains(&nar_c5.stable_id()));
+        assert!(ids_after_remove.contains(&nar_c1.stable_id()));
+        assert!(ids_after_remove.contains(&nar_c3.stable_id()));
+        assert!(ids_after_remove.contains(&nar_c4.stable_id()));
+        pool.remove_if_same(nar_key, &nar_c5);
+        assert_eq!(pool.connection_ids(nar_key).len(), 3);
+
+        drop((g2, g4, g5, g6));
+        assert_eq!(pool.active_counts(nar_key), vec![0, 0, 0]);
+
+        // NARINFO_ALPN stays capped at 1 connection even when active >= 1.
+        let info_c1 = open(NARINFO_ALPN);
+        pool.insert(info_key, info_c1.clone());
+        let (ig1, guard_i1) = pool.get(info_key).expect("first narinfo acquire");
+        let (ig2, guard_i2) = pool.get(info_key).expect("narinfo stays capped at 1");
+        assert_eq!(ig1.stable_id(), info_c1.stable_id());
+        assert_eq!(ig2.stable_id(), info_c1.stable_id());
+        assert_eq!(pool.active_counts(info_key), vec![2]);
+        drop((guard_i1, guard_i2));
+        assert_eq!(pool.active_counts(info_key), vec![0]);
+
+        let info_c2 = open(NARINFO_ALPN);
+        pool.insert(info_key, info_c2.clone());
+        assert_eq!(pool.connection_ids(info_key), vec![info_c2.stable_id()]);
+
+        // mark_single_stream clears all pooled connections for that key only.
+        pool.mark_single_stream(nar_key);
+        assert!(pool.connection_ids(nar_key).is_empty());
+        assert!(pool.is_single_stream(nar_key, Instant::now()));
+        assert_eq!(pool.connection_ids(info_key), vec![info_c2.stable_id()]);
+
+        pool.clear();
+        server_task.abort();
     }
 }
