@@ -31,6 +31,7 @@ use crate::{
 
 const MAX_TRACKER_PEERS: usize = 10_000;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
+const LAN_DISCOVERY_WINDOW: Duration = Duration::from_millis(350);
 const LAN_MAX_PEERS: usize = 64;
 const LAN_PACKET_HEADER: usize = 5;
 const MAX_PARALLEL_ENDPOINT_PROBES: usize = 8;
@@ -836,6 +837,12 @@ impl PeerNarFetcher for Fetcher {
     }
 }
 
+enum LanEvent {
+    Peer(SocketAddr),
+    DiscoveryDone(Result<(), String>),
+    Probe(Result<Option<PeerProviderHit>, String>),
+}
+
 fn lan_hits_stream_observed_until(
     hash: &StoreHash,
     deadline: Instant,
@@ -844,27 +851,24 @@ fn lan_hits_stream_observed_until(
     on_receive_loop: impl FnOnce() + Send + 'static,
     mut on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
-    let discover_cancelled = Arc::clone(&cancelled);
     let now = Instant::now();
-    let discovery_deadline = now + deadline.saturating_duration_since(now) / 2;
+    let remaining = deadline.saturating_duration_since(now);
+    let discovery_deadline = now + (remaining / 2).min(LAN_DISCOVERY_WINDOW);
+    let target =
+        target.unwrap_or_else(|| SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)));
+    let query_hash = *hash;
     lan_hits_stream_until(
         hash,
         deadline,
-        move || match target {
-            Some(target) => discover_lan_peers_on_deadline(
-                hash,
+        move |discover_cancelled, on_peer| {
+            discover_lan_peers_stream_on_deadline(
+                &query_hash,
                 discovery_deadline,
                 target,
-                &discover_cancelled,
+                discover_cancelled,
                 on_receive_loop,
-            ),
-            None => discover_lan_peers_on_deadline(
-                hash,
-                discovery_deadline,
-                SocketAddr::from(([255, 255, 255, 255], LAN_DISCOVERY_PORT)),
-                &discover_cancelled,
-                on_receive_loop,
-            ),
+                on_peer,
+            )
         },
         cancelled,
         &mut on_hit,
@@ -875,7 +879,7 @@ fn lan_hits_stream_observed_until(
 fn lan_hits_stream_with(
     hash: &StoreHash,
     timeout: Duration,
-    discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    discover: impl FnOnce(&AtomicBool, &mut dyn FnMut(SocketAddr) -> bool) -> Result<(), String> + Send,
     cancelled: Arc<AtomicBool>,
     on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
@@ -885,7 +889,7 @@ fn lan_hits_stream_with(
 fn lan_hits_stream_until(
     hash: &StoreHash,
     deadline: Instant,
-    discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    discover: impl FnOnce(&AtomicBool, &mut dyn FnMut(SocketAddr) -> bool) -> Result<(), String> + Send,
     cancelled: Arc<AtomicBool>,
     on_hit: impl FnMut(PeerProviderHit) -> bool,
 ) -> Result<(), String> {
@@ -895,7 +899,7 @@ fn lan_hits_stream_until(
 fn lan_hits_stream_until_with_probe(
     hash: &StoreHash,
     deadline: Instant,
-    discover: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    discover: impl FnOnce(&AtomicBool, &mut dyn FnMut(SocketAddr) -> bool) -> Result<(), String> + Send,
     cancelled: Arc<AtomicBool>,
     probe: impl Fn(SocketAddr, &StoreHash, Duration) -> Result<Option<PeerProviderHit>, String>
     + Send
@@ -912,80 +916,148 @@ fn lan_hits_stream_until_with_probe(
     let mut last_error = None;
     let mut emitted_hit = false;
     let mut deadline_expired = false;
-    let mut active = 0;
-    let (sender, receiver) = mpsc::channel();
+    let mut probe_timed_out = false;
+    let mut discovery_done = false;
+    let mut active = 0usize;
+    let mut pending_peers = VecDeque::new();
+    let mut seen_peers = BTreeSet::new();
+    let (event_sender, event_receiver) = mpsc::channel();
     let probe = Arc::new(probe);
-    let peers = discover()?;
-    let mut next_peer = peers.into_iter();
-    loop {
-        while active < MAX_PARALLEL_ENDPOINT_PROBES {
-            let Some(peer) = next_peer.next() else { break };
-            let hash = *hash;
-            let sender = sender.clone();
-            let cancelled = Arc::clone(&cancelled);
-            let probe = Arc::clone(&probe);
-            let pool = LAN_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
-            active += 1;
-            thread::spawn(move || {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let Some(_permit) = pool.acquire_until_cancellable(deadline, &cancelled) else {
-                    let _ = sender.send(Err("peerix LAN probe admission deadline expired".into()));
-                    return;
+    let caller_cancelled = Arc::clone(&cancelled);
+    let discovery_sender = event_sender.clone();
+    thread::scope(|scope| {
+        let discovery_handle = match thread::Builder::new()
+            .name("narjar-peerix-lan-discover".into())
+            .spawn_scoped(scope, move || {
+                let mut emit = |peer: SocketAddr| {
+                    if caller_cancelled.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    discovery_sender.send(LanEvent::Peer(peer)).is_ok()
                 };
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let result = if remaining.is_zero() {
-                    Err("peerix LAN probe deadline expired".into())
-                } else {
-                    probe(peer, &hash, remaining)
-                };
-                let _ = sender.send(result);
-            });
-        }
-        if active == 0 {
-            break;
-        }
-        if cancelled.load(Ordering::Acquire) {
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            deadline_expired = true;
-            break;
-        }
-        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(Ok(Some(hit))) => {
-                deadline_expired |= Instant::now() >= deadline;
-                emitted_hit = true;
-                if !on_hit(hit) {
-                    cancelled.store(true, Ordering::Release);
+                let outcome = discover(&caller_cancelled, &mut emit);
+                let _ = discovery_sender.send(LanEvent::DiscoveryDone(outcome));
+            }) {
+            Ok(handle) => handle,
+            Err(error) => {
+                return Err(format!("cannot start peerix LAN discovery thread: {error}"));
+            }
+        };
+        loop {
+            while active < MAX_PARALLEL_ENDPOINT_PROBES {
+                let Some(peer) = pending_peers.pop_front() else {
                     break;
+                };
+                let hash = *hash;
+                let sender = event_sender.clone();
+                let cancelled = Arc::clone(&cancelled);
+                let probe = Arc::clone(&probe);
+                let pool =
+                    LAN_PROBES.get_or_init(|| FairAdmission::new(MAX_PARALLEL_ENDPOINT_PROBES));
+                active += 1;
+                thread::spawn(move || {
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(_permit) = pool.acquire_until_cancellable(deadline, &cancelled) else {
+                        let _ = sender.send(LanEvent::Probe(Err(
+                            "peerix LAN probe admission deadline expired".into(),
+                        )));
+                        return;
+                    };
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let result = if remaining.is_zero() {
+                        Err("peerix LAN probe deadline expired".into())
+                    } else {
+                        probe(peer, &hash, remaining)
+                    };
+                    let _ = sender.send(LanEvent::Probe(result));
+                });
+            }
+            if active == 0 && pending_peers.is_empty() && discovery_done {
+                break;
+            }
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                deadline_expired = true;
+                probe_timed_out |= active > 0;
+                break;
+            }
+            match event_receiver.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                Ok(LanEvent::Peer(peer)) => {
+                    if seen_peers.len() < LAN_MAX_PEERS && seen_peers.insert(peer) {
+                        pending_peers.push_back(peer);
+                    }
                 }
+                Ok(LanEvent::DiscoveryDone(outcome)) => {
+                    discovery_done = true;
+                    if let Err(error) = outcome {
+                        last_error = Some(error);
+                    }
+                    if !cancelled.load(Ordering::Acquire) && Instant::now() >= deadline {
+                        deadline_expired = true;
+                    }
+                }
+                Ok(LanEvent::Probe(Ok(Some(hit)))) => {
+                    active -= 1;
+                    if !cancelled.load(Ordering::Acquire) && Instant::now() >= deadline {
+                        deadline_expired = true;
+                        probe_timed_out = true;
+                    }
+                    emitted_hit = true;
+                    if !on_hit(hit) {
+                        cancelled.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                Ok(LanEvent::Probe(Ok(None))) => {
+                    active -= 1;
+                    if !cancelled.load(Ordering::Acquire) && Instant::now() >= deadline {
+                        deadline_expired = true;
+                        probe_timed_out = true;
+                    }
+                }
+                Ok(LanEvent::Probe(Err(error))) => {
+                    active -= 1;
+                    if !cancelled.load(Ordering::Acquire) && Instant::now() >= deadline {
+                        deadline_expired = true;
+                        probe_timed_out = true;
+                    }
+                    last_error = Some(error);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            Ok(Ok(None)) => deadline_expired |= Instant::now() >= deadline,
-            Ok(Err(error)) => {
-                deadline_expired |= Instant::now() >= deadline;
-                last_error = Some(error);
+        }
+        drop(event_receiver);
+        if !discovery_done || deadline_expired {
+            cancelled.store(true, Ordering::Release);
+        }
+        if discovery_handle.join().is_err() && last_error.is_none() {
+            last_error = Some("peerix LAN discovery thread panicked".to_owned());
+        }
+        if deadline_expired {
+            let message = if probe_timed_out {
+                "peerix LAN probe deadline expired"
+            } else {
+                "peerix LAN discovery deadline expired"
+            };
+            Err(message.to_owned())
+        } else if emitted_hit {
+            Ok(())
+        } else {
+            match last_error {
+                Some(error) => Err(error),
+                None => Ok(()),
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        active -= 1;
-    }
-    if deadline_expired {
-        Err("peerix LAN probe deadline expired".to_owned())
-    } else if emitted_hit {
-        Ok(())
-    } else {
-        match last_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1015,6 +1087,7 @@ fn discover_lan_peers_on_observed(
     )
 }
 
+#[cfg(test)]
 fn discover_lan_peers_on_deadline(
     hash: &StoreHash,
     deadline: Instant,
@@ -1022,8 +1095,31 @@ fn discover_lan_peers_on_deadline(
     cancelled: &AtomicBool,
     on_receive_loop: impl FnOnce(),
 ) -> Result<Vec<SocketAddr>, String> {
+    let mut peers = Vec::new();
+    discover_lan_peers_stream_on_deadline(
+        hash,
+        deadline,
+        target,
+        cancelled,
+        on_receive_loop,
+        |peer| {
+            peers.push(peer);
+            true
+        },
+    )?;
+    Ok(peers)
+}
+
+fn discover_lan_peers_stream_on_deadline(
+    hash: &StoreHash,
+    deadline: Instant,
+    target: SocketAddr,
+    cancelled: &AtomicBool,
+    on_receive_loop: impl FnOnce(),
+    mut on_peer: impl FnMut(SocketAddr) -> bool,
+) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) || deadline <= Instant::now() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let socket = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))
         .map_err(|error| format!("cannot open peerix LAN discovery socket: {error}"))?;
@@ -1068,7 +1164,10 @@ fn discover_lan_peers_on_deadline(
                     LAN_DISCOVERY_PORT
                 };
                 if port != 0 {
-                    peers.insert(SocketAddr::new(source.ip(), port));
+                    let peer = SocketAddr::new(source.ip(), port);
+                    if peers.insert(peer) && !on_peer(peer) {
+                        break;
+                    }
                 }
             }
             Ok(_) => {}
@@ -1080,7 +1179,7 @@ fn discover_lan_peers_on_deadline(
             Err(error) => return Err(format!("peerix LAN receive failed: {error}")),
         }
     }
-    Ok(peers.into_iter().collect())
+    Ok(())
 }
 
 fn lan_peer_hit(
@@ -2357,12 +2456,14 @@ mod tests {
             lan_hits_stream_with(
                 &hash,
                 Duration::from_secs(1),
-                || {
-                    discover_lan_peers_on(
+                move |cancelled, on_peer| {
+                    discover_lan_peers_stream_on_deadline(
                         &hash,
-                        Duration::from_millis(350),
+                        Instant::now() + Duration::from_millis(350),
                         target,
-                        &AtomicBool::new(false),
+                        cancelled,
+                        || {},
+                        on_peer,
                     )
                 },
                 Arc::new(AtomicBool::new(false)),
@@ -2378,6 +2479,133 @@ mod tests {
     }
 
     #[test]
+    fn fast_lan_responder_streams_hit_before_discovery_window_expires() {
+        use std::io::{Read, Write};
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let nar = b"fast lan peer nar";
+        let identity = crate::cache::object::NarIdentity::new(
+            NarHash::from_digest(sha2::Sha256::digest(nar).into()),
+            (nar.len() as u64).into(),
+        );
+        let narinfo = NarInfoMetadata::from_store_metadata(
+            format!("/nix/store/{}-fast-lan", hash.as_str()),
+            None,
+            None,
+            identity,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap()
+        .serialize(NarRepresentation::Raw(identity))
+        .unwrap();
+        let expected_narinfo = narinfo.clone();
+
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        let http_worker = thread::spawn(move || {
+            let (mut stream, _) = http.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                narinfo.len()
+            )
+            .unwrap();
+            stream.write_all(&narinfo).unwrap();
+        });
+
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = udp.local_addr().unwrap();
+        let responder = thread::spawn(move || {
+            let mut request = [0; 64];
+            let (length, source) = udp.recv_from(&mut request).unwrap();
+            assert!(length >= LAN_PACKET_HEADER);
+            let mut response = vec![1];
+            response.extend_from_slice(&request[1..LAN_PACKET_HEADER]);
+            response.extend_from_slice(&http_port.to_be_bytes());
+            udp.send_to(&response, source).unwrap();
+        });
+
+        let started = Instant::now();
+        let mut received = None;
+        let result = lan_hits_stream_observed_until(
+            &hash,
+            started + Duration::from_secs(30),
+            Arc::new(AtomicBool::new(false)),
+            Some(target),
+            || {},
+            |hit| {
+                received = Some(hit.narinfo);
+                false
+            },
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(received.as_deref(), Some(expected_narinfo.as_slice()));
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected streamed LAN hit before receive window expired, took {elapsed:?}"
+        );
+        responder.join().unwrap();
+        http_worker.join().unwrap();
+    }
+
+    #[test]
+    fn lan_miss_completes_within_bounded_discovery_window() {
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = silent.local_addr().unwrap();
+        let started = Instant::now();
+        let mut hits = 0usize;
+
+        let result = lan_hits_stream_observed_until(
+            &hash,
+            started + Duration::from_secs(30),
+            Arc::new(AtomicBool::new(false)),
+            Some(target),
+            || {},
+            |_hit| {
+                hits += 1;
+                true
+            },
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(hits, 0);
+        assert!(
+            elapsed < LAN_DISCOVERY_WINDOW + Duration::from_millis(500),
+            "expected LAN miss to complete within bounded discovery window, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn lan_discovery_deadline_without_cancellation_is_reported_as_error() {
+        let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
+        let result = lan_hits_stream_until_with_probe(
+            &hash,
+            Instant::now() + Duration::from_millis(120),
+            |cancelled, _emit| {
+                let stop = Instant::now() + Duration::from_millis(300);
+                while !cancelled.load(Ordering::Acquire) && Instant::now() < stop {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            },
+            Arc::new(AtomicBool::new(false)),
+            |_peer, _, _| Ok(None),
+            |_hit| true,
+        );
+
+        assert_eq!(
+            result,
+            Err("peerix LAN discovery deadline expired".to_owned())
+        );
+    }
+
+    #[test]
     fn early_hit_with_probe_error_before_deadline_is_successful() {
         let hash = StoreHash::parse("0123456789abcdfghijklmnpqrsvwxyz").unwrap();
         let fast_peer = SocketAddr::from(([127, 0, 0, 1], 9_701));
@@ -2386,7 +2614,11 @@ mod tests {
         let result = lan_hits_stream_until_with_probe(
             &hash,
             Instant::now() + Duration::from_secs(1),
-            move || Ok(vec![fast_peer, failed_peer]),
+            move |_cancelled, emit| {
+                assert!(emit(fast_peer));
+                assert!(emit(failed_peer));
+                Ok(())
+            },
             Arc::new(AtomicBool::new(false)),
             move |peer, _, _| {
                 if peer == fast_peer {
@@ -2415,7 +2647,11 @@ mod tests {
         let result = lan_hits_stream_until_with_probe(
             &hash,
             Instant::now() + Duration::from_millis(200),
-            move || Ok(vec![fast_peer, slow_peer]),
+            move |_cancelled, emit| {
+                assert!(emit(fast_peer));
+                assert!(emit(slow_peer));
+                Ok(())
+            },
             Arc::new(AtomicBool::new(false)),
             move |peer, _, _| {
                 if peer == fast_peer {
