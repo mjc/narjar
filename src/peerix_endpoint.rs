@@ -46,9 +46,9 @@ const NAR_QUERY_LIMIT: usize = 1024;
 #[cfg_attr(not(test), allow(dead_code))]
 const NARINFO_RESPONSE_LIMIT: usize = crate::cache::narinfo::MAX_NARINFO_BYTES as usize;
 const SPOOL_CHUNK: usize = 128 * 1024;
-const QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
-const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
-const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const QUIC_STREAM_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const QUIC_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+const QUIC_SEND_WINDOW: u64 = 2 * 1024 * 1024;
 const QUIC_NAR_STREAM_CHANNEL_CAPACITY: usize = 8;
 const QUIC_NAR_STREAM_CHUNK: usize = 128 * 1024;
 const QUIC_NAR_WITHHOLD_BYTES: usize = 64 * 1024;
@@ -972,11 +972,11 @@ fn restrict_secret(path: &Path) -> Result<(), String> {
 }
 
 fn peerix_transport_config() -> QuicTransportConfig {
-    // noq-proto 1.7.0 defaults stream_receive_window to 1.25 MB and send_window
-    // to 10 MB (100 Mbps / 100 ms RTT). Size windows for 4–16 MiB NAR streams
-    // while keeping per-connection receive memory bounded (default is VarInt::MAX).
-    // Cut excessive ACKs (default is every 2nd packet) while keeping max_ack_delay
-    // short so small requests (< threshold packets) do not stall waiting 25 ms.
+    // Size stream/connection/send windows to 2 MiB so 4–6 concurrent pooled
+    // connections stay within netwatch's 7 MiB SO_RCVBUF without triggering
+    // UDP RcvbufErrors and Cubic congestion collapses, while still exceeding
+    // 10 Gbps LAN BDP. Cut excessive ACKs (default is every 2nd packet) while
+    // keeping max_ack_delay short so small requests do not stall waiting 25 ms.
     let mut ack_frequency = AckFrequencyConfig::default();
     ack_frequency
         .ack_eliciting_threshold(VarInt::from_u32(10))
