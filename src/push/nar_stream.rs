@@ -24,7 +24,8 @@ pub(super) fn write_nar_with_stop<W: Write>(
 ) -> Result<EncodeSummary, PushError> {
     let mut encoder =
         Encoder::new(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
-    emit_path(&mut encoder, path, stopping)
+    let mut path_buf = path.to_path_buf();
+    emit_path(&mut encoder, &mut path_buf, stopping)
         .map_err(|error| format!("serializing {}: {error}", path.display()))?;
     encoder
         .finish()
@@ -88,16 +89,16 @@ fn check_stopping(stopping: Option<&AtomicBool>) -> io::Result<()> {
 
 fn emit_path<W: Write>(
     encoder: &mut Encoder<W>,
-    path: &Path,
+    path: &mut PathBuf,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     check_stopping(stopping)?;
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path.as_path())?;
     let file_type = metadata.file_type();
     if file_type.is_dir() {
         emit_directory(encoder, path, stopping)
     } else if file_type.is_file() {
-        emit_regular_file(encoder, path, metadata.len(), stopping)
+        emit_regular_file(encoder, path, &metadata, stopping)
     } else if file_type.is_symlink() {
         emit_symlink(encoder, path)
     } else {
@@ -110,14 +111,14 @@ fn emit_path<W: Write>(
 
 fn emit_directory<W: Write>(
     encoder: &mut Encoder<W>,
-    path: &Path,
+    path: &mut PathBuf,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     encoder
         .push(Event::BeginDirectory)
         .map_err(encode_io_error)?;
 
-    let mut entries = fs::read_dir(path)?
+    let mut entries = fs::read_dir(path.as_path())?
         .map(|entry| entry.map(|entry| NativeDirectoryEntry::new(entry.file_name())))
         .collect::<io::Result<Vec<_>>>()?;
     entries.sort_unstable_by(|left, right| {
@@ -129,7 +130,10 @@ fn emit_directory<W: Write>(
         encoder
             .push(Event::Entry(entry.nar_name().as_bytes()))
             .map_err(encode_io_error)?;
-        emit_path(encoder, &path.join(entry.filesystem_name()), stopping)?;
+        path.push(entry.filesystem_name());
+        let result = emit_path(encoder, path, stopping);
+        path.pop();
+        result?;
     }
     encoder.push(Event::EndDirectory).map_err(encode_io_error)
 }
@@ -137,14 +141,14 @@ fn emit_directory<W: Write>(
 fn emit_regular_file<W: Write>(
     encoder: &mut Encoder<W>,
     path: &Path,
-    size: u64,
+    metadata: &fs::Metadata,
     stopping: Option<&AtomicBool>,
 ) -> io::Result<()> {
     #[cfg(unix)]
-    let executable =
-        std::os::unix::fs::MetadataExt::mode(&fs::symlink_metadata(path)?) & 0o111 != 0;
+    let executable = std::os::unix::fs::MetadataExt::mode(metadata) & 0o111 != 0;
     #[cfg(not(unix))]
     let executable = false;
+    let size = metadata.len();
 
     encoder
         .push(Event::BeginFile { executable, size })
@@ -236,6 +240,151 @@ mod tests {
             .decode(&mut sink)
             .expect("decode serialized fixture");
         assert_eq!(names, [b"a".to_vec(), b"link".to_vec(), b"z".to_vec()]);
+    }
+
+    #[test]
+    fn nested_directory_traversal_matches_canonical_nar_and_restores_path_on_error() {
+        use narjar::nar_encode::{Encoder, Event as EncodeEvent};
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let directory = tempfile::tempdir().expect("create nested NAR fixture");
+        let alpha = directory.path().join("alpha");
+        let nested = alpha.join("nested");
+        let empty = directory.path().join("empty");
+        fs::create_dir_all(&nested).expect("create nested directory");
+        fs::create_dir_all(&empty).expect("create empty directory");
+
+        let exec_bytes = b"#!/bin/sh\necho ok\n";
+        let exec_path = alpha.join("exec");
+        fs::write(&exec_path, exec_bytes).expect("write executable file");
+        fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755))
+            .expect("mark file executable");
+
+        let data_bytes = b"nested bytes";
+        fs::write(nested.join("data"), data_bytes).expect("write nested file");
+        std::os::unix::fs::symlink("nested/data", alpha.join("to-data")).expect("write symlink");
+        let beta_bytes = b"top";
+        fs::write(directory.path().join("beta"), beta_bytes).expect("write top file");
+
+        let mut expected_encoder = Encoder::new(Vec::new()).expect("fixture header");
+        expected_encoder
+            .push(EncodeEvent::BeginDirectory)
+            .expect("root begin");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"alpha"))
+            .expect("alpha entry");
+        expected_encoder
+            .push(EncodeEvent::BeginDirectory)
+            .expect("alpha begin");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"exec"))
+            .expect("exec entry");
+        expected_encoder
+            .push(EncodeEvent::BeginFile {
+                executable: true,
+                size: exec_bytes.len() as u64,
+            })
+            .expect("exec begin");
+        expected_encoder
+            .push(EncodeEvent::FileChunk(exec_bytes))
+            .expect("exec chunk");
+        expected_encoder
+            .push(EncodeEvent::EndFile)
+            .expect("exec end");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"nested"))
+            .expect("nested entry");
+        expected_encoder
+            .push(EncodeEvent::BeginDirectory)
+            .expect("nested begin");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"data"))
+            .expect("data entry");
+        expected_encoder
+            .push(EncodeEvent::BeginFile {
+                executable: false,
+                size: data_bytes.len() as u64,
+            })
+            .expect("data begin");
+        expected_encoder
+            .push(EncodeEvent::FileChunk(data_bytes))
+            .expect("data chunk");
+        expected_encoder
+            .push(EncodeEvent::EndFile)
+            .expect("data end");
+        expected_encoder
+            .push(EncodeEvent::EndDirectory)
+            .expect("nested end");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"to-data"))
+            .expect("symlink entry");
+        expected_encoder
+            .push(EncodeEvent::Symlink(b"nested/data"))
+            .expect("symlink target");
+        expected_encoder
+            .push(EncodeEvent::EndDirectory)
+            .expect("alpha end");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"beta"))
+            .expect("beta entry");
+        expected_encoder
+            .push(EncodeEvent::BeginFile {
+                executable: false,
+                size: beta_bytes.len() as u64,
+            })
+            .expect("beta begin");
+        expected_encoder
+            .push(EncodeEvent::FileChunk(beta_bytes))
+            .expect("beta chunk");
+        expected_encoder
+            .push(EncodeEvent::EndFile)
+            .expect("beta end");
+        expected_encoder
+            .push(EncodeEvent::Entry(b"empty"))
+            .expect("empty entry");
+        expected_encoder
+            .push(EncodeEvent::BeginDirectory)
+            .expect("empty begin");
+        expected_encoder
+            .push(EncodeEvent::EndDirectory)
+            .expect("empty end");
+        expected_encoder
+            .push(EncodeEvent::EndDirectory)
+            .expect("root end");
+        let expected = expected_encoder.finish().expect("finish expected NAR").0;
+
+        let mut actual = Vec::new();
+        let summary = write_nar(directory.path(), &mut actual).expect("serialize nested fixture");
+        assert_eq!(actual, expected);
+        assert_eq!(summary.files, 3);
+        assert_eq!(summary.symlinks, 1);
+        assert_eq!(summary.entries, 7);
+
+        let _socket = UnixListener::bind(alpha.join("sock")).expect("bind unsupported socket");
+        let mut path_buf = directory.path().to_path_buf();
+        let mut encoder = Encoder::new(Vec::new()).expect("error-test encoder");
+        let io_error = super::emit_path(&mut encoder, &mut path_buf, None)
+            .expect_err("unsupported socket must fail serialization");
+        assert_eq!(io_error.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            io_error
+                .to_string()
+                .contains("NAR cannot represent this filesystem object"),
+            "{io_error}"
+        );
+        assert_eq!(path_buf, directory.path());
+
+        let push_error = write_nar(directory.path(), Vec::new())
+            .expect_err("write_nar must preserve unsupported object error");
+        let message = push_error.to_string();
+        assert!(
+            message.contains(&format!("serializing {}", directory.path().display())),
+            "{message}"
+        );
+        assert!(
+            message.contains("NAR cannot represent this filesystem object"),
+            "{message}"
+        );
     }
 
     fn encode_directory_fixture(entries: &[(&[u8], &[u8])]) -> Vec<u8> {

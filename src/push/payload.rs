@@ -10,7 +10,7 @@ use narjar::object::{
     CompressionCodec, NarHash, NarIdentity, NarRepresentation, NarSize, WireEncoding,
 };
 
-pub(super) const MAX_IN_MEMORY_ENCODED_NAR: usize = 2 * 1024 * 1024;
+pub(super) const MAX_IN_MEMORY_ENCODED_NAR: usize = 512 * 1024;
 const SPILL_WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
 pub(super) struct PreparedNarPayload {
