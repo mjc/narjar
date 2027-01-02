@@ -110,7 +110,7 @@ enum RootState {
 pub struct Encoder<W> {
     writer: W,
     limits: crate::nar::Limits,
-    digest: Sha256,
+    digest: Option<Sha256>,
     raw_size: u64,
     root: RootState,
     stack: Vec<Node>,
@@ -126,12 +126,30 @@ impl<W: Write> Encoder<W> {
         Self::with_limits(writer, crate::nar::Limits::default())
     }
 
+    /// Starts a canonical NAR encoder with [`crate::nar::Limits::default`]
+    /// without computing a SHA-256 digest.
+    ///
+    /// Call [`Encoder::finish_unhashed`] when the root node is complete.
+    /// Calling [`Encoder::finish`] on this encoder returns
+    /// [`EncodeError::Invalid`].
+    pub fn new_unhashed(writer: W) -> Result<Self, EncodeError> {
+        Self::with_limits_and_digest(writer, crate::nar::Limits::default(), None)
+    }
+
     /// Starts a canonical NAR encoder with explicit structural and size limits.
     pub fn with_limits(writer: W, limits: crate::nar::Limits) -> Result<Self, EncodeError> {
+        Self::with_limits_and_digest(writer, limits, Some(Sha256::new()))
+    }
+
+    fn with_limits_and_digest(
+        writer: W,
+        limits: crate::nar::Limits,
+        digest: Option<Sha256>,
+    ) -> Result<Self, EncodeError> {
         let mut encoder = Self {
             writer,
             limits,
-            digest: Sha256::new(),
+            digest,
             raw_size: 0,
             root: RootState::Awaiting,
             stack: Vec::new(),
@@ -164,13 +182,19 @@ impl<W: Write> Encoder<W> {
 
     /// Finishes the root node and returns the original writer and output facts.
     ///
-    /// Returns [`EncodeError::Invalid`] if the event stream left any node open
-    /// or never supplied a root.
+    /// Returns [`EncodeError::Invalid`] if the event stream left any node open,
+    /// never supplied a root, or if the encoder was created with
+    /// [`Encoder::new_unhashed`].
     pub fn finish(self) -> Result<(W, EncodeSummary), EncodeError> {
         let RootState::Complete(root) = self.root else {
             return Err(EncodeError::Invalid("the root node is incomplete"));
         };
-        let raw_sha256: [u8; 32] = self.digest.finalize().into();
+        let Some(digest) = self.digest else {
+            return Err(EncodeError::Invalid(
+                "encoder does not compute a SHA-256 digest",
+            ));
+        };
+        let raw_sha256: [u8; 32] = digest.finalize().into();
         Ok((
             self.writer,
             EncodeSummary {
@@ -183,6 +207,18 @@ impl<W: Write> Encoder<W> {
                 symlinks: self.symlinks,
             },
         ))
+    }
+
+    /// Finishes the root node without producing a SHA-256 digest and returns
+    /// the original writer and number of bytes written.
+    ///
+    /// Returns [`EncodeError::Invalid`] if the event stream left any node open
+    /// or never supplied a root.
+    pub fn finish_unhashed(self) -> Result<(W, u64), EncodeError> {
+        let RootState::Complete(_) = self.root else {
+            return Err(EncodeError::Invalid("the root node is incomplete"));
+        };
+        Ok((self.writer, self.raw_size))
     }
 
     fn begin_directory(&mut self) -> Result<(), EncodeError> {
@@ -484,6 +520,9 @@ impl<W: Write> Encoder<W> {
     }
 
     fn bytes(&mut self, bytes: &[u8]) -> Result<(), EncodeError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
         let length = bytes.len() as u64;
         let next = self
             .raw_size
@@ -501,7 +540,9 @@ impl<W: Write> Encoder<W> {
             });
         }
         self.writer.write_all(bytes).map_err(EncodeError::Io)?;
-        self.digest.update(bytes);
+        if let Some(digest) = self.digest.as_mut() {
+            digest.update(bytes);
+        }
         self.raw_size = next;
         Ok(())
     }
@@ -544,5 +585,77 @@ mod error_contract_tests {
         assert_eq!(error.to_string(), "NAR output: write failure");
         assert!(error.source().unwrap().is::<io::Error>());
         assert!(error.source().unwrap().source().is_none());
+    }
+}
+
+#[cfg(test)]
+mod unhashed_tests {
+    use super::*;
+
+    fn emit_sample_tree(encoder: &mut Encoder<Vec<u8>>) {
+        encoder.push(Event::BeginDirectory).unwrap();
+
+        encoder.push(Event::Entry(b"a-exec")).unwrap();
+        encoder
+            .push(Event::BeginFile {
+                executable: true,
+                size: 5,
+            })
+            .unwrap();
+        encoder.push(Event::FileChunk(b"he")).unwrap();
+        encoder.push(Event::FileChunk(b"llo")).unwrap();
+        encoder.push(Event::EndFile).unwrap();
+
+        encoder.push(Event::Entry(b"b-empty")).unwrap();
+        encoder
+            .push(Event::BeginFile {
+                executable: false,
+                size: 0,
+            })
+            .unwrap();
+        encoder.push(Event::EndFile).unwrap();
+
+        encoder.push(Event::Entry(b"c-aligned")).unwrap();
+        encoder
+            .push(Event::BeginFile {
+                executable: false,
+                size: 8,
+            })
+            .unwrap();
+        encoder.push(Event::FileChunk(b"12345678")).unwrap();
+        encoder.push(Event::EndFile).unwrap();
+
+        encoder.push(Event::Entry(b"d-link")).unwrap();
+        encoder.push(Event::Symlink(b"c-aligned")).unwrap();
+
+        encoder.push(Event::EndDirectory).unwrap();
+    }
+
+    #[test]
+    fn unhashed_encoder_matches_hashed_output_and_rejects_finish() {
+        let mut hashed = Encoder::new(Vec::new()).unwrap();
+        emit_sample_tree(&mut hashed);
+        let (hashed_bytes, summary) = hashed.finish().unwrap();
+
+        let mut unhashed = Encoder::new_unhashed(Vec::new()).unwrap();
+        emit_sample_tree(&mut unhashed);
+        let (unhashed_bytes, unhashed_size) = unhashed.finish_unhashed().unwrap();
+
+        assert_eq!(unhashed_bytes, hashed_bytes);
+        assert_eq!(unhashed_size, summary.raw_size);
+        assert_eq!(unhashed_size, unhashed_bytes.len() as u64);
+
+        let mut reject_finish = Encoder::new_unhashed(Vec::new()).unwrap();
+        emit_sample_tree(&mut reject_finish);
+        let error = reject_finish
+            .finish()
+            .expect_err("unhashed encoder must not return a fake digest");
+        assert!(matches!(error, EncodeError::Invalid(_)), "{error}");
+
+        let incomplete = Encoder::new_unhashed(Vec::new()).unwrap();
+        let error = incomplete
+            .finish_unhashed()
+            .expect_err("incomplete unhashed encoder must fail");
+        assert!(matches!(error, EncodeError::Invalid(_)), "{error}");
     }
 }

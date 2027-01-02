@@ -11,10 +11,22 @@ use crate::{native_store::directory_entry::NativeDirectoryEntry, verified_stream
 use narjar::nar_encode::{EncodeSummary, Encoder, Event};
 use narjar::object::{ContentIdentity, NarIdentity, NarRepresentation};
 
-const FILE_BUFFER_SIZE: usize = 64 * 1024;
+const FILE_BUFFER_SIZE: usize = 256 * 1024;
 
 pub(super) fn write_nar<W: Write>(path: &Path, output: W) -> Result<EncodeSummary, PushError> {
     write_nar_with_stop(path, output, None)
+}
+
+pub(super) fn write_nar_unhashed<W: Write>(path: &Path, output: W) -> Result<u64, PushError> {
+    let mut encoder =
+        Encoder::new_unhashed(output).map_err(|error| format!("creating NAR encoder: {error}"))?;
+    let mut path_buf = path.to_path_buf();
+    emit_path(&mut encoder, &mut path_buf, None)
+        .map_err(|error| format!("serializing {}: {error}", path.display()))?;
+    encoder
+        .finish_unhashed()
+        .map(|(_, raw_size)| raw_size)
+        .map_err(|error| PushError::new(format!("finishing {}: {error}", path.display())))
 }
 
 pub(super) fn write_nar_with_stop<W: Write>(
@@ -62,7 +74,7 @@ fn open_upload_reader_at(
         representation.encoded_size(),
     );
     let reader = VerifiedStream::spawn(expected, "narjar-nar-stream", move |writer| {
-        write_nar(&path, writer)
+        write_nar_unhashed(&path, writer)
             .map(|_| ())
             .map_err(nar_producer_error)
     })
@@ -154,7 +166,10 @@ fn emit_regular_file<W: Write>(
         .push(Event::BeginFile { executable, size })
         .map_err(encode_io_error)?;
     let mut file = File::open(path)?;
-    let mut buffer = [0; FILE_BUFFER_SIZE];
+    let buf_len = usize::try_from(size)
+        .unwrap_or(FILE_BUFFER_SIZE)
+        .clamp(1, FILE_BUFFER_SIZE);
+    let mut buffer = vec![0; buf_len];
     loop {
         check_stopping(stopping)?;
         let length = file.read(&mut buffer)?;
