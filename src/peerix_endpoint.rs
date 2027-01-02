@@ -44,7 +44,10 @@ const LAN_PACKET_LIMIT: usize = 128;
 const ENDPOINT_RUNTIME_WORKERS: usize = 2;
 const LAN_HTTP_REQUEST_LIMIT: usize = 8 * 1024;
 const LAN_HTTP_MAX_CONNECTIONS: usize = 32;
-const STREAM_CHANNEL_CAPACITY: usize = 4;
+const MAX_CONCURRENT_LAN_UDP_RESOLVES: usize = 16;
+const LAN_UDP_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_IN_MEMORY_NAR_SPOOL: usize = 1024 * 1024;
+const SPOOL_READ_BUFFERS: usize = 2;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_JOIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -320,7 +323,7 @@ impl PeerEndpoint {
                 watch.clone(),
                 stall_timeout,
             ));
-            runtime.spawn(lan_accept_loop(share, watch, socket, port));
+            runtime.spawn(lan_accept_loop(share, watch, socket, port, stall_timeout));
         }
         let id = endpoint.id();
         eprintln!("narjar: peerix endpoint {id}");
@@ -412,28 +415,14 @@ async fn lan_http_request(
         && let Some(hash) = share.hash_for_nar_request(&format!("nar/{query}"))
     {
         let share = Arc::clone(&share);
-        let mut spool = tokio::task::spawn_blocking(move || checked_nar(&share, &hash))
+        let spool = tokio::task::spawn_blocking(move || checked_nar(&share, &hash))
             .await
             .map_err(|e| e.to_string())??;
-        let size = spool.as_file().metadata().map_err(|e| e.to_string())?.len();
+        let size = spool.len().map_err(|e| e.to_string())?;
         let header =
             format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
         wait_for(timeout, "LAN headers", stream.write_all(header.as_bytes())).await?;
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-        let worker = tokio::task::spawn_blocking(move || {
-            io::copy(&mut spool, &mut ChunkWriter { chunks: sender })
-        });
-        while let Some(chunk) = tokio::time::timeout(timeout, receiver.recv())
-            .await
-            .map_err(|_| "LAN NAR stalled")?
-        {
-            wait_for(timeout, "LAN NAR write", stream.write_all(&chunk)).await?;
-        }
-        worker
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        return stream_checked_nar(&mut stream, spool, timeout, "LAN NAR").await;
     }
     wait_for(
         timeout,
@@ -449,7 +438,11 @@ async fn lan_accept_loop(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     socket: UdpSocket,
     http_port: u16,
+    stall_timeout: Duration,
 ) {
+    let socket = Arc::new(socket);
+    let resolve_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LAN_UDP_RESOLVES));
+    let resolve_timeout = stall_timeout.min(LAN_UDP_RESOLVE_TIMEOUT);
     let mut packet = [0; LAN_PACKET_LIMIT];
     loop {
         tokio::select! {
@@ -460,32 +453,78 @@ async fn lan_accept_loop(
             }
             received = socket.recv_from(&mut packet) => {
                 let Ok((length, peer)) = received else { continue; };
-                if let Some(response) = lan_response(&packet[..length], share.as_ref(), http_port) {
+                let Some((request_id, hash)) = parse_lan_request(&packet[..length]) else {
+                    continue;
+                };
+                let Some(index) = share.as_ref() else {
+                    continue;
+                };
+                if index.narinfo(&hash).is_some() {
+                    let response = format_lan_response(request_id, http_port);
                     let _ = socket.send_to(&response, peer).await;
+                    continue;
                 }
+                let Ok(permit) = Arc::clone(&resolve_permits).try_acquire_owned() else {
+                    continue;
+                };
+                let index = Arc::clone(index);
+                let socket = Arc::clone(&socket);
+                let mut task_shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if *task_shutdown.borrow() {
+                        return;
+                    }
+                    let offered = tokio::select! {
+                        biased;
+                        _ = task_shutdown.wait_for(|shutting_down| *shutting_down) => return,
+                        resolved = ShareIndex::resolve_narinfo_async(&index, hash, resolve_timeout) => {
+                            resolved.is_some()
+                        }
+                    };
+                    if offered {
+                        let response = format_lan_response(request_id, http_port);
+                        let _ = socket.send_to(&response, peer).await;
+                    }
+                });
             }
         }
     }
 }
 
-fn lan_response(
-    packet: &[u8],
-    share: Option<&Arc<ShareIndex>>,
-    http_port: u16,
-) -> Option<[u8; LAN_REQUEST_HEADER + 2]> {
+fn parse_lan_request(packet: &[u8]) -> Option<([u8; LAN_REQUEST_HEADER - 1], StoreHash)> {
     if packet.len() < LAN_REQUEST_HEADER + 32 || packet[0] != 0 {
         return None;
     }
     let hash_text = std::str::from_utf8(&packet[LAN_REQUEST_HEADER..]).ok()?;
     let hash = StoreHash::parse(hash_text).ok()?;
+    let mut request_id = [0_u8; LAN_REQUEST_HEADER - 1];
+    request_id.copy_from_slice(&packet[1..LAN_REQUEST_HEADER]);
+    Some((request_id, hash))
+}
+
+fn format_lan_response(
+    request_id: [u8; LAN_REQUEST_HEADER - 1],
+    http_port: u16,
+) -> [u8; LAN_REQUEST_HEADER + 2] {
+    let mut response = [0_u8; LAN_REQUEST_HEADER + 2];
+    response[0] = 1;
+    response[1..LAN_REQUEST_HEADER].copy_from_slice(&request_id);
+    response[LAN_REQUEST_HEADER..].copy_from_slice(&http_port.to_be_bytes());
+    response
+}
+
+#[cfg(test)]
+fn lan_response(
+    packet: &[u8],
+    share: Option<&Arc<ShareIndex>>,
+    http_port: u16,
+) -> Option<[u8; LAN_REQUEST_HEADER + 2]> {
+    let (request_id, hash) = parse_lan_request(packet)?;
     if !share.is_some_and(|index| index.narinfo(&hash).is_some()) {
         return None;
     }
-    let mut response = [0_u8; LAN_REQUEST_HEADER + 2];
-    response[0] = 1;
-    response[1..LAN_REQUEST_HEADER].copy_from_slice(&packet[1..LAN_REQUEST_HEADER]);
-    response[LAN_REQUEST_HEADER..].copy_from_slice(&http_port.to_be_bytes());
-    Some(response)
+    Some(format_lan_response(request_id, http_port))
 }
 
 impl Drop for PeerEndpoint {
@@ -739,12 +778,10 @@ async fn serve_nar(
     let prepared = tokio::task::spawn_blocking(move || checked_nar(&share_for_body, &hash))
         .await
         .map_err(|error| format!("peerix NAR measurement task failed: {error}"))?;
-    let mut spool = prepared?;
+    let spool = prepared?;
     let size = spool
-        .as_file()
-        .metadata()
-        .map_err(|error| format!("cannot read the peerix NAR: {error}"))?
-        .len();
+        .len()
+        .map_err(|error| format!("cannot read the peerix NAR: {error}"))?;
     wait_for(
         stall_timeout,
         "NAR length",
@@ -752,50 +789,122 @@ async fn serve_nar(
     )
     .await?;
 
-    let (chunks, mut incoming) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
-    let body = tokio::task::spawn_blocking(move || {
-        let mut writer = ChunkWriter { chunks };
-        io::copy(&mut spool, &mut writer).map_err(|error| error.to_string())
-    });
-    let forwarded: Result<(), String> = async {
-        loop {
-            let chunk = match tokio::time::timeout(stall_timeout, incoming.recv()).await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => return Ok(()),
-                Err(_elapsed) => return Err("peerix NAR chunk stalled".to_owned()),
-            };
-            wait_for(stall_timeout, "NAR write", send.write_all(&chunk)).await?;
+    stream_checked_nar(&mut send, spool, stall_timeout, "NAR").await?;
+    finish_response(&mut send, &connection, stall_timeout).await
+}
+
+enum CheckedNar {
+    InMemory(Vec<u8>),
+    Spool(tempfile::NamedTempFile),
+}
+
+impl CheckedNar {
+    fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::InMemory(bytes) => Ok(bytes.len() as u64),
+            Self::Spool(file) => Ok(file.as_file().metadata()?.len()),
         }
     }
-    .await;
-    // Drop the receiver before joining. A failed send otherwise leaves the
-    // producer blocked on a full channel, and the join never finishes.
-    drop(incoming);
-    if let Err(error) = forwarded {
-        drop(body);
-        return Err(error);
+
+    #[cfg(test)]
+    fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<usize> {
+        match self {
+            Self::InMemory(bytes) => {
+                out.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            Self::Spool(file) => io::Read::read_to_end(file, out),
+        }
     }
-    let streamed = body
-        .await
-        .map_err(|error| format!("peerix NAR stream task failed: {error}"))?;
-    streamed?;
-    finish_response(&mut send, &connection, stall_timeout).await
+}
+
+enum NarSpoolWriter {
+    InMemory { bytes: Vec<u8>, limit: usize },
+    Spool(io::BufWriter<tempfile::NamedTempFile>),
+}
+
+impl NarSpoolWriter {
+    fn new(limit: usize) -> Self {
+        Self::InMemory {
+            bytes: Vec::new(),
+            limit,
+        }
+    }
+
+    fn spill(&mut self) -> io::Result<&mut io::BufWriter<tempfile::NamedTempFile>> {
+        if let Self::InMemory { bytes, .. } = self {
+            let file = tempfile::NamedTempFile::new()?;
+            let mut writer = io::BufWriter::with_capacity(NAR_CHUNK, file);
+            writer.write_all(bytes)?;
+            *bytes = Vec::new();
+            *self = Self::Spool(writer);
+        }
+        match self {
+            Self::Spool(writer) => Ok(writer),
+            Self::InMemory { .. } => unreachable!("just transitioned to spool"),
+        }
+    }
+
+    fn finish(self) -> Result<CheckedNar, String> {
+        match self {
+            Self::InMemory { bytes, .. } => Ok(CheckedNar::InMemory(bytes)),
+            Self::Spool(writer) => {
+                let mut file = writer
+                    .into_inner()
+                    .map_err(|error| format!("cannot flush the peerix NAR: {}", error.error()))?;
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| format!("cannot rewind the peerix NAR: {error}"))?;
+                Ok(CheckedNar::Spool(file))
+            }
+        }
+    }
+}
+
+impl Write for NarSpoolWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Self::InMemory { bytes, limit } = self
+            && bytes
+                .len()
+                .checked_add(buf.len())
+                .is_some_and(|n| n <= *limit)
+        {
+            bytes.extend_from_slice(buf);
+            return Ok(buf.len());
+        }
+        self.spill()?.write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        if let Self::InMemory { bytes, limit } = self
+            && bytes
+                .len()
+                .checked_add(buf.len())
+                .is_some_and(|n| n <= *limit)
+        {
+            bytes.extend_from_slice(buf);
+            return Ok(());
+        }
+        self.spill()?.write_all(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::InMemory { .. } => Ok(()),
+            Self::Spool(writer) => writer.flush(),
+        }
+    }
 }
 
 /// Serialize the NAR once, check it, and keep those bytes for the frame.
 ///
 /// The length prefix cannot be taken back. A second read of the store path
 /// could send different bytes after the hash had already passed.
-fn checked_nar(share: &ShareIndex, hash: &StoreHash) -> Result<tempfile::NamedTempFile, String> {
-    let mut spool = tempfile::NamedTempFile::new()
-        .map_err(|error| format!("cannot store the peerix NAR: {error}"))?;
+fn checked_nar(share: &ShareIndex, hash: &StoreHash) -> Result<CheckedNar, String> {
+    let mut spool = NarSpoolWriter::new(MAX_IN_MEMORY_NAR_SPOOL);
     share
         .write_nar(hash, &mut spool)
         .map_err(|error| error.to_string())?;
-    spool
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| format!("cannot rewind the peerix NAR: {error}"))?;
-    Ok(spool)
+    spool.finish()
 }
 
 /// Finish the response and keep the connection until the peer has read it.
@@ -814,24 +923,99 @@ async fn finish_response(
     }
 }
 
-struct ChunkWriter {
-    chunks: tokio::sync::mpsc::Sender<Vec<u8>>,
+trait NarSink {
+    async fn write_nar_bytes(
+        &mut self,
+        bytes: &[u8],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String>;
 }
 
-impl Write for ChunkWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let size = buf.len().min(NAR_CHUNK);
-        self.chunks
-            .blocking_send(buf[..size].to_vec())
-            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
-        Ok(size)
+impl NarSink for TcpStream {
+    async fn write_nar_bytes(
+        &mut self,
+        bytes: &[u8],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String> {
+        wait_for(timeout, label, self.write_all(bytes)).await
     }
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+impl NarSink for SendStream {
+    async fn write_nar_bytes(
+        &mut self,
+        bytes: &[u8],
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String> {
+        wait_for(timeout, label, self.write_all(bytes)).await
+    }
+}
+
+async fn stream_checked_nar<S: NarSink>(
+    sink: &mut S,
+    spool: CheckedNar,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    match spool {
+        CheckedNar::InMemory(bytes) => {
+            for chunk in bytes.chunks(NAR_CHUNK) {
+                sink.write_nar_bytes(chunk, timeout, label).await?;
+            }
+            Ok(())
+        }
+        CheckedNar::Spool(mut file) => {
+            let (ready_tx, mut ready_rx) =
+                tokio::sync::mpsc::channel::<(Vec<u8>, usize)>(SPOOL_READ_BUFFERS);
+            let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(SPOOL_READ_BUFFERS);
+            for _ in 0..SPOOL_READ_BUFFERS {
+                let _ = free_tx.try_send(vec![0_u8; NAR_CHUNK]);
+            }
+            let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+                while let Some(mut buf) = free_rx.blocking_recv() {
+                    let count = loop {
+                        match io::Read::read(&mut file, &mut buf) {
+                            Ok(count) => break count,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) => return Err(error),
+                        }
+                    };
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    if ready_tx.blocking_send((buf, count)).is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            });
+            let write_result: Result<(), String> = async {
+                while let Some((buf, count)) = tokio::time::timeout(timeout, ready_rx.recv())
+                    .await
+                    .map_err(|_| format!("peerix {label} chunk stalled"))?
+                {
+                    sink.write_nar_bytes(&buf[..count], timeout, label).await?;
+                    let _ = free_tx.try_send(buf);
+                }
+                Ok(())
+            }
+            .await;
+            // Drop both channels before returning so the blocking reader exits
+            // promptly if it is waiting to send or receive a buffer.
+            drop(ready_rx);
+            drop(free_tx);
+            if let Err(error) = write_result {
+                drop(reader);
+                return Err(error);
+            }
+            reader
+                .await
+                .map_err(|error| format!("peerix {label} stream task failed: {error}"))?
+                .map_err(|error| format!("cannot read the peerix NAR: {error}"))
+        }
     }
 }
 
@@ -962,7 +1146,6 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
 mod tests {
     use std::{
         fs,
-        io::Read,
         os::unix::fs::PermissionsExt,
         sync::{
             Arc,
@@ -1125,6 +1308,90 @@ mod tests {
     }
 
     #[test]
+    fn lan_discovery_answers_cold_valid_paths_without_prewarming_hot_lru() {
+        let root = tempfile::tempdir().expect("store root");
+        let state = tempfile::tempdir().expect("state dir");
+        let db_dir = state.path().join("db");
+        fs::create_dir_all(&db_dir).expect("db dir");
+
+        let basename = format!("{HASH}-cold");
+        fs::write(root.path().join(&basename), b"cold valid path payload").expect("store file");
+        let (digest, nar_size) =
+            hash_store_nar(&root.path().join(&basename)).expect("hash store file");
+        let nar_hash = format!("sha256:{}", data_encoding::HEXLOWER.encode(&digest));
+        {
+            let database = sqlite::Connection::open(db_dir.join("db.sqlite")).expect("sqlite db");
+            database
+                .execute(
+                    "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE, hash TEXT, narSize INTEGER, deriver TEXT, sigs TEXT, ca TEXT)",
+                )
+                .expect("ValidPaths table");
+            database
+                .execute("CREATE TABLE Refs (referrer INTEGER, reference INTEGER)")
+                .expect("Refs table");
+            database
+                .execute(format!(
+                    "INSERT INTO ValidPaths (id, path, hash, narSize, deriver, sigs, ca) VALUES \
+                     (1, '/nix/store/{basename}', '{nar_hash}', {nar_size}, NULL, 'cache.nixos.org-1:AAAA', NULL)"
+                ))
+                .expect("insert ValidPaths row");
+        }
+
+        let share = Arc::new(ShareIndex::new(PeerShareSettings {
+            store_root: root.path().to_path_buf(),
+            upstream: "http://127.0.0.1:1".parse().expect("upstream"),
+            publish_all: true,
+            signing_key: None,
+            state_dir: Some(state.path().to_path_buf()),
+            refresh_interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(1),
+        }));
+        share.populate_basenames();
+        let hash = StoreHash::parse(HASH).expect("hash");
+        assert!(share.narinfo(&hash).is_none());
+
+        runtime().block_on(async {
+            let server_socket = UdpSocket::bind("127.0.0.1:0").await.expect("server udp");
+            let server_addr = server_socket.local_addr().expect("server addr");
+            let (shutdown, watch) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(lan_accept_loop(
+                Some(Arc::clone(&share)),
+                watch,
+                server_socket,
+                8080,
+                Duration::from_secs(2),
+            ));
+
+            let client_socket = UdpSocket::bind("127.0.0.1:0").await.expect("client udp");
+            let mut request = vec![0];
+            request.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+            request.extend_from_slice(HASH.as_bytes());
+            client_socket
+                .send_to(&request, server_addr)
+                .await
+                .expect("send probe");
+
+            let mut reply = [0_u8; LAN_PACKET_LIMIT];
+            let (length, _) =
+                tokio::time::timeout(Duration::from_secs(2), client_socket.recv_from(&mut reply))
+                    .await
+                    .expect("UDP reply timeout")
+                    .expect("recv reply");
+            assert_eq!(length, LAN_REQUEST_HEADER + 2);
+            assert_eq!(reply[0], 1);
+            assert_eq!(&reply[1..LAN_REQUEST_HEADER], &[0x12, 0x34, 0x56, 0x78]);
+            assert_eq!(
+                u16::from_be_bytes([reply[LAN_REQUEST_HEADER], reply[LAN_REQUEST_HEADER + 1]]),
+                8080
+            );
+            assert!(share.narinfo(&hash).is_some());
+
+            let _ = shutdown.send(true);
+            task.await.expect("lan_accept_loop exited");
+        });
+    }
+
+    #[test]
     fn the_endpoint_secret_stays_private_and_the_id_survives_restart() {
         let state = tempfile::tempdir().expect("state");
         let first =
@@ -1218,11 +1485,69 @@ mod tests {
         let mut expected = Vec::new();
         share.write_nar(&hash, &mut expected).expect("original nar");
         let mut spool = checked_nar(&share, &hash).expect("checked nar");
+        assert!(matches!(spool, CheckedNar::InMemory(_)));
         fs::write(root.path().join(format!("{HASH}-package")), b"mutated").expect("replace");
         let mut got = Vec::new();
         spool.read_to_end(&mut got).expect("read spool");
         assert_eq!(got, expected);
         assert!(checked_nar(&share, &hash).is_err());
+    }
+
+    #[test]
+    fn a_large_checked_nar_spills_to_disk_and_stays_isolated_after_mutation() {
+        let payload = vec![0x42_u8; MAX_IN_MEMORY_NAR_SPOOL + 1];
+        let (root, share, _) = offered_share(&payload);
+        let hash = StoreHash::parse(HASH).expect("hash");
+        let mut expected = Vec::new();
+        share.write_nar(&hash, &mut expected).expect("original nar");
+        assert!(expected.len() > MAX_IN_MEMORY_NAR_SPOOL);
+        let mut spool = checked_nar(&share, &hash).expect("checked nar");
+        assert!(matches!(spool, CheckedNar::Spool(_)));
+        assert_eq!(spool.len().expect("spool len"), expected.len() as u64);
+        fs::write(root.path().join(format!("{HASH}-package")), b"mutated").expect("replace");
+        let mut got = Vec::new();
+        spool.read_to_end(&mut got).expect("read spool");
+        assert_eq!(got, expected);
+        assert!(checked_nar(&share, &hash).is_err());
+    }
+
+    #[test]
+    fn lan_http_streams_a_spilled_nar_over_tcp() {
+        let payload = vec![0x5a_u8; MAX_IN_MEMORY_NAR_SPOOL + 1];
+        let (_root, share, info) = offered_share(&payload);
+        let mut expected = Vec::new();
+        share
+            .write_nar(&StoreHash::parse(HASH).unwrap(), &mut expected)
+            .unwrap();
+        assert!(expected.len() > MAX_IN_MEMORY_NAR_SPOOL);
+        let url = std::str::from_utf8(&info)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL: "))
+            .unwrap()
+            .to_owned();
+        runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap());
+            let (client, accepted) = tokio::join!(client, listener.accept());
+            let mut client = client.unwrap();
+            let (server, _) = accepted.unwrap();
+            let task = tokio::spawn(lan_http_request(
+                server,
+                Arc::clone(&share),
+                Duration::from_secs(5),
+            ));
+            client
+                .write_all(format!("GET /{url} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            task.await.unwrap().unwrap();
+            let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(&response[split..], expected);
+        });
     }
 
     #[test]
