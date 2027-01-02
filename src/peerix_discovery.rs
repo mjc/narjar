@@ -835,6 +835,28 @@ impl PeerNarFetcher for Fetcher {
             }
         })
     }
+
+    fn supports_chunk_fetch(&self) -> bool {
+        matches!(self, Self::Iroh { .. })
+    }
+
+    fn fetch_chunks<'a>(
+        &'a self,
+        identity: crate::cache::object::NarIdentity,
+        tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+        _timeout: Duration,
+    ) -> PeerProviderFuture<'a, ()> {
+        Box::pin(async move {
+            match self {
+                Self::Iroh {
+                    endpoint,
+                    addr,
+                    query,
+                } => endpoint.fetch_nar_chunks(addr, query, identity, tx).await,
+                Self::Http { .. } => Err("chunked peer NAR fetch is unsupported".to_owned()),
+            }
+        })
+    }
 }
 
 enum LanEvent {

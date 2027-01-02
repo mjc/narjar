@@ -862,6 +862,19 @@ pub(crate) trait PeerNarFetcher: Send + Sync {
         output: &'a mut (dyn AsyncWrite + Unpin + Send),
         timeout: Duration,
     ) -> PeerProviderFuture<'a, ()>;
+
+    fn supports_chunk_fetch(&self) -> bool {
+        false
+    }
+
+    fn fetch_chunks<'a>(
+        &'a self,
+        _identity: NarIdentity,
+        _tx: tokio::sync::mpsc::Sender<Bytes>,
+        _timeout: Duration,
+    ) -> PeerProviderFuture<'a, ()> {
+        Box::pin(async { Err("chunked peer NAR fetch is unsupported".to_owned()) })
+    }
 }
 
 struct MeshRouteEntry {
@@ -4418,23 +4431,53 @@ async fn write_verified_provider_nar(
     keep_alive: bool,
 ) -> Result<ProviderNarOutcome, PeerTransferFailure> {
     let mut writer = VerifiedNarWriter::new(stream, identity, timeout, keep_alive);
-    // Size above 128 KiB read_many_chunks bursts to avoid partial duplex writes and wakeups.
-    let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 4);
-    let mut transfer =
-        tokio::spawn(async move { fetcher.fetch(identity, &mut sender, timeout).await });
+    let (mut transfer, result) = if fetcher.supports_chunk_fetch() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(NAR_STREAM_CHANNEL_CAPACITY);
+        let transfer =
+            tokio::spawn(async move { fetcher.fetch_chunks(identity, tx, timeout).await });
+        let result = async {
+            loop {
+                let Some(chunk) = tokio::time::timeout(timeout, rx.recv())
+                    .await
+                    .map_err(|_| {
+                        PeerTransferFailure::Peer("peer NAR transfer stalled".to_owned())
+                    })?
+                else {
+                    break;
+                };
+                if !chunk.is_empty() {
+                    writer.push(&chunk).await?;
+                }
+            }
+            Ok::<(), PeerTransferFailure>(())
+        }
+        .await;
+        (transfer, result)
+    } else {
+        // Size above 128 KiB read_many_chunks bursts to avoid partial duplex writes and wakeups.
+        let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 4);
+        let transfer =
+            tokio::spawn(async move { fetcher.fetch(identity, &mut sender, timeout).await });
+        let result = async {
+            let mut chunk = vec![0; NAR_CHUNK];
+            loop {
+                let count = tokio::time::timeout(timeout, receiver.read(&mut chunk))
+                    .await
+                    .map_err(|_| PeerTransferFailure::Peer("peer NAR transfer stalled".to_owned()))?
+                    .map_err(|error| PeerTransferFailure::Peer(error.to_string()))?;
+                if count == 0 {
+                    break;
+                }
+                writer.push(&chunk[..count]).await?;
+            }
+            Ok::<(), PeerTransferFailure>(())
+        }
+        .await;
+        (transfer, result)
+    };
     let abort = transfer.abort_handle();
     let result = async {
-        let mut chunk = vec![0; NAR_CHUNK];
-        loop {
-            let count = tokio::time::timeout(timeout, receiver.read(&mut chunk))
-                .await
-                .map_err(|_| PeerTransferFailure::Peer("peer NAR transfer stalled".to_owned()))?
-                .map_err(|error| PeerTransferFailure::Peer(error.to_string()))?;
-            if count == 0 {
-                break;
-            }
-            writer.push(&chunk[..count]).await?;
-        }
+        result?;
         tokio::time::timeout(timeout, &mut transfer)
             .await
             .map_err(|_| PeerTransferFailure::Peer("peer NAR verification stalled".to_owned()))?
@@ -5476,6 +5519,62 @@ mod tests {
 
     struct TestPeerFetcher(Vec<u8>);
 
+    struct ChunkedPeerFetcher {
+        chunks: Vec<Bytes>,
+        error: Option<&'static str>,
+        fetch_calls: Arc<AtomicUsize>,
+        chunk_calls: Arc<AtomicUsize>,
+    }
+
+    impl ChunkedPeerFetcher {
+        fn new(chunks: Vec<Bytes>, error: Option<&'static str>) -> Self {
+            Self {
+                chunks,
+                error,
+                fetch_calls: Arc::new(AtomicUsize::new(0)),
+                chunk_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl PeerNarFetcher for ChunkedPeerFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _identity: NarIdentity,
+            _output: &'a mut (dyn AsyncWrite + Unpin + Send),
+            _timeout: Duration,
+        ) -> PeerProviderFuture<'a, ()> {
+            self.fetch_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Err("duplex fetch should not be used for chunked fetcher".to_owned())
+            })
+        }
+
+        fn supports_chunk_fetch(&self) -> bool {
+            true
+        }
+
+        fn fetch_chunks<'a>(
+            &'a self,
+            _identity: NarIdentity,
+            tx: tokio::sync::mpsc::Sender<Bytes>,
+            _timeout: Duration,
+        ) -> PeerProviderFuture<'a, ()> {
+            Box::pin(async move {
+                self.chunk_calls.fetch_add(1, Ordering::Relaxed);
+                for chunk in &self.chunks {
+                    if tx.send(chunk.clone()).await.is_err() {
+                        break;
+                    }
+                }
+                if let Some(error) = self.error {
+                    return Err(error.to_owned());
+                }
+                Ok(())
+            })
+        }
+    }
+
     struct CountingPeerFetcher {
         body: Vec<u8>,
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -6146,6 +6245,106 @@ mod tests {
         );
         assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
         assert_eq!(never_calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn provider_chunk_fetch_streams_and_verifies_without_duplex() {
+        let first = vec![b'a'; NAR_CHUNK];
+        let second = vec![b'b'; NAR_TAIL_BYTES + 123];
+        let mut expected = Vec::with_capacity(first.len() + second.len());
+        expected.extend_from_slice(&first);
+        expected.extend_from_slice(&second);
+        let identity = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&expected).into()),
+            (expected.len() as u64).into(),
+        );
+
+        let fetcher = Arc::new(ChunkedPeerFetcher::new(
+            vec![Bytes::from(first), Bytes::new(), Bytes::from(second)],
+            None,
+        ));
+        let (mut client, mut server) = loopback_stream_pair().await;
+        let reader = tokio::spawn(async move {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        });
+        assert_eq!(
+            write_verified_provider_nar(
+                Arc::clone(&fetcher) as Arc<dyn PeerNarFetcher>,
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+                false,
+            )
+            .await
+            .expect("chunked provider transfer"),
+            ProviderNarOutcome::Complete
+        );
+        drop(server);
+        let response = reader.await.unwrap();
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body, expected.as_slice());
+        assert_eq!(fetcher.fetch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(fetcher.chunk_calls.load(Ordering::Relaxed), 1);
+
+        let mut corrupt = expected.clone();
+        *corrupt.last_mut().unwrap() ^= 0xff;
+        let split_at = NAR_CHUNK;
+        let corrupt_fetcher = Arc::new(ChunkedPeerFetcher::new(
+            vec![
+                Bytes::copy_from_slice(&corrupt[..split_at]),
+                Bytes::copy_from_slice(&corrupt[split_at..]),
+            ],
+            None,
+        ));
+        let (mut client, mut server) = loopback_stream_pair().await;
+        let reader = tokio::spawn(async move {
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            response
+        });
+        let mismatch = write_verified_provider_nar(
+            Arc::clone(&corrupt_fetcher) as Arc<dyn PeerNarFetcher>,
+            identity,
+            Duration::from_secs(1),
+            &mut server,
+            false,
+        )
+        .await;
+        assert!(matches!(mismatch, Err(PeerTransferFailure::Peer(_))));
+        drop(server);
+        let response = reader.await.unwrap();
+        let (headers, body) = split_http_response(&response);
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_eq!(body, &corrupt[..corrupt.len() - NAR_TAIL_BYTES]);
+        assert_eq!(corrupt_fetcher.fetch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(corrupt_fetcher.chunk_calls.load(Ordering::Relaxed), 1);
+
+        let failing_fetcher = Arc::new(ChunkedPeerFetcher::new(
+            vec![Bytes::from_static(b"partial")],
+            Some("peer stream failed"),
+        ));
+        let (mut client, mut server) = loopback_stream_pair().await;
+        assert_eq!(
+            write_verified_provider_nar(
+                Arc::clone(&failing_fetcher) as Arc<dyn PeerNarFetcher>,
+                identity,
+                Duration::from_secs(1),
+                &mut server,
+                false,
+            )
+            .await
+            .expect("pre-header failure returns miss"),
+            ProviderNarOutcome::FailedBeforeHeaders
+        );
+        drop(server);
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        assert!(response.is_empty());
+        assert_eq!(failing_fetcher.fetch_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(failing_fetcher.chunk_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
