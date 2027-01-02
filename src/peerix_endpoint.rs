@@ -28,8 +28,8 @@ use bytes::{Bytes, BytesMut};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{
-        Connection, ConnectionError, QuicTransportConfig, ReadToEndError, RecvStream, SendStream,
-        VarInt, presets,
+        AckFrequencyConfig, Connection, ConnectionError, QuicTransportConfig, ReadToEndError,
+        RecvStream, SendStream, VarInt, presets,
     },
 };
 use narjar::object::{NarHash, NarIdentity};
@@ -49,13 +49,24 @@ const SPOOL_CHUNK: usize = 128 * 1024;
 const QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
 const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const QUIC_NAR_STREAM_CHANNEL_CAPACITY: usize = 8;
+const QUIC_NAR_STREAM_CHUNK: usize = 128 * 1024;
+const QUIC_NAR_WITHHOLD_BYTES: usize = 64 * 1024;
 const FETCH_NAR_CHUNK_BATCH: usize = 16;
-const FETCH_NAR_COALESCE_MIN_BYTES: usize = 64 * 1024;
-const FETCH_NAR_COALESCE_CAP_BYTES: usize = 128 * 1024;
+const FETCH_NAR_COALESCE_MIN_BYTES: usize = 128 * 1024;
+const FETCH_NAR_COALESCE_CAP_BYTES: usize = 256 * 1024;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
-const ENDPOINT_RUNTIME_WORKERS: usize = 2;
+const MIN_ENDPOINT_RUNTIME_WORKERS: usize = 2;
+const MAX_ENDPOINT_RUNTIME_WORKERS: usize = 8;
+
+fn endpoint_runtime_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(MIN_ENDPOINT_RUNTIME_WORKERS, MAX_ENDPOINT_RUNTIME_WORKERS)
+}
 const LAN_HTTP_REQUEST_LIMIT: usize = 8 * 1024;
 const LAN_HTTP_MAX_CONNECTIONS: usize = 32;
 const MAX_CONCURRENT_LAN_UDP_RESOLVES: usize = 16;
@@ -580,7 +591,7 @@ impl PeerEndpoint {
         }
         let secret = SecretKey::from_bytes(&load_or_create_secret(&settings.state_dir)?);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(ENDPOINT_RUNTIME_WORKERS)
+            .worker_threads(endpoint_runtime_workers())
             .enable_io()
             .enable_time()
             .thread_name("narjar-peerix")
@@ -964,10 +975,18 @@ fn peerix_transport_config() -> QuicTransportConfig {
     // noq-proto 1.7.0 defaults stream_receive_window to 1.25 MB and send_window
     // to 10 MB (100 Mbps / 100 ms RTT). Size windows for 4–16 MiB NAR streams
     // while keeping per-connection receive memory bounded (default is VarInt::MAX).
+    // Cut excessive ACKs (default is every 2nd packet) while keeping max_ack_delay
+    // short so small requests (< threshold packets) do not stall waiting 25 ms.
+    let mut ack_frequency = AckFrequencyConfig::default();
+    ack_frequency
+        .ack_eliciting_threshold(VarInt::from_u32(10))
+        .max_ack_delay(Some(Duration::from_millis(1)));
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(QUIC_RECEIVE_WINDOW))
         .send_window(QUIC_SEND_WINDOW)
+        .ack_frequency_config(Some(ack_frequency))
+        .initial_rtt(Duration::from_millis(10))
         .build()
 }
 
@@ -1141,6 +1160,90 @@ async fn serve_narinfo_stream(
     result
 }
 
+struct TailWithholdingChanWriter {
+    tx: tokio::sync::mpsc::Sender<Bytes>,
+    expected_size: u64,
+    written: u64,
+    buf: BytesMut,
+}
+
+impl TailWithholdingChanWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Bytes>, expected_size: u64) -> Self {
+        Self {
+            tx,
+            expected_size,
+            written: 0,
+            buf: BytesMut::new(),
+        }
+    }
+
+    fn check_and_append(&mut self, data: &[u8]) -> io::Result<()> {
+        let next_written = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NAR size overflow"))?;
+        if next_written > self.expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "NAR exceeded offered NarSize",
+            ));
+        }
+        if self.buf.capacity() - self.buf.len() < data.len() {
+            let remaining = (self.expected_size - self.written).min(usize::MAX as u64) as usize;
+            let max_slab =
+                (QUIC_NAR_STREAM_CHUNK * 4).min(self.buf.len().saturating_add(remaining));
+            let reserve = max_slab.saturating_sub(self.buf.len()).max(data.len());
+            self.buf.reserve(reserve);
+        }
+        self.buf.extend_from_slice(data);
+        self.written = next_written;
+        Ok(())
+    }
+
+    fn flush_ready(&mut self) -> io::Result<()> {
+        let hold_threshold = QUIC_NAR_STREAM_CHUNK + QUIC_NAR_WITHHOLD_BYTES;
+        while self.buf.len() >= hold_threshold {
+            let chunk = self.buf.split_to(QUIC_NAR_STREAM_CHUNK).freeze();
+            self.tx.blocking_send(chunk).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "peerix NAR receiver stopped")
+            })?;
+        }
+        Ok(())
+    }
+
+    fn finish_verified(mut self) -> io::Result<()> {
+        if self.written != self.expected_size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "NAR was shorter than offered NarSize",
+            ));
+        }
+        while !self.buf.is_empty() {
+            let len = self.buf.len().min(QUIC_NAR_STREAM_CHUNK);
+            let chunk = self.buf.split_to(len).freeze();
+            self.tx.blocking_send(chunk).map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "peerix NAR receiver stopped")
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Write for TailWithholdingChanWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.check_and_append(data)?;
+        self.flush_ready()?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn serve_nar_stream(
     mut send: SendStream,
     mut recv: RecvStream,
@@ -1159,22 +1262,66 @@ async fn serve_nar_stream(
         let Some(hash) = share.hash_for_nar_request(&query) else {
             return Err("peerix NAR request is not offered".to_owned());
         };
+        let Some(expected) = share.nar_identity(&hash) else {
+            return Err("peerix NAR request is not offered".to_owned());
+        };
+        let expected_size = expected.size().get();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(QUIC_NAR_STREAM_CHANNEL_CAPACITY);
         let share_for_body = Arc::clone(&share);
-        let prepared = tokio::task::spawn_blocking(move || checked_nar(&share_for_body, &hash))
+        let joined = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut writer = TailWithholdingChanWriter::new(tx, expected_size);
+            share_for_body
+                .write_nar(&hash, &mut writer)
+                .map_err(|error| error.to_string())?;
+            writer
+                .finish_verified()
+                .map_err(|error| format!("cannot finish the peerix NAR stream: {error}"))
+        });
+        let stream_result: Result<bool, String> = async {
+            let Some(first) = tokio::time::timeout(stall_timeout, rx.recv())
+                .await
+                .map_err(|_| "peerix NAR chunk stalled".to_owned())?
+            else {
+                return Ok(false);
+            };
+            wait_for(
+                stall_timeout,
+                "NAR length",
+                send.write_all(&expected_size.to_be_bytes()),
+            )
+            .await?;
+            wait_for(stall_timeout, "NAR body", send.write_chunk(first)).await?;
+            while let Some(chunk) = tokio::time::timeout(stall_timeout, rx.recv())
+                .await
+                .map_err(|_| "peerix NAR chunk stalled".to_owned())?
+            {
+                wait_for(stall_timeout, "NAR body", send.write_chunk(chunk)).await?;
+            }
+            Ok(true)
+        }
+        .await;
+        drop(rx);
+        let sent_body = match stream_result {
+            Ok(sent_body) => sent_body,
+            Err(error) => {
+                drop(joined);
+                return Err(error);
+            }
+        };
+        joined
             .await
-            .map_err(|error| format!("peerix NAR measurement task failed: {error}"))?;
-        let spool = prepared?;
-        let size = spool
-            .len()
-            .map_err(|error| format!("cannot read the peerix NAR: {error}"))?;
-        wait_for(
-            stall_timeout,
-            "NAR length",
-            send.write_all(&size.to_be_bytes()),
-        )
-        .await?;
-
-        stream_checked_nar(&mut send, spool, stall_timeout, "NAR").await?;
+            .map_err(|error| format!("peerix NAR streaming task failed: {error}"))??;
+        if !sent_body {
+            if expected_size != 0 {
+                return Err("peerix NAR stream ended without a body".to_owned());
+            }
+            wait_for(
+                stall_timeout,
+                "NAR length",
+                send.write_all(&0_u64.to_be_bytes()),
+            )
+            .await?;
+        }
         send.finish().map_err(|error| error.to_string())
     }
     .await;
@@ -1774,9 +1921,9 @@ impl<W: AsyncWrite + Unpin + ?Sized> NarOutput<'_, W> {
                     })
             }
             Self::Chunks { tx, buf } => {
-                // Coalesce small QUIC packet payloads up to >= 64 KiB so
+                // Coalesce small QUIC packet payloads up to >= 128 KiB so
                 // VerifiedNarWriter hits its zero-shift fast path and mpsc
-                // wakeups drop ~45x compared to forwarding 1.4 KiB datagrams.
+                // wakeups drop sharply compared to forwarding 1.4 KiB datagrams.
                 if buf.is_empty() && chunk.len() >= FETCH_NAR_COALESCE_MIN_BYTES {
                     return Self::send_bytes_chunk(tx, chunk, peer_id, stall_timeout).await;
                 }
@@ -2437,6 +2584,69 @@ mod tests {
         assert!(
             error.contains("closed the NAR stream") || error.contains("early"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn large_streamed_nar_succeeds_when_valid_and_withholds_tail_when_mutated() {
+        let payload: Vec<u8> = (0..512 * 1024).map(|i| (i % 251) as u8).collect();
+        let (root, share, narinfo) = offered_share(&payload);
+        let hash = StoreHash::parse(HASH).expect("hash");
+        let mut original_nar = Vec::new();
+        share
+            .write_nar(&hash, &mut original_nar)
+            .expect("original large NAR");
+        assert!(original_nar.len() > 256 * 1024);
+        let expected = NarIdentity::new(
+            NarHash::from_digest(Sha256::digest(&original_nar).into()),
+            NarSize::new(original_nar.len() as u64),
+        );
+        let url = std::str::from_utf8(&narinfo)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("URL:"))
+            .expect("url")
+            .trim()
+            .to_owned();
+
+        let server_state = tempfile::tempdir().expect("server state");
+        let server = PeerEndpoint::start_local(
+            &settings(server_state.path(), Duration::from_secs(2)),
+            Some(Arc::clone(&share)),
+        )
+        .expect("server");
+        let client_state = tempfile::tempdir().expect("client state");
+        let client =
+            PeerEndpoint::start_local(&settings(client_state.path(), Duration::from_secs(2)), None)
+                .expect("client");
+
+        // Valid large NAR streams cleanly end-to-end without spooling.
+        let mut received = Vec::new();
+        runtime()
+            .block_on(client.fetch_nar(&server.addr(), &url, expected, &mut received))
+            .expect("valid large NAR stream");
+        assert_eq!(received, original_nar);
+
+        // Mutating the large store file (same length, flipped byte) fails with
+        // RESET_STREAM / early EOF and never delivers the withheld tail.
+        let mut mutated = payload;
+        mutated[0] ^= 0xff;
+        fs::write(root.path().join(format!("{HASH}-package")), &mut mutated)
+            .expect("mutate large store file");
+
+        let mut partial = Vec::new();
+        let error = runtime()
+            .block_on(client.fetch_nar(&server.addr(), &url, expected, &mut partial))
+            .expect_err("mutated large NAR must fail");
+        assert!(
+            error.contains("closed the NAR stream") || error.contains("early"),
+            "{error}"
+        );
+        assert!(
+            (partial.len() as u64) <= expected.size().get() - QUIC_NAR_WITHHOLD_BYTES as u64,
+            "delivered {} of {} bytes; withheld tail leaked",
+            partial.len(),
+            expected.size().get()
         );
     }
 
