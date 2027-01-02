@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use mdns_sd::{DaemonEvent, DaemonStatus, ServiceDaemon, ServiceEvent};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -62,6 +62,7 @@ pub(crate) use fill::{LocalCache, PeerFill};
 pub(crate) const DEFAULT_PORT: u16 = 9722;
 pub(crate) const SUBSTITUTER_PORT: u16 = 9740;
 const NAR_CHUNK: usize = 16 * 1024;
+const NAR_SLAB_BYTES: usize = NAR_CHUNK * 8;
 const SUBSTITUTER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 35\n";
 const MESH_LISTENER_CACHE_INFO: &[u8] = b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 50\n";
 const NAR_TAIL_BYTES: usize = 64 * 1024;
@@ -2226,20 +2227,28 @@ async fn serve_nar(
 
 struct ChanWriter {
     tx: tokio::sync::mpsc::Sender<Bytes>,
-    buffer: Vec<u8>,
+    buffer: BytesMut,
 }
 
 impl ChanWriter {
     fn new(tx: tokio::sync::mpsc::Sender<Bytes>) -> Self {
         Self {
             tx,
-            buffer: Vec::with_capacity(NAR_CHUNK),
+            buffer: BytesMut::with_capacity(NAR_SLAB_BYTES),
         }
     }
 
-    fn send_chunk(&self, chunk: &[u8]) -> io::Result<()> {
+    fn ensure_capacity(&mut self, needed: usize) {
+        let spare = self.buffer.capacity() - self.buffer.len();
+        if spare < needed {
+            let reserve = NAR_SLAB_BYTES.saturating_sub(self.buffer.len()).max(needed);
+            self.buffer.reserve(reserve);
+        }
+    }
+
+    fn send_bytes(&self, chunk: Bytes) -> io::Result<()> {
         self.tx
-            .blocking_send(Bytes::copy_from_slice(chunk))
+            .blocking_send(chunk)
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mesh client stopped"))
     }
 
@@ -2247,31 +2256,37 @@ impl ChanWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let chunk = Bytes::copy_from_slice(&self.buffer);
-        self.buffer.clear();
-        self.tx
-            .blocking_send(chunk)
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "mesh client stopped"))
+        let chunk = self.buffer.split().freeze();
+        self.send_bytes(chunk)
     }
 }
 
 impl Write for ChanWriter {
     fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let written = buf.len();
         if !self.buffer.is_empty() {
             let take = buf.len().min(NAR_CHUNK - self.buffer.len());
+            self.ensure_capacity(take);
             self.buffer.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
             if self.buffer.len() == NAR_CHUNK {
-                self.flush_buffer()?;
+                let chunk = self.buffer.split_to(NAR_CHUNK).freeze();
+                self.send_bytes(chunk)?;
             }
         }
         while buf.len() >= NAR_CHUNK {
             let (chunk, rest) = buf.split_at(NAR_CHUNK);
-            self.send_chunk(chunk)?;
+            self.ensure_capacity(NAR_CHUNK);
+            self.buffer.extend_from_slice(chunk);
+            let frame = self.buffer.split_to(NAR_CHUNK).freeze();
+            self.send_bytes(frame)?;
             buf = rest;
         }
         if !buf.is_empty() {
+            self.ensure_capacity(buf.len());
             self.buffer.extend_from_slice(buf);
         }
         Ok(written)
@@ -9627,5 +9642,147 @@ mod tests {
         }
         let _ = shutdown_tx.send(true);
         let _ = server.await;
+    }
+
+    #[test]
+    fn chan_writer_coalesces_tiny_writes_and_flushes_tail() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let collector = thread::spawn(move || {
+            let mut frames = Vec::new();
+            while let Some(frame) = rx.blocking_recv() {
+                frames.push(frame);
+            }
+            frames
+        });
+
+        let payload_len = NAR_CHUNK * 3 + 521;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let mut writer = ChanWriter::new(tx);
+        assert_eq!(writer.write(b"").expect("empty write"), 0);
+        for piece in payload.chunks(137) {
+            assert_eq!(writer.write(piece).expect("write fragment"), piece.len());
+        }
+        writer.flush().expect("flush tail");
+
+        // Exercise mid-slab flush followed by additional tiny writes.
+        let tail_len = NAR_CHUNK + 99;
+        let tail_payload: Vec<u8> = (0..tail_len).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        for piece in tail_payload.chunks(113) {
+            assert_eq!(
+                writer.write(piece).expect("write second fragment"),
+                piece.len()
+            );
+        }
+        writer.flush().expect("flush second tail");
+        drop(writer);
+
+        let frames = collector.join().expect("collector");
+        let lengths: Vec<usize> = frames.iter().map(Bytes::len).collect();
+        assert_eq!(
+            lengths,
+            vec![NAR_CHUNK, NAR_CHUNK, NAR_CHUNK, 521, NAR_CHUNK, 99]
+        );
+        let mut reassembled = Vec::with_capacity(payload_len + tail_len);
+        for frame in &frames {
+            reassembled.extend_from_slice(frame);
+        }
+        assert_eq!(&reassembled[..payload_len], payload.as_slice());
+        assert_eq!(&reassembled[payload_len..], tail_payload.as_slice());
+    }
+
+    #[test]
+    fn chan_writer_splits_large_writes_across_slab_boundary() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let collector = thread::spawn(move || {
+            let mut frames = Vec::new();
+            while let Some(frame) = rx.blocking_recv() {
+                frames.push(frame);
+            }
+            frames
+        });
+
+        let first_len = NAR_SLAB_BYTES + NAR_CHUNK * 3 + 777;
+        let first: Vec<u8> = (0..first_len)
+            .map(|i| ((i * 37 + 11) & 0xff) as u8)
+            .collect();
+        let prefix_len = 333;
+        let second_len = NAR_SLAB_BYTES + NAR_CHUNK * 2 + 111;
+        let second: Vec<u8> = (0..prefix_len + second_len)
+            .map(|i| ((i * 43 + 19) & 0xff) as u8)
+            .collect();
+
+        let mut writer = ChanWriter::new(tx);
+        assert_eq!(writer.write(&first).expect("first large write"), first_len);
+        assert!(writer.buffer.capacity() <= NAR_SLAB_BYTES);
+        writer.flush().expect("flush first tail");
+
+        assert_eq!(
+            writer.write(&second[..prefix_len]).expect("prefix write"),
+            prefix_len
+        );
+        assert_eq!(
+            writer
+                .write(&second[prefix_len..])
+                .expect("second large write"),
+            second_len
+        );
+        assert!(writer.buffer.capacity() <= NAR_SLAB_BYTES);
+        writer.flush().expect("flush second tail");
+        drop(writer);
+
+        let frames = collector.join().expect("collector");
+        let mut expected_lengths = vec![NAR_CHUNK; first_len / NAR_CHUNK];
+        expected_lengths.push(first_len % NAR_CHUNK);
+        expected_lengths.extend(vec![NAR_CHUNK; second.len() / NAR_CHUNK]);
+        expected_lengths.push(second.len() % NAR_CHUNK);
+        let actual_lengths: Vec<usize> = frames.iter().map(Bytes::len).collect();
+        assert_eq!(actual_lengths, expected_lengths);
+
+        let mut reassembled = Vec::with_capacity(first.len() + second.len());
+        for frame in &frames {
+            reassembled.extend_from_slice(frame);
+        }
+        assert_eq!(&reassembled[..first.len()], first.as_slice());
+        assert_eq!(&reassembled[first.len()..], second.as_slice());
+    }
+
+    #[test]
+    fn chan_writer_reports_broken_pipe_when_receiver_closed() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(rx);
+        let mut writer = ChanWriter::new(tx);
+
+        let error = writer
+            .write(&vec![0xab; NAR_CHUNK])
+            .expect_err("large write should fail when receiver is closed");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(writer.buffer.is_empty());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(rx);
+        let mut writer = ChanWriter::new(tx);
+        assert_eq!(writer.write(b"tail").expect("buffer small write"), 4);
+        let error = writer
+            .flush()
+            .expect_err("flush should fail when receiver is closed");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(writer.buffer.is_empty());
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        drop(rx);
+        let mut writer = ChanWriter::new(tx);
+        assert_eq!(
+            writer
+                .write(&vec![1; NAR_CHUNK - 10])
+                .expect("buffer partial chunk"),
+            NAR_CHUNK - 10
+        );
+        let error = writer
+            .write(&[2; 10])
+            .expect_err("completing chunk should fail when receiver is closed");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(writer.buffer.is_empty());
     }
 }
