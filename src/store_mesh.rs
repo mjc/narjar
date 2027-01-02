@@ -4237,7 +4237,8 @@ async fn write_verified_provider_nar(
     keep_alive: bool,
 ) -> Result<ProviderNarOutcome, PeerTransferFailure> {
     let mut writer = VerifiedNarWriter::new(stream, identity, timeout, keep_alive);
-    let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 2);
+    // Size above 128 KiB read_many_chunks bursts to avoid partial duplex writes and wakeups.
+    let (mut sender, mut receiver) = tokio::io::duplex(NAR_CHUNK * 4);
     let mut transfer =
         tokio::spawn(async move { fetcher.fetch(identity, &mut sender, timeout).await });
     let abort = transfer.abort_handle();
@@ -4316,6 +4317,43 @@ impl<'a, W: AsyncWrite + Unpin> VerifiedNarWriter<'a, W> {
 
     async fn push(&mut self, chunk: &[u8]) -> Result<(), PeerTransferFailure> {
         self.hasher.update(chunk);
+        if chunk.len() >= NAR_TAIL_BYTES {
+            let next_received = self
+                .received
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| PeerTransferFailure::Peer("decoded NAR size overflow".to_owned()))?;
+            if next_received > self.identity.size().get() {
+                return Err(PeerTransferFailure::Peer(
+                    "decoded NAR exceeds NarSize".to_owned(),
+                ));
+            }
+            self.received = next_received;
+            self.commit_headers().await?;
+            if !self.withheld.is_empty() {
+                tokio::time::timeout(self.timeout, self.stream.write_all(&self.withheld))
+                    .await
+                    .map_err(|_| {
+                        PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                    })?
+                    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
+            }
+            let direct_len = chunk.len() - NAR_TAIL_BYTES;
+            if direct_len > 0 {
+                tokio::time::timeout(self.timeout, self.stream.write_all(&chunk[..direct_len]))
+                    .await
+                    .map_err(|_| {
+                        PeerTransferFailure::Downstream("loopback NAR write stalled".to_owned())
+                    })?
+                    .map_err(|error| PeerTransferFailure::Downstream(error.to_string()))?;
+            }
+            if self.withheld.len() == NAR_TAIL_BYTES {
+                self.withheld.copy_from_slice(&chunk[direct_len..]);
+            } else {
+                self.withheld.clear();
+                self.withheld.extend_from_slice(&chunk[direct_len..]);
+            }
+            return Ok(());
+        }
         let send_length = append_unverified_nar_chunk(
             &mut self.withheld,
             &mut self.received,
