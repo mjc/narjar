@@ -20,9 +20,10 @@ use std::{
 };
 
 use crate::{cache::storage::StoreHash, peer_backoff::PeerBackoff, peer_share::ShareIndex};
+use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
-    endpoint::{Connection, SendStream, presets},
+    endpoint::{Connection, QuicTransportConfig, SendStream, VarInt, presets},
 };
 use narjar::object::{NarHash, NarIdentity};
 use sha2::{Digest, Sha256};
@@ -37,7 +38,11 @@ const NARINFO_QUERY_LIMIT: usize = 64;
 const NAR_QUERY_LIMIT: usize = 1024;
 #[cfg_attr(not(test), allow(dead_code))]
 const NARINFO_RESPONSE_LIMIT: usize = crate::cache::narinfo::MAX_NARINFO_BYTES as usize;
-const NAR_CHUNK: usize = 64 * 1024;
+const SPOOL_CHUNK: usize = 128 * 1024;
+const QUIC_STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+const QUIC_RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
+const QUIC_SEND_WINDOW: u64 = 16 * 1024 * 1024;
+const FETCH_NAR_CHUNK_BATCH: usize = 16;
 const LAN_DISCOVERY_PORT: u16 = 12_304;
 const LAN_REQUEST_HEADER: usize = 5;
 const LAN_PACKET_LIMIT: usize = 128;
@@ -648,6 +653,17 @@ fn restrict_secret(path: &Path) -> Result<(), String> {
     })
 }
 
+fn peerix_transport_config() -> QuicTransportConfig {
+    // noq-proto 1.7.0 defaults stream_receive_window to 1.25 MB and send_window
+    // to 10 MB (100 Mbps / 100 ms RTT). Size windows for 4–16 MiB NAR streams
+    // while keeping per-connection receive memory bounded (default is VarInt::MAX).
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECEIVE_WINDOW))
+        .receive_window(VarInt::from_u32(QUIC_RECEIVE_WINDOW))
+        .send_window(QUIC_SEND_WINDOW)
+        .build()
+}
+
 async fn bind_endpoint(secret: SecretKey, local_only: bool) -> Result<Endpoint, String> {
     let alpns = vec![NARINFO_ALPN.to_vec(), NAR_ALPN.to_vec()];
     let builder = if local_only {
@@ -662,6 +678,7 @@ async fn bind_endpoint(secret: SecretKey, local_only: bool) -> Result<Endpoint, 
         Endpoint::builder(presets::N0)
     };
     builder
+        .transport_config(peerix_transport_config())
         .secret_key(secret)
         .alpns(alpns)
         .bind()
@@ -834,7 +851,7 @@ impl NarSpoolWriter {
     fn spill(&mut self) -> io::Result<&mut io::BufWriter<tempfile::NamedTempFile>> {
         if let Self::InMemory { bytes, .. } = self {
             let file = tempfile::NamedTempFile::new()?;
-            let mut writer = io::BufWriter::with_capacity(NAR_CHUNK, file);
+            let mut writer = io::BufWriter::with_capacity(SPOOL_CHUNK, file);
             writer.write_all(bytes)?;
             *bytes = Vec::new();
             *self = Self::Spool(writer);
@@ -924,15 +941,26 @@ async fn finish_response(
 }
 
 trait NarSink {
+    const PREFERS_OWNED_CHUNKS: bool;
+
     async fn write_nar_bytes(
         &mut self,
         bytes: &[u8],
         timeout: Duration,
         label: &str,
     ) -> Result<(), String>;
+
+    async fn write_nar_chunk(
+        &mut self,
+        bytes: Bytes,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String>;
 }
 
 impl NarSink for TcpStream {
+    const PREFERS_OWNED_CHUNKS: bool = false;
+
     async fn write_nar_bytes(
         &mut self,
         bytes: &[u8],
@@ -940,10 +968,21 @@ impl NarSink for TcpStream {
         label: &str,
     ) -> Result<(), String> {
         wait_for(timeout, label, self.write_all(bytes)).await
+    }
+
+    async fn write_nar_chunk(
+        &mut self,
+        bytes: Bytes,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String> {
+        wait_for(timeout, label, self.write_all(&bytes)).await
     }
 }
 
 impl NarSink for SendStream {
+    const PREFERS_OWNED_CHUNKS: bool = true;
+
     async fn write_nar_bytes(
         &mut self,
         bytes: &[u8],
@@ -952,6 +991,122 @@ impl NarSink for SendStream {
     ) -> Result<(), String> {
         wait_for(timeout, label, self.write_all(bytes)).await
     }
+
+    async fn write_nar_chunk(
+        &mut self,
+        bytes: Bytes,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<(), String> {
+        // noq moves Bytes > 1452 B into its send buffer without copying.
+        wait_for(timeout, label, self.write_chunk(bytes)).await
+    }
+}
+
+fn read_spool_chunk(file: &mut tempfile::NamedTempFile, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match io::Read::read(file, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+async fn stream_spooled_nar_chunks<S: NarSink>(
+    sink: &mut S,
+    mut file: tempfile::NamedTempFile,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::channel::<Bytes>(SPOOL_READ_BUFFERS);
+    let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        loop {
+            let mut buf = vec![0_u8; SPOOL_CHUNK];
+            let count = read_spool_chunk(&mut file, &mut buf)?;
+            if count == 0 {
+                return Ok(());
+            }
+            buf.truncate(count);
+            if count < SPOOL_CHUNK / 2 {
+                buf.shrink_to_fit();
+            }
+            if ready_tx.blocking_send(Bytes::from(buf)).is_err() {
+                return Ok(());
+            }
+        }
+    });
+    let write_result: Result<(), String> = async {
+        while let Some(chunk) = tokio::time::timeout(timeout, ready_rx.recv())
+            .await
+            .map_err(|_| format!("peerix {label} chunk stalled"))?
+        {
+            sink.write_nar_chunk(chunk, timeout, label).await?;
+        }
+        Ok(())
+    }
+    .await;
+    drop(ready_rx);
+    if let Err(error) = write_result {
+        drop(reader);
+        return Err(error);
+    }
+    reader
+        .await
+        .map_err(|error| format!("peerix {label} stream task failed: {error}"))?
+        .map_err(|error| format!("cannot read the peerix NAR: {error}"))
+}
+
+async fn stream_spooled_nar_reused<S: NarSink>(
+    sink: &mut S,
+    mut file: tempfile::NamedTempFile,
+    timeout: Duration,
+    label: &str,
+) -> Result<(), String> {
+    let (ready_tx, mut ready_rx) =
+        tokio::sync::mpsc::channel::<(Vec<u8>, usize)>(SPOOL_READ_BUFFERS);
+    let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(SPOOL_READ_BUFFERS);
+    for _ in 0..SPOOL_READ_BUFFERS {
+        let _ = free_tx.try_send(vec![0_u8; SPOOL_CHUNK]);
+    }
+    let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
+        while let Some(mut buf) = free_rx.blocking_recv() {
+            let count = read_spool_chunk(&mut file, &mut buf)?;
+            if count == 0 {
+                return Ok(());
+            }
+            if ready_tx.blocking_send((buf, count)).is_err() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    });
+    let write_result: Result<(), String> = async {
+        while let Some((buf, count)) = tokio::time::timeout(timeout, ready_rx.recv())
+            .await
+            .map_err(|_| format!("peerix {label} chunk stalled"))?
+        {
+            sink.write_nar_bytes(&buf[..count], timeout, label).await?;
+            let _ = free_tx.try_send(buf);
+        }
+        Ok(())
+    }
+    .await;
+    // Drop both channels before returning so the blocking reader exits
+    // promptly if it is waiting to send or receive a buffer.
+    drop(ready_rx);
+    drop(free_tx);
+    if let Err(error) = write_result {
+        drop(reader);
+        return Err(error);
+    }
+    reader
+        .await
+        .map_err(|error| format!("peerix {label} stream task failed: {error}"))?
+        .map_err(|error| format!("cannot read the peerix NAR: {error}"))
 }
 
 async fn stream_checked_nar<S: NarSink>(
@@ -962,60 +1117,18 @@ async fn stream_checked_nar<S: NarSink>(
 ) -> Result<(), String> {
     match spool {
         CheckedNar::InMemory(bytes) => {
-            for chunk in bytes.chunks(NAR_CHUNK) {
-                sink.write_nar_bytes(chunk, timeout, label).await?;
+            let mut remaining = Bytes::from(bytes);
+            while !remaining.is_empty() {
+                let len = remaining.len().min(SPOOL_CHUNK);
+                let chunk = remaining.split_to(len);
+                sink.write_nar_chunk(chunk, timeout, label).await?;
             }
             Ok(())
         }
-        CheckedNar::Spool(mut file) => {
-            let (ready_tx, mut ready_rx) =
-                tokio::sync::mpsc::channel::<(Vec<u8>, usize)>(SPOOL_READ_BUFFERS);
-            let (free_tx, mut free_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(SPOOL_READ_BUFFERS);
-            for _ in 0..SPOOL_READ_BUFFERS {
-                let _ = free_tx.try_send(vec![0_u8; NAR_CHUNK]);
-            }
-            let reader = tokio::task::spawn_blocking(move || -> io::Result<()> {
-                while let Some(mut buf) = free_rx.blocking_recv() {
-                    let count = loop {
-                        match io::Read::read(&mut file, &mut buf) {
-                            Ok(count) => break count,
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(error) => return Err(error),
-                        }
-                    };
-                    if count == 0 {
-                        return Ok(());
-                    }
-                    if ready_tx.blocking_send((buf, count)).is_err() {
-                        return Ok(());
-                    }
-                }
-                Ok(())
-            });
-            let write_result: Result<(), String> = async {
-                while let Some((buf, count)) = tokio::time::timeout(timeout, ready_rx.recv())
-                    .await
-                    .map_err(|_| format!("peerix {label} chunk stalled"))?
-                {
-                    sink.write_nar_bytes(&buf[..count], timeout, label).await?;
-                    let _ = free_tx.try_send(buf);
-                }
-                Ok(())
-            }
-            .await;
-            // Drop both channels before returning so the blocking reader exits
-            // promptly if it is waiting to send or receive a buffer.
-            drop(ready_rx);
-            drop(free_tx);
-            if let Err(error) = write_result {
-                drop(reader);
-                return Err(error);
-            }
-            reader
-                .await
-                .map_err(|error| format!("peerix {label} stream task failed: {error}"))?
-                .map_err(|error| format!("cannot read the peerix NAR: {error}"))
+        CheckedNar::Spool(file) if S::PREFERS_OWNED_CHUNKS => {
+            stream_spooled_nar_chunks(sink, file, timeout, label).await
         }
+        CheckedNar::Spool(file) => stream_spooled_nar_reused(sink, file, timeout, label).await,
     }
 }
 
@@ -1092,31 +1205,45 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
             expected.size().get()
         )));
     }
-    let mut buffer = vec![0_u8; NAR_CHUNK];
+    let mut chunks = std::array::from_fn::<_, FETCH_NAR_CHUNK_BATCH, _>(|_| Bytes::new());
     let mut hasher = Sha256::new();
     while remaining > 0 {
-        let size = usize::try_from(remaining)
-            .unwrap_or(buffer.len())
-            .min(buffer.len());
-        tokio::time::timeout(stall_timeout, recv.read_exact(&mut buffer[..size]))
+        let count = tokio::time::timeout(stall_timeout, recv.read_many_chunks(&mut chunks))
             .await
             .map_err(|_| PeerFetchError::peer(format!("peerix NAR body from {} stalled", addr.id)))?
             .map_err(|error| {
                 PeerFetchError::peer(format!("peer {} ended the NAR early: {error}", addr.id))
-            })?;
-        hasher.update(&buffer[..size]);
-        tokio::time::timeout(stall_timeout, output.write_all(&buffer[..size]))
-            .await
-            .map_err(|_| {
-                PeerFetchError::consumer(format!("writing peerix NAR from {} stalled", addr.id))
             })?
-            .map_err(|error| {
-                PeerFetchError::consumer(format!("cannot write peerix NAR: {error}"))
+            .ok_or_else(|| {
+                PeerFetchError::peer(format!(
+                    "peer {} ended the NAR early: unexpected EOF",
+                    addr.id
+                ))
             })?;
-        remaining -= size as u64;
+        for chunk in &mut chunks[..count] {
+            let chunk = std::mem::take(chunk);
+            if chunk.is_empty() {
+                continue;
+            }
+            if chunk.len() as u64 > remaining {
+                return Err(PeerFetchError::peer(format!(
+                    "peer {} sent bytes after its NAR",
+                    addr.id
+                )));
+            }
+            hasher.update(&chunk);
+            tokio::time::timeout(stall_timeout, output.write_all(&chunk))
+                .await
+                .map_err(|_| {
+                    PeerFetchError::consumer(format!("writing peerix NAR from {} stalled", addr.id))
+                })?
+                .map_err(|error| {
+                    PeerFetchError::consumer(format!("cannot write peerix NAR: {error}"))
+                })?;
+            remaining -= chunk.len() as u64;
+        }
     }
-    let mut trailing = [0_u8; 1];
-    let trailing_count = tokio::time::timeout(stall_timeout, recv.read(&mut trailing))
+    let trailing_count = tokio::time::timeout(stall_timeout, recv.read_chunk(1))
         .await
         .map_err(|_| {
             PeerFetchError::peer(format!("peerix NAR completion from {} stalled", addr.id))
@@ -1127,7 +1254,7 @@ async fn fetch_nar<W: AsyncWrite + Unpin + ?Sized>(
                 addr.id
             ))
         })?;
-    if trailing_count.is_some_and(|count| count > 0) {
+    if trailing_count.is_some_and(|chunk| !chunk.is_empty()) {
         return Err(PeerFetchError::peer(format!(
             "peer {} sent bytes after its NAR",
             addr.id
